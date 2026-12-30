@@ -26,6 +26,7 @@ fn contract(symbol: &str, instrument: &str, multiplier: &str) -> ContractSpec {
     ContractSpec {
         contract: symbol.to_string(),
         instrument: instrument.to_string(),
+        currency: "USD".to_string(),
         multiplier: dec(multiplier),
     }
 }

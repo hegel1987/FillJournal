@@ -28,6 +28,14 @@ pub const MAX_FILL_PRICE: Decimal = Decimal::from_parts(1_000_000_000, 0, 0, fal
 /// with scale `<= 10`.
 pub const MAX_FILL_COST: Decimal = Decimal::from_parts(0xD4A5_1000, 0x0000_00E8, 0, false, 0);
 
+/// Maximum accepted user-provided initial monetary risk on intake
+/// (`1_000_000_000_000`, i.e. `1e12`).
+///
+/// Initial monetary risk, when present, must satisfy `0 <= risk <= MAX_INITIAL_RISK`
+/// with scale `<= 10`. A missing (`None`) or zero (`Some(0)`) risk is valid and
+/// yields [`RMultiple::NotCalculable`], never zero and never an error.
+pub const MAX_INITIAL_RISK: Decimal = MAX_FILL_COST;
+
 /// Minimum accepted contract multiplier on intake (`0.000001`, i.e. `1e-6`).
 ///
 /// Contract multipliers must satisfy
@@ -227,6 +235,22 @@ pub fn parse_fill_cost(input: &str) -> Result<Decimal, DecimalParseError> {
     Ok(value)
 }
 
+/// Parses an initial monetary risk string losslessly and validates
+/// `0 <= initial_risk <= 1e12` with scale `<= 10`.
+pub fn parse_initial_risk(input: &str) -> Result<Decimal, DecimalParseError> {
+    let value = parse_exact_input_decimal(input)?;
+    if value < Decimal::ZERO || value > MAX_INITIAL_RISK {
+        return Err(DecimalParseError::OutOfBounds {
+            field: "initial_risk",
+            value,
+            min: Decimal::ZERO,
+            max: MAX_INITIAL_RISK,
+            min_inclusive: true,
+        });
+    }
+    Ok(value)
+}
+
 /// Parses a contract multiplier string losslessly and validates
 /// `1e-6 <= multiplier <= 1e5` with scale `<= 10`.
 pub fn parse_contract_multiplier(input: &str) -> Result<Decimal, DecimalParseError> {
@@ -275,6 +299,127 @@ where
     match raw {
         None => Ok(None),
         Some(text) => parse_fill_cost(&text).map(Some).map_err(de::Error::custom),
+    }
+}
+
+fn deserialize_opt_exact_initial_risk<'de, D>(deserializer: D) -> Result<Option<Decimal>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw {
+        None => Ok(None),
+        Some(text) => parse_initial_risk(&text)
+            .map(Some)
+            .map_err(de::Error::custom),
+    }
+}
+
+/// A monetary calculation result that may be unknown when any contributing
+/// execution cost component (`commission` or `fee`) was omitted on an input fill.
+///
+/// A missing cost is never coerced to zero. Instead, both the missing cost and
+/// any net result depending on it are explicitly represented as
+/// [`MonetaryAmount::Unknown`] (serialized as `{"state": "unknown"}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "value", rename_all = "camelCase")]
+pub enum MonetaryAmount {
+    Known(Decimal),
+    Unknown,
+}
+
+impl MonetaryAmount {
+    /// Creates a known monetary amount.
+    pub const fn known(value: Decimal) -> Self {
+        Self::Known(value)
+    }
+
+    /// Returns true if the exact amount is known.
+    pub const fn is_known(self) -> bool {
+        matches!(self, Self::Known(_))
+    }
+
+    /// Returns true if any contributing cost was missing.
+    pub const fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    /// Returns `Some(value)` when known, or `None` when unknown.
+    pub const fn value(self) -> Option<Decimal> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl fmt::Display for MonetaryAmount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Known(value) => write!(f, "{value}"),
+            Self::Unknown => f.write_str("unknown"),
+        }
+    }
+}
+
+/// Realized R-multiple (`realized_net_pnl / initial_risk`).
+///
+/// - [`RMultiple::Calculated`] when a strictly positive initial monetary risk
+///   was provided, the trade has realized exit quantity, and its realized net
+///   result is known.
+/// - [`RMultiple::NotCalculable`] when initial monetary risk is missing or
+///   zero, or when no quantity has been realized yet. This is an empty
+///   "not calculable" state—never zero and never an error.
+/// - [`RMultiple::Unknown`] when a positive initial monetary risk was provided
+///   for a trade with realized exit quantity, but realized net P&L is unknown
+///   because a contributing execution cost was missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "value", rename_all = "camelCase")]
+pub enum RMultiple {
+    Calculated(Decimal),
+    NotCalculable,
+    Unknown,
+}
+
+impl RMultiple {
+    /// Creates a calculated R-multiple.
+    pub const fn calculated(value: Decimal) -> Self {
+        Self::Calculated(value)
+    }
+
+    /// Returns true if R was calculated to an exact decimal value.
+    pub const fn is_calculated(self) -> bool {
+        matches!(self, Self::Calculated(_))
+    }
+
+    /// Returns true if R is not calculable (missing or zero initial risk, or no
+    /// realized exit quantity).
+    pub const fn is_not_calculable(self) -> bool {
+        matches!(self, Self::NotCalculable)
+    }
+
+    /// Returns true if positive risk was provided but realized net result is
+    /// unknown due to a missing cost.
+    pub const fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    /// Returns `Some(value)` when calculated, or `None` when not calculable or unknown.
+    pub const fn value(self) -> Option<Decimal> {
+        match self {
+            Self::Calculated(value) => Some(value),
+            Self::NotCalculable | Self::Unknown => None,
+        }
+    }
+}
+
+impl fmt::Display for RMultiple {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Calculated(value) => write!(f, "{value}"),
+            Self::NotCalculable => f.write_str("not calculable"),
+            Self::Unknown => f.write_str("unknown"),
+        }
     }
 }
 
@@ -380,8 +525,8 @@ impl PositionKey {
     }
 }
 
-/// Contract metadata required to map a contract to its root instrument and
-/// contract multiplier.
+/// Contract metadata required to map a contract to its root instrument,
+/// settlement currency, and contract multiplier.
 ///
 /// When deserialized via Serde, `multiplier` must be an exact base-10 decimal
 /// string with scale `<=` [`MAX_INPUT_SCALE`] (`10`) within
@@ -393,9 +538,32 @@ pub struct ContractSpec {
     pub contract: String,
     /// Root instrument symbol (may equal `contract` for non-expiring instruments).
     pub instrument: String,
+    /// Canonical uppercase ASCII settlement/quote currency code (for example `"USD"`, `"EUR"`).
+    /// All realized P&L, cost, and summary outputs are kept strictly separate by currency.
+    pub currency: String,
     /// Monetary multiplier per 1.0 price point per 1.0 quantity unit (`[1e-6, 1e5]`, scale `<= 10`).
     #[serde(deserialize_with = "deserialize_exact_multiplier")]
     pub multiplier: Decimal,
+}
+
+/// User-provided initial monetary risk for a single trade, used to calculate
+/// its R-multiple (`realized_net_pnl / initial_risk`) inside the calculation core.
+///
+/// When `initial_risk` is `None` or `Some(0)`, R is reported as
+/// [`RMultiple::NotCalculable`]—never zero and never an error. When deserialized
+/// via Serde, `initial_risk` (when non-null) must be an exact base-10 decimal
+/// string with scale `<=` [`MAX_INPUT_SCALE`] (`10`) within
+/// `[0, MAX_INITIAL_RISK]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradeRisk {
+    /// Deterministic trade identifier matching [`Trade::trade_id`].
+    pub trade_id: String,
+    /// Canonical uppercase ASCII currency code; must match the trade's contract currency.
+    pub currency: String,
+    /// Initial monetary risk in the trade's currency (`None` or `Some(0)` -> not calculable).
+    #[serde(default, deserialize_with = "deserialize_opt_exact_initial_risk")]
+    pub initial_risk: Option<Decimal>,
 }
 
 /// Deterministic total ordering key for fills within an `(account_id, contract)` group.
@@ -490,7 +658,10 @@ impl Fill {
 /// portion in `quantity` and the original total fill size in `fill_quantity`.
 ///
 /// Source fill `commission` and `fee` values are preserved verbatim without
-/// fee allocation and without turning `None` into zero.
+/// turning `None` into zero. Cost allocation for this slice (`quantity / fill_quantity`)
+/// is exposed in `allocated_commission`, `allocated_fee`, and `allocated_cost`,
+/// with any omitted cost marked explicitly as [`MonetaryAmount::Unknown`].
+/// Exit legs additionally expose matched entry cost and realized gross/net P&L.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TradeLeg {
@@ -509,6 +680,13 @@ pub struct TradeLeg {
     pub position_average_entry_price_after: Option<Decimal>,
     pub commission: Option<Decimal>,
     pub fee: Option<Decimal>,
+    pub allocated_commission: MonetaryAmount,
+    pub allocated_fee: MonetaryAmount,
+    pub allocated_cost: MonetaryAmount,
+    pub matched_entry_cost: Option<MonetaryAmount>,
+    pub realized_gross_pnl: Option<Decimal>,
+    pub realized_cost: Option<MonetaryAmount>,
+    pub realized_net_pnl: Option<MonetaryAmount>,
 }
 
 /// A currently open (non-flat) position for an `(account_id, contract)` pair at
@@ -519,20 +697,25 @@ pub struct Position {
     pub account_id: String,
     pub contract: String,
     pub instrument: String,
+    pub currency: String,
     pub contract_multiplier: Decimal,
     pub trade_id: String,
     pub side: PositionSide,
     pub quantity: Decimal,
     pub average_entry_price: Decimal,
     pub notional_value: Decimal,
+    pub open_commission: MonetaryAmount,
+    pub open_fee: MonetaryAmount,
+    pub open_cost: MonetaryAmount,
     pub opened_at: UtcTimestamp,
     pub last_fill_at: UtcTimestamp,
     pub has_missing_fee: bool,
+    pub has_missing_cost: bool,
 }
 
 /// A flat-to-flat (or currently open) trade lifecycle reconstructed from fills
 /// for a single `(account_id, contract)` group using the weighted average price
-/// method.
+/// method, including realized gross P&L, allocated costs, realized net P&L, and R.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Trade {
@@ -540,6 +723,7 @@ pub struct Trade {
     pub account_id: String,
     pub contract: String,
     pub instrument: String,
+    pub currency: String,
     pub contract_multiplier: Decimal,
     pub side: PositionSide,
     pub status: TradeStatus,
@@ -554,11 +738,70 @@ pub struct Trade {
     pub average_exit_price: Option<Decimal>,
     pub entry_notional: Decimal,
     pub exit_notional: Decimal,
+    pub realized_gross_pnl: Decimal,
+    pub realized_commission: MonetaryAmount,
+    pub realized_fee: MonetaryAmount,
+    pub realized_cost: MonetaryAmount,
+    pub realized_net_pnl: MonetaryAmount,
+    pub open_commission: MonetaryAmount,
+    pub open_fee: MonetaryAmount,
+    pub open_cost: MonetaryAmount,
+    pub initial_risk: Option<Decimal>,
+    pub r_multiple: RMultiple,
     pub has_missing_fee: bool,
+    pub has_missing_cost: bool,
     pub legs: Vec<TradeLeg>,
 }
 
-/// Output produced by [`crate::calculate_positions_and_trades`].
+/// Aggregated realized P&L, allocated costs, and R summary for a single currency.
+///
+/// Results are never summed across different currencies. Any missing cost
+/// component on a matched quantity propagates as [`MonetaryAmount::Unknown`]
+/// rather than being coerced to zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrencySummary {
+    pub currency: String,
+    pub closed_trade_count: u64,
+    pub open_trade_count: u64,
+    pub missing_cost_trade_count: u64,
+    pub realized_gross_pnl: Decimal,
+    pub realized_commission: MonetaryAmount,
+    pub realized_fee: MonetaryAmount,
+    pub realized_cost: MonetaryAmount,
+    pub realized_net_pnl: MonetaryAmount,
+    pub open_commission: MonetaryAmount,
+    pub open_fee: MonetaryAmount,
+    pub open_cost: MonetaryAmount,
+    pub r_calculated_trade_count: u64,
+    pub total_r: RMultiple,
+}
+
+/// Aggregated realized P&L, allocated costs, and R summary for a single
+/// `(account_id, currency)` pair, keeping both accounts and currencies strictly
+/// separated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCurrencySummary {
+    pub account_id: String,
+    pub currency: String,
+    pub closed_trade_count: u64,
+    pub open_trade_count: u64,
+    pub missing_cost_trade_count: u64,
+    pub realized_gross_pnl: Decimal,
+    pub realized_commission: MonetaryAmount,
+    pub realized_fee: MonetaryAmount,
+    pub realized_cost: MonetaryAmount,
+    pub realized_net_pnl: MonetaryAmount,
+    pub open_commission: MonetaryAmount,
+    pub open_fee: MonetaryAmount,
+    pub open_cost: MonetaryAmount,
+    pub r_calculated_trade_count: u64,
+    pub total_r: RMultiple,
+}
+
+/// Output produced by [`crate::calculate_positions_and_trades`] and
+/// [`crate::calculate_positions_and_trades_with_risks`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalculationOutput {
@@ -567,6 +810,12 @@ pub struct CalculationOutput {
     /// All reconstructed trades (`Open` and `Closed`) ordered deterministically by
     /// `(opened_at, account_id, contract, opening_fill_sort_key)`.
     pub trades: Vec<Trade>,
+    /// Realized P&L, cost, and R totals separated strictly by currency and
+    /// ordered deterministically by `currency` ascending.
+    pub currency_summaries: Vec<CurrencySummary>,
+    /// Realized P&L, cost, and R totals separated strictly by `(account_id, currency)`
+    /// and ordered deterministically by `(account_id, currency)` ascending.
+    pub account_currency_summaries: Vec<AccountCurrencySummary>,
 }
 
 impl CalculationOutput {
@@ -601,17 +850,64 @@ impl CalculationOutput {
             .iter()
             .filter(move |trade| trade.account_id == account_id && trade.contract == contract)
     }
+
+    /// Finds the summary for `currency`, if any trades exist in that currency.
+    pub fn currency_summary(&self, currency: &str) -> Option<&CurrencySummary> {
+        self.currency_summaries
+            .iter()
+            .find(|summary| summary.currency == currency)
+    }
+
+    /// Finds the summary for `(account_id, currency)`, if any trades exist for that pair.
+    pub fn account_currency_summary(
+        &self,
+        account_id: &str,
+        currency: &str,
+    ) -> Option<&AccountCurrencySummary> {
+        self.account_currency_summaries
+            .iter()
+            .find(|summary| summary.account_id == account_id && summary.currency == currency)
+    }
+
+    /// Returns all trades denominated in `currency`.
+    pub fn trades_in_currency<'a>(
+        &'a self,
+        currency: &'a str,
+    ) -> impl Iterator<Item = &'a Trade> + 'a {
+        self.trades
+            .iter()
+            .filter(move |trade| trade.currency == currency)
+    }
+
+    /// Returns all open positions denominated in `currency`.
+    pub fn positions_in_currency<'a>(
+        &'a self,
+        currency: &'a str,
+    ) -> impl Iterator<Item = &'a Position> + 'a {
+        self.positions
+            .iter()
+            .filter(move |pos| pos.currency == currency)
+    }
 }
 
-/// Errors returned by [`crate::calculate_positions_and_trades`].
+/// Errors returned by [`crate::calculate_positions_and_trades`] and
+/// [`crate::calculate_positions_and_trades_with_risks`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerError {
     EmptyField {
         context: &'static str,
         field: &'static str,
     },
+    InvalidCurrency {
+        context: &'static str,
+        identifier: String,
+        currency: String,
+    },
     DuplicateContractSpec {
         contract: String,
+    },
+    DuplicateTradeRisk {
+        trade_id: String,
     },
     NonPositiveMultiplier {
         contract: String,
@@ -663,6 +959,20 @@ pub enum LedgerError {
         fee: Decimal,
         max: Decimal,
     },
+    NegativeInitialRisk {
+        trade_id: String,
+        initial_risk: Decimal,
+    },
+    InitialRiskOutOfBounds {
+        trade_id: String,
+        initial_risk: Decimal,
+        max: Decimal,
+    },
+    RiskCurrencyMismatch {
+        trade_id: String,
+        trade_currency: String,
+        risk_currency: String,
+    },
     ScaleOutOfBounds {
         context: &'static str,
         identifier: String,
@@ -696,8 +1006,24 @@ impl fmt::Display for LedgerError {
             Self::EmptyField { context, field } => {
                 write!(f, "{context} field '{field}' must not be empty")
             }
+            Self::InvalidCurrency {
+                context,
+                identifier,
+                currency,
+            } => {
+                write!(
+                    f,
+                    "{context} '{identifier}' currency '{currency}' must be a non-empty uppercase ASCII code with no whitespace"
+                )
+            }
             Self::DuplicateContractSpec { contract } => {
                 write!(f, "duplicate contract specification for '{contract}'")
+            }
+            Self::DuplicateTradeRisk { trade_id } => {
+                write!(
+                    f,
+                    "duplicate initial risk specification for trade '{trade_id}'"
+                )
             }
             Self::NonPositiveMultiplier {
                 contract,
@@ -780,6 +1106,35 @@ impl fmt::Display for LedgerError {
                 write!(
                     f,
                     "fill '{fill_id}' fee {fee} exceeds maximum allowed bound {max}"
+                )
+            }
+            Self::NegativeInitialRisk {
+                trade_id,
+                initial_risk,
+            } => {
+                write!(
+                    f,
+                    "trade '{trade_id}' initial_risk must be non-negative, got {initial_risk}"
+                )
+            }
+            Self::InitialRiskOutOfBounds {
+                trade_id,
+                initial_risk,
+                max,
+            } => {
+                write!(
+                    f,
+                    "trade '{trade_id}' initial_risk {initial_risk} exceeds maximum allowed bound {max}"
+                )
+            }
+            Self::RiskCurrencyMismatch {
+                trade_id,
+                trade_currency,
+                risk_currency,
+            } => {
+                write!(
+                    f,
+                    "trade '{trade_id}' currency '{trade_currency}' does not match risk currency '{risk_currency}'"
                 )
             }
             Self::ScaleOutOfBounds {

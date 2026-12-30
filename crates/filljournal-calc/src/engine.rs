@@ -2,13 +2,103 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
 
-use crate::rational::ExactRational;
+use crate::rational::{ExactRational, SignedRational};
 use crate::timestamp::UtcTimestamp;
 use crate::types::{
-    CalculationOutput, ContractSpec, Fill, FillSortKey, LedgerError, LegRole, Position,
-    PositionKey, PositionSide, Trade, TradeLeg, TradeStatus, MAX_CONTRACT_MULTIPLIER,
-    MAX_FILL_COST, MAX_FILL_PRICE, MAX_FILL_QUANTITY, MAX_INPUT_SCALE, MIN_CONTRACT_MULTIPLIER,
+    AccountCurrencySummary, CalculationOutput, ContractSpec, CurrencySummary, Fill, FillSortKey,
+    LedgerError, LegRole, MonetaryAmount, Position, PositionKey, PositionSide, RMultiple, Trade,
+    TradeLeg, TradeRisk, TradeStatus, MAX_CONTRACT_MULTIPLIER, MAX_FILL_COST, MAX_FILL_PRICE,
+    MAX_FILL_QUANTITY, MAX_INITIAL_RISK, MAX_INPUT_SCALE, MIN_CONTRACT_MULTIPLIER,
 };
+
+#[derive(Debug, Clone)]
+enum ExactCost {
+    Known(ExactRational),
+    Unknown,
+}
+
+impl ExactCost {
+    fn zero() -> Self {
+        Self::Known(ExactRational::zero())
+    }
+
+    fn from_opt_decimal(value: Option<Decimal>) -> Option<Self> {
+        match value {
+            None => Some(Self::Unknown),
+            Some(decimal) => Some(Self::Known(ExactRational::from_non_negative_decimal(
+                decimal,
+            )?)),
+        }
+    }
+
+    fn checked_add(&self, rhs: &Self) -> Option<Self> {
+        match (self, rhs) {
+            (Self::Known(lhs), Self::Known(rhs)) => Some(Self::Known(lhs.checked_add(rhs)?)),
+            _ => Some(Self::Unknown),
+        }
+    }
+
+    /// Splits a cost into `(share_part, remainder)` where `share_part = self * ratio`
+    /// and `remainder = self - share_part`, preserving exact conservation `share_part + remainder == self`.
+    fn checked_split(&self, ratio: &ExactRational) -> Option<(Self, Self)> {
+        match self {
+            Self::Known(value) => {
+                let first = value.checked_mul(ratio)?;
+                let remainder = value.checked_sub(&first)?;
+                Some((Self::Known(first), Self::Known(remainder)))
+            }
+            Self::Unknown => Some((Self::Unknown, Self::Unknown)),
+        }
+    }
+
+    fn to_monetary_amount(&self) -> Option<MonetaryAmount> {
+        match self {
+            Self::Known(value) => Some(MonetaryAmount::Known(value.to_rounded_decimal()?)),
+            Self::Unknown => Some(MonetaryAmount::Unknown),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ExactSignedAmount {
+    Known(SignedRational),
+    Unknown,
+}
+
+impl ExactSignedAmount {
+    fn from_gross_minus_cost(gross: &SignedRational, cost: &ExactCost) -> Option<Self> {
+        match cost {
+            ExactCost::Known(cost_rat) => {
+                Some(Self::Known(gross.checked_sub_non_negative(cost_rat)?))
+            }
+            ExactCost::Unknown => Some(Self::Unknown),
+        }
+    }
+
+    fn to_monetary_amount(&self) -> Option<MonetaryAmount> {
+        match self {
+            Self::Known(value) => Some(MonetaryAmount::Known(value.to_rounded_decimal()?)),
+            Self::Unknown => Some(MonetaryAmount::Unknown),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ExactRState {
+    NotCalculable,
+    Calculated(SignedRational),
+    Unknown,
+}
+
+impl ExactRState {
+    fn to_r_multiple(&self) -> Option<RMultiple> {
+        match self {
+            Self::NotCalculable => Some(RMultiple::NotCalculable),
+            Self::Calculated(value) => Some(RMultiple::Calculated(value.to_rounded_decimal()?)),
+            Self::Unknown => Some(RMultiple::Unknown),
+        }
+    }
+}
 
 struct ActiveTrade {
     trade_id: String,
@@ -24,17 +114,78 @@ struct ActiveTrade {
     max_quantity: ExactRational,
     entry_cost_points: ExactRational,
     exit_proceeds_points: ExactRational,
+    open_commission: ExactCost,
+    open_fee: ExactCost,
+    realized_gross_pnl: SignedRational,
+    realized_commission: ExactCost,
+    realized_fee: ExactCost,
+    initial_risk: Option<Decimal>,
+    positive_risk_rational: Option<ExactRational>,
+    r_state: ExactRState,
     has_missing_fee: bool,
+    has_missing_cost: bool,
     legs: Vec<TradeLeg>,
 }
 
-struct GroupOutput {
-    position: Option<Position>,
-    trades: Vec<(FillSortKey, Trade)>,
+struct TradeRecord {
+    opening_sort_key: FillSortKey,
+    trade: Trade,
+    last_fill_id: String,
 }
 
-/// Reconstructs open [`Position`]s and [`Trade`]s from execution [`Fill`]s
-/// using the weighted average price method.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GlobalFillKey {
+    fill_sort_key: FillSortKey,
+    account_id: String,
+    contract: String,
+}
+
+struct GroupState<'a> {
+    spec: &'a ContractSpec,
+    multiplier: Decimal,
+    multiplier_rational: ExactRational,
+    trade_seq: u64,
+    active: Option<ActiveTrade>,
+}
+
+struct ExitSliceOutcome {
+    allocated_commission: MonetaryAmount,
+    allocated_fee: MonetaryAmount,
+    allocated_cost: MonetaryAmount,
+    matched_entry_cost: MonetaryAmount,
+    realized_gross_pnl: Decimal,
+    realized_cost: MonetaryAmount,
+    realized_net_pnl: MonetaryAmount,
+    leg_gross_pnl: SignedRational,
+    leg_realized_commission: ExactCost,
+    leg_realized_fee: ExactCost,
+    leg_r_state: ExactRState,
+    new_open_commission: ExactCost,
+    new_open_fee: ExactCost,
+    new_trade_gross_pnl: SignedRational,
+    new_trade_realized_commission: ExactCost,
+    new_trade_realized_fee: ExactCost,
+    new_trade_r_state: ExactRState,
+}
+
+/// Reconstructs open [`Position`]s, [`Trade`]s, realized gross/net P&L,
+/// proportionally allocated costs, and currency-separated summaries from
+/// execution [`Fill`]s using the weighted average price method.
+///
+/// Because no [`TradeRisk`] inputs are provided, every trade's `r_multiple`
+/// is [`RMultiple::NotCalculable`]. Use
+/// [`calculate_positions_and_trades_with_risks`] to supply user-provided
+/// initial monetary risk for R calculations.
+pub fn calculate_positions_and_trades(
+    fills: &[Fill],
+    contracts: &[ContractSpec],
+) -> Result<CalculationOutput, LedgerError> {
+    calculate_positions_and_trades_with_risks(fills, contracts, &[])
+}
+
+/// Reconstructs open [`Position`]s, [`Trade`]s, realized gross/net P&L,
+/// proportionally allocated costs, R-multiples, and currency-separated summaries
+/// in a single pure calculation core.
 ///
 /// Rules enforced by this engine:
 /// - Fills are strictly grouped by `(account_id, contract)`. Two different
@@ -51,21 +202,32 @@ struct GroupOutput {
 ///   - [`MIN_CONTRACT_MULTIPLIER`] (`1e-6`) `<= spec.multiplier <=`
 ///     [`MAX_CONTRACT_MULTIPLIER`] (`1e5`)
 ///   - `0 <= commission, fee <=` [`MAX_FILL_COST`] (`1e12`) when present
-/// - Single-fill worst-case notional is `1e9 * 1e9 * 1e5 = 1e23`, so up to
-///   `792_281` consecutive maximum-notional fills fit before `Decimal::MAX`
-///   (`~7.9228e28`). Checked arithmetic remains active on every fill and checks
-///   cumulative entry/exit/position notionals immediately at the fill that
-///   increases them, attributing any overflow to that exact fill and field.
-/// - Single fills that cross through flat (long to short or short to long) are
-///   split into a [`LegRole::ReversalClose`] leg on the closing trade and a
-///   [`LegRole::ReversalOpen`] leg on the newly opened trade.
-/// - Missing fees (`fee: None`) are preserved as `None` on trade legs and
-///   surfaced via `has_missing_fee`, never coerced to zero.
-pub fn calculate_positions_and_trades(
+///   - `0 <= initial_risk <=` [`MAX_INITIAL_RISK`] (`1e12`) when present
+///   - canonical uppercase ASCII `currency` codes on contracts and trade risks
+/// - Realized gross P&L uses exact weighted average price and contract
+///   multiplier in arbitrary-precision rational arithmetic. Execution costs are
+///   allocated proportionally to matched quantities (including across single-fill
+///   reversals and partial closes).
+/// - Missing cost components (`commission: None` or `fee: None`) are never
+///   coerced to zero; they remain visibly marked as [`MonetaryAmount::Unknown`]
+///   and propagate to any realized cost, realized net P&L, R, and currency
+///   summary that depends on them.
+/// - R is `realized_net_pnl / initial_risk`, calculated only when strictly
+///   positive initial risk is provided for a trade with realized exit quantity.
+///   Missing or zero risk produces [`RMultiple::NotCalculable`] (not zero and
+///   not an error).
+/// - Results are kept strictly separate by currency via `currency_summaries`
+///   and `account_currency_summaries`.
+/// - Checked arithmetic remains active on every fill and summary step; any
+///   overflow returns [`LedgerError::ArithmeticOverflow`] identifying the
+///   exact fill and field with no saturation or clamping.
+pub fn calculate_positions_and_trades_with_risks(
     fills: &[Fill],
     contracts: &[ContractSpec],
+    trade_risks: &[TradeRisk],
 ) -> Result<CalculationOutput, LedgerError> {
     let contract_map = build_contract_map(contracts)?;
+    let risk_map = build_trade_risk_map(trade_risks)?;
 
     let mut grouped_fills: BTreeMap<PositionKey, Vec<(FillSortKey, &Fill)>> = BTreeMap::new();
     for fill in fills {
@@ -76,65 +238,103 @@ pub fn calculate_positions_and_trades(
             .push((fill.sort_key(), fill));
     }
 
-    let mut positions = Vec::new();
-    let mut sequenced_trades: Vec<(FillSortKey, Trade)> = Vec::new();
-
+    let mut global_entries: Vec<(GlobalFillKey, &Fill)> = Vec::with_capacity(fills.len());
     for (key, mut entries) in grouped_fills {
         entries.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
         validate_unique_group_keys(&key, &entries)?;
-
-        let spec = contract_map
-            .get(key.contract.as_str())
-            .expect("fill contract validated against contract_map");
-
-        let group_output = process_group_fills(&key, spec, entries)?;
-        if let Some(position) = group_output.position {
-            positions.push(position);
+        for (sort_key, fill) in entries {
+            global_entries.push((
+                GlobalFillKey {
+                    fill_sort_key: sort_key,
+                    account_id: key.account_id.clone(),
+                    contract: key.contract.clone(),
+                },
+                fill,
+            ));
         }
-        sequenced_trades.extend(group_output.trades);
     }
 
-    sequenced_trades.sort_by(|(lhs_key, lhs_trade), (rhs_key, rhs_trade)| {
-        lhs_trade
-            .opened_at
-            .cmp(&rhs_trade.opened_at)
-            .then_with(|| lhs_trade.account_id.cmp(&rhs_trade.account_id))
-            .then_with(|| lhs_trade.contract.cmp(&rhs_trade.contract))
-            .then_with(|| lhs_key.cmp(rhs_key))
-    });
-
-    let trades = sequenced_trades
-        .into_iter()
-        .map(|(_, trade)| trade)
-        .collect();
-
-    Ok(CalculationOutput { positions, trades })
+    global_entries.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
+    process_sorted_fills(global_entries, &contract_map, &risk_map)
 }
 
-/// Core per-group position and trade state machine.
+fn resolve_trade_risk(
+    trade_id: &str,
+    spec: &ContractSpec,
+    risk_map: &BTreeMap<&str, &TradeRisk>,
+    overflow: &dyn Fn(&'static str) -> LedgerError,
+) -> Result<(Option<Decimal>, Option<ExactRational>), LedgerError> {
+    let risk_entry = risk_map.get(trade_id).copied();
+    if let Some(risk) = risk_entry {
+        if risk.currency != spec.currency {
+            return Err(LedgerError::RiskCurrencyMismatch {
+                trade_id: trade_id.to_string(),
+                trade_currency: spec.currency.clone(),
+                risk_currency: risk.currency.clone(),
+            });
+        }
+    }
+    let initial_risk = risk_entry.and_then(|risk| risk.initial_risk.map(|v| v.normalize()));
+    let positive_risk_rational = match initial_risk {
+        Some(risk) if !risk.is_zero() => Some(
+            ExactRational::from_non_negative_decimal(risk).ok_or_else(|| overflow("r_multiple"))?,
+        ),
+        _ => None,
+    };
+    Ok((initial_risk, positive_risk_rational))
+}
+
+/// Core chronological position, trade, P&L, cost, R, and summary state machine.
+///
+/// Processes all fills in global deterministic realization order
+/// `(timestamp_utc, sequence, fill_id, account_id, contract)` while maintaining
+/// strictly isolated per-`(account_id, contract)` position state and live
+/// per-currency / per-`(account_id, currency)` summaries.
 ///
 /// Kept separate from intake bounds validation so the checked-arithmetic
 /// overflow backstop and exact fill attribution can be tested directly on
 /// sequences that cross `Decimal::MAX` in two fills.
-fn process_group_fills(
-    key: &PositionKey,
-    spec: &ContractSpec,
-    sorted_entries: Vec<(FillSortKey, &Fill)>,
-) -> Result<GroupOutput, LedgerError> {
-    let multiplier = spec.multiplier.normalize();
-    let multiplier_rational =
-        ExactRational::from_non_negative_decimal(multiplier).ok_or_else(|| {
-            LedgerError::NonPositiveMultiplier {
-                contract: spec.contract.clone(),
-                multiplier,
+fn process_sorted_fills(
+    sorted_entries: Vec<(GlobalFillKey, &Fill)>,
+    contract_map: &BTreeMap<&str, &ContractSpec>,
+    risk_map: &BTreeMap<&str, &TradeRisk>,
+) -> Result<CalculationOutput, LedgerError> {
+    let mut group_states: BTreeMap<PositionKey, GroupState<'_>> = BTreeMap::new();
+    let mut sequenced_trades: Vec<TradeRecord> = Vec::new();
+    let mut summaries = SummaryState::new();
+
+    for (global_key, fill) in sorted_entries {
+        let sort_key = global_key.fill_sort_key;
+        let key = PositionKey::new(global_key.account_id, global_key.contract);
+
+        let group = match group_states.entry(key.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let spec = contract_map.get(key.contract.as_str()).ok_or_else(|| {
+                    LedgerError::UnknownContract {
+                        fill_id: fill.fill_id.clone(),
+                        contract: key.contract.clone(),
+                    }
+                })?;
+                let multiplier = spec.multiplier.normalize();
+                let multiplier_rational = ExactRational::from_non_negative_decimal(multiplier)
+                    .ok_or_else(|| LedgerError::NonPositiveMultiplier {
+                        contract: spec.contract.clone(),
+                        multiplier,
+                    })?;
+                entry.insert(GroupState {
+                    spec,
+                    multiplier,
+                    multiplier_rational,
+                    trade_seq: 0,
+                    active: None,
+                })
             }
-        })?;
+        };
 
-    let mut sequenced_trades: Vec<(FillSortKey, Trade)> = Vec::new();
-    let mut group_trade_seq: u64 = 0;
-    let mut active: Option<ActiveTrade> = None;
-
-    for (sort_key, fill) in sorted_entries {
+        let spec = group.spec;
+        let multiplier = group.multiplier;
+        let multiplier_rational = &group.multiplier_rational;
         let qty = fill.quantity.normalize();
         let price = fill.price.normalize();
         let overflow = |field: &'static str| LedgerError::ArithmeticOverflow {
@@ -149,21 +349,53 @@ fn process_group_fills(
             ExactRational::from_non_negative_decimal(price).ok_or_else(|| overflow("price"))?;
         let commission = fill.commission.map(|value| value.normalize());
         let fee = fill.fee.map(|value| value.normalize());
+        let fill_commission_exact = ExactCost::from_opt_decimal(commission)
+            .ok_or_else(|| overflow("allocated_commission"))?;
+        let fill_fee_exact =
+            ExactCost::from_opt_decimal(fee).ok_or_else(|| overflow("allocated_fee"))?;
         let missing_fee = fee.is_none();
+        let missing_cost = commission.is_none() || fee.is_none();
 
-        match active.take() {
+        match group.active.take() {
             None => {
-                group_trade_seq = group_trade_seq
+                group.trade_seq = group
+                    .trade_seq
                     .checked_add(1)
                     .ok_or_else(|| overflow("trade_sequence"))?;
+                let trade_id = format_trade_id(&key, group.trade_seq);
+                let (initial_risk, positive_risk_rational) =
+                    resolve_trade_risk(&trade_id, spec, risk_map, &overflow)?;
+
                 let cost_points = qty_rational
                     .checked_mul(&price_rational)
                     .ok_or_else(|| overflow("notional_value"))?;
                 let notional_value = cost_points
-                    .checked_mul(&multiplier_rational)
+                    .checked_mul(multiplier_rational)
                     .and_then(|val| val.to_rounded_decimal())
                     .ok_or_else(|| overflow("notional_value"))?;
                 let side = fill.side.opens_position_side();
+
+                let allocated_commission = fill_commission_exact
+                    .to_monetary_amount()
+                    .ok_or_else(|| overflow("allocated_commission"))?;
+                let allocated_fee = fill_fee_exact
+                    .to_monetary_amount()
+                    .ok_or_else(|| overflow("allocated_fee"))?;
+                let allocated_cost = fill_commission_exact
+                    .checked_add(&fill_fee_exact)
+                    .and_then(|cost| cost.to_monetary_amount())
+                    .ok_or_else(|| overflow("allocated_cost"))?;
+
+                summaries.record_open_pool_update(
+                    &key.account_id,
+                    &key.contract,
+                    &spec.currency,
+                    &fill.fill_id,
+                    &ExactCost::zero(),
+                    &ExactCost::zero(),
+                    &fill_commission_exact,
+                    &fill_fee_exact,
+                )?;
 
                 let leg = TradeLeg {
                     fill_id: fill.fill_id.clone(),
@@ -181,10 +413,17 @@ fn process_group_fills(
                     position_average_entry_price_after: Some(price),
                     commission,
                     fee,
+                    allocated_commission,
+                    allocated_fee,
+                    allocated_cost,
+                    matched_entry_cost: None,
+                    realized_gross_pnl: None,
+                    realized_cost: None,
+                    realized_net_pnl: None,
                 };
 
-                active = Some(ActiveTrade {
-                    trade_id: format_trade_id(key, group_trade_seq),
+                group.active = Some(ActiveTrade {
+                    trade_id,
                     opening_sort_key: sort_key,
                     side,
                     opened_at: fill.timestamp_utc,
@@ -197,7 +436,16 @@ fn process_group_fills(
                     max_quantity: qty_rational,
                     entry_cost_points: cost_points,
                     exit_proceeds_points: ExactRational::zero(),
+                    open_commission: fill_commission_exact,
+                    open_fee: fill_fee_exact,
+                    realized_gross_pnl: SignedRational::zero(),
+                    realized_commission: ExactCost::zero(),
+                    realized_fee: ExactCost::zero(),
+                    initial_risk,
+                    positive_risk_rational,
+                    r_state: ExactRState::NotCalculable,
                     has_missing_fee: missing_fee,
+                    has_missing_cost: missing_cost,
                     legs: vec![leg],
                 });
             }
@@ -206,7 +454,7 @@ fn process_group_fills(
                     .checked_mul(&price_rational)
                     .ok_or_else(|| overflow("notional_value"))?;
                 let notional_value = add_cost_points
-                    .checked_mul(&multiplier_rational)
+                    .checked_mul(multiplier_rational)
                     .and_then(|val| val.to_rounded_decimal())
                     .ok_or_else(|| overflow("notional_value"))?;
                 let new_open_qty_rational = state
@@ -238,7 +486,7 @@ fn process_group_fills(
                 // Immediately validate cumulative entry notional, trade average entry price,
                 // and open position notional so overflow is attributed to this exact fill.
                 new_entry_cost_points
-                    .checked_mul(&multiplier_rational)
+                    .checked_mul(multiplier_rational)
                     .and_then(|val| val.to_rounded_decimal())
                     .ok_or_else(|| overflow("entry_notional"))?;
                 new_entry_cost_points
@@ -247,20 +495,64 @@ fn process_group_fills(
                     .ok_or_else(|| overflow("average_entry_price"))?;
                 new_open_avg_rational
                     .checked_mul(&new_open_qty_rational)
-                    .and_then(|pts| pts.checked_mul(&multiplier_rational))
+                    .and_then(|pts| pts.checked_mul(multiplier_rational))
                     .and_then(|val| val.to_rounded_decimal())
                     .ok_or_else(|| overflow("position_notional"))?;
+
+                let allocated_commission = fill_commission_exact
+                    .to_monetary_amount()
+                    .ok_or_else(|| overflow("allocated_commission"))?;
+                let allocated_fee = fill_fee_exact
+                    .to_monetary_amount()
+                    .ok_or_else(|| overflow("allocated_fee"))?;
+                let allocated_cost = fill_commission_exact
+                    .checked_add(&fill_fee_exact)
+                    .and_then(|cost| cost.to_monetary_amount())
+                    .ok_or_else(|| overflow("allocated_cost"))?;
+
+                let new_open_commission = state
+                    .open_commission
+                    .checked_add(&fill_commission_exact)
+                    .ok_or_else(|| overflow("open_commission"))?;
+                new_open_commission
+                    .to_monetary_amount()
+                    .ok_or_else(|| overflow("open_commission"))?;
+                let new_open_fee = state
+                    .open_fee
+                    .checked_add(&fill_fee_exact)
+                    .ok_or_else(|| overflow("open_fee"))?;
+                new_open_fee
+                    .to_monetary_amount()
+                    .ok_or_else(|| overflow("open_fee"))?;
+                new_open_commission
+                    .checked_add(&new_open_fee)
+                    .and_then(|cost| cost.to_monetary_amount())
+                    .ok_or_else(|| overflow("open_cost"))?;
+
+                summaries.record_open_pool_update(
+                    &key.account_id,
+                    &key.contract,
+                    &spec.currency,
+                    &fill.fill_id,
+                    &state.open_commission,
+                    &state.open_fee,
+                    &new_open_commission,
+                    &new_open_fee,
+                )?;
 
                 state.open_quantity = new_open_qty_rational.clone();
                 state.open_avg_rational = new_open_avg_rational;
                 state.open_avg_entry_price = new_open_avg;
                 state.entry_quantity = new_entry_qty_rational;
                 state.entry_cost_points = new_entry_cost_points;
+                state.open_commission = new_open_commission;
+                state.open_fee = new_open_fee;
                 if new_open_qty_rational > state.max_quantity {
                     state.max_quantity = new_open_qty_rational;
                 }
                 state.last_fill_at = fill.timestamp_utc;
                 state.has_missing_fee |= missing_fee;
+                state.has_missing_cost |= missing_cost;
 
                 state.legs.push(TradeLeg {
                     fill_id: fill.fill_id.clone(),
@@ -278,9 +570,16 @@ fn process_group_fills(
                     position_average_entry_price_after: Some(new_open_avg),
                     commission,
                     fee,
+                    allocated_commission,
+                    allocated_fee,
+                    allocated_cost,
+                    matched_entry_cost: None,
+                    realized_gross_pnl: None,
+                    realized_cost: None,
+                    realized_net_pnl: None,
                 });
 
-                active = Some(state);
+                group.active = Some(state);
             }
             Some(mut state) => {
                 let matched_entry = state.open_avg_entry_price;
@@ -290,7 +589,7 @@ fn process_group_fills(
                         .checked_mul(&price_rational)
                         .ok_or_else(|| overflow("notional_value"))?;
                     let notional_value = exit_points
-                        .checked_mul(&multiplier_rational)
+                        .checked_mul(multiplier_rational)
                         .and_then(|val| val.to_rounded_decimal())
                         .ok_or_else(|| overflow("notional_value"))?;
                     let new_open_qty_rational = state
@@ -315,7 +614,7 @@ fn process_group_fills(
                     // Immediately validate cumulative exit notional and average exit price
                     // so any overflow is attributed to this fill rather than a later fill.
                     new_exit_proceeds
-                        .checked_mul(&multiplier_rational)
+                        .checked_mul(multiplier_rational)
                         .and_then(|val| val.to_rounded_decimal())
                         .ok_or_else(|| overflow("exit_notional"))?;
                     new_exit_proceeds
@@ -323,11 +622,44 @@ fn process_group_fills(
                         .and_then(|val| val.to_rounded_decimal())
                         .ok_or_else(|| overflow("average_exit_price"))?;
 
+                    let outcome = evaluate_exit_slice(
+                        &state,
+                        &qty_rational,
+                        &price_rational,
+                        multiplier_rational,
+                        &fill_commission_exact,
+                        &fill_fee_exact,
+                        false,
+                        &overflow,
+                    )?;
+
+                    summaries.record_realized(
+                        &key.account_id,
+                        &key.contract,
+                        &spec.currency,
+                        &fill.fill_id,
+                        &outcome.leg_gross_pnl,
+                        &outcome.leg_realized_commission,
+                        &outcome.leg_realized_fee,
+                        &outcome.leg_r_state,
+                        &state.open_commission,
+                        &state.open_fee,
+                        &outcome.new_open_commission,
+                        &outcome.new_open_fee,
+                    )?;
+
                     state.open_quantity = new_open_qty_rational;
                     state.exit_quantity = new_exit_qty_rational;
                     state.exit_proceeds_points = new_exit_proceeds;
+                    state.open_commission = outcome.new_open_commission;
+                    state.open_fee = outcome.new_open_fee;
+                    state.realized_gross_pnl = outcome.new_trade_gross_pnl;
+                    state.realized_commission = outcome.new_trade_realized_commission;
+                    state.realized_fee = outcome.new_trade_realized_fee;
+                    state.r_state = outcome.new_trade_r_state;
                     state.last_fill_at = fill.timestamp_utc;
                     state.has_missing_fee |= missing_fee;
+                    state.has_missing_cost |= missing_cost;
 
                     state.legs.push(TradeLeg {
                         fill_id: fill.fill_id.clone(),
@@ -345,15 +677,22 @@ fn process_group_fills(
                         position_average_entry_price_after: Some(matched_entry),
                         commission,
                         fee,
+                        allocated_commission: outcome.allocated_commission,
+                        allocated_fee: outcome.allocated_fee,
+                        allocated_cost: outcome.allocated_cost,
+                        matched_entry_cost: Some(outcome.matched_entry_cost),
+                        realized_gross_pnl: Some(outcome.realized_gross_pnl),
+                        realized_cost: Some(outcome.realized_cost),
+                        realized_net_pnl: Some(outcome.realized_net_pnl),
                     });
 
-                    active = Some(state);
+                    group.active = Some(state);
                 } else if qty_rational == state.open_quantity {
                     let exit_points = qty_rational
                         .checked_mul(&price_rational)
                         .ok_or_else(|| overflow("notional_value"))?;
                     let notional_value = exit_points
-                        .checked_mul(&multiplier_rational)
+                        .checked_mul(multiplier_rational)
                         .and_then(|val| val.to_rounded_decimal())
                         .ok_or_else(|| overflow("notional_value"))?;
                     let new_exit_qty_rational = state
@@ -369,7 +708,7 @@ fn process_group_fills(
                         .ok_or_else(|| overflow("exit_notional"))?;
 
                     new_exit_proceeds
-                        .checked_mul(&multiplier_rational)
+                        .checked_mul(multiplier_rational)
                         .and_then(|val| val.to_rounded_decimal())
                         .ok_or_else(|| overflow("exit_notional"))?;
                     new_exit_proceeds
@@ -377,11 +716,44 @@ fn process_group_fills(
                         .and_then(|val| val.to_rounded_decimal())
                         .ok_or_else(|| overflow("average_exit_price"))?;
 
+                    let outcome = evaluate_exit_slice(
+                        &state,
+                        &qty_rational,
+                        &price_rational,
+                        multiplier_rational,
+                        &fill_commission_exact,
+                        &fill_fee_exact,
+                        true,
+                        &overflow,
+                    )?;
+
+                    summaries.record_realized(
+                        &key.account_id,
+                        &key.contract,
+                        &spec.currency,
+                        &fill.fill_id,
+                        &outcome.leg_gross_pnl,
+                        &outcome.leg_realized_commission,
+                        &outcome.leg_realized_fee,
+                        &outcome.leg_r_state,
+                        &state.open_commission,
+                        &state.open_fee,
+                        &outcome.new_open_commission,
+                        &outcome.new_open_fee,
+                    )?;
+
                     state.open_quantity = ExactRational::zero();
                     state.exit_quantity = new_exit_qty_rational;
                     state.exit_proceeds_points = new_exit_proceeds;
+                    state.open_commission = outcome.new_open_commission;
+                    state.open_fee = outcome.new_open_fee;
+                    state.realized_gross_pnl = outcome.new_trade_gross_pnl;
+                    state.realized_commission = outcome.new_trade_realized_commission;
+                    state.realized_fee = outcome.new_trade_realized_fee;
+                    state.r_state = outcome.new_trade_r_state;
                     state.last_fill_at = fill.timestamp_utc;
                     state.has_missing_fee |= missing_fee;
+                    state.has_missing_cost |= missing_cost;
 
                     state.legs.push(TradeLeg {
                         fill_id: fill.fill_id.clone(),
@@ -399,22 +771,30 @@ fn process_group_fills(
                         position_average_entry_price_after: None,
                         commission,
                         fee,
+                        allocated_commission: outcome.allocated_commission,
+                        allocated_fee: outcome.allocated_fee,
+                        allocated_cost: outcome.allocated_cost,
+                        matched_entry_cost: Some(outcome.matched_entry_cost),
+                        realized_gross_pnl: Some(outcome.realized_gross_pnl),
+                        realized_cost: Some(outcome.realized_cost),
+                        realized_net_pnl: Some(outcome.realized_net_pnl),
                     });
 
-                    let (opening_key, closed_trade) = finalize_trade(
+                    let closed_record = finalize_trade(
                         state,
-                        key,
+                        &key,
                         spec,
                         multiplier,
-                        &multiplier_rational,
+                        multiplier_rational,
                         TradeStatus::Closed,
                         Some(fill.timestamp_utc),
                     )?;
-                    sequenced_trades.push((opening_key, closed_trade));
-                    active = None;
+                    sequenced_trades.push(closed_record);
+                    group.active = None;
                 } else {
                     // Single-fill position reversal: close existing open quantity,
-                    // then open an opposite-side position with the excess quantity.
+                    // then open an opposite-side position with the excess quantity,
+                    // allocating fill costs proportionally by quantity.
                     let close_qty_rational = state.open_quantity.clone();
                     let close_qty = close_qty_rational
                         .to_exact_decimal()
@@ -426,11 +806,21 @@ fn process_group_fills(
                         .to_exact_decimal()
                         .ok_or_else(|| overflow("reversal_open_quantity"))?;
 
+                    let close_share = close_qty_rational
+                        .checked_div(&qty_rational)
+                        .ok_or_else(|| overflow("allocated_cost"))?;
+                    let (close_exit_commission, open_entry_commission) = fill_commission_exact
+                        .checked_split(&close_share)
+                        .ok_or_else(|| overflow("allocated_commission"))?;
+                    let (close_exit_fee, open_entry_fee) = fill_fee_exact
+                        .checked_split(&close_share)
+                        .ok_or_else(|| overflow("allocated_fee"))?;
+
                     let close_points = close_qty_rational
                         .checked_mul(&price_rational)
                         .ok_or_else(|| overflow("notional_value"))?;
                     let close_notional = close_points
-                        .checked_mul(&multiplier_rational)
+                        .checked_mul(multiplier_rational)
                         .and_then(|val| val.to_rounded_decimal())
                         .ok_or_else(|| overflow("notional_value"))?;
                     let new_exit_qty_rational = state
@@ -446,7 +836,7 @@ fn process_group_fills(
                         .ok_or_else(|| overflow("exit_notional"))?;
 
                     new_exit_proceeds
-                        .checked_mul(&multiplier_rational)
+                        .checked_mul(multiplier_rational)
                         .and_then(|val| val.to_rounded_decimal())
                         .ok_or_else(|| overflow("exit_notional"))?;
                     new_exit_proceeds
@@ -454,11 +844,44 @@ fn process_group_fills(
                         .and_then(|val| val.to_rounded_decimal())
                         .ok_or_else(|| overflow("average_exit_price"))?;
 
+                    let close_outcome = evaluate_exit_slice(
+                        &state,
+                        &close_qty_rational,
+                        &price_rational,
+                        multiplier_rational,
+                        &close_exit_commission,
+                        &close_exit_fee,
+                        true,
+                        &overflow,
+                    )?;
+
+                    summaries.record_realized(
+                        &key.account_id,
+                        &key.contract,
+                        &spec.currency,
+                        &fill.fill_id,
+                        &close_outcome.leg_gross_pnl,
+                        &close_outcome.leg_realized_commission,
+                        &close_outcome.leg_realized_fee,
+                        &close_outcome.leg_r_state,
+                        &state.open_commission,
+                        &state.open_fee,
+                        &close_outcome.new_open_commission,
+                        &close_outcome.new_open_fee,
+                    )?;
+
                     state.open_quantity = ExactRational::zero();
                     state.exit_quantity = new_exit_qty_rational;
                     state.exit_proceeds_points = new_exit_proceeds;
+                    state.open_commission = close_outcome.new_open_commission;
+                    state.open_fee = close_outcome.new_open_fee;
+                    state.realized_gross_pnl = close_outcome.new_trade_gross_pnl;
+                    state.realized_commission = close_outcome.new_trade_realized_commission;
+                    state.realized_fee = close_outcome.new_trade_realized_fee;
+                    state.r_state = close_outcome.new_trade_r_state;
                     state.last_fill_at = fill.timestamp_utc;
                     state.has_missing_fee |= missing_fee;
+                    state.has_missing_cost |= missing_cost;
 
                     state.legs.push(TradeLeg {
                         fill_id: fill.fill_id.clone(),
@@ -476,30 +899,64 @@ fn process_group_fills(
                         position_average_entry_price_after: None,
                         commission,
                         fee,
+                        allocated_commission: close_outcome.allocated_commission,
+                        allocated_fee: close_outcome.allocated_fee,
+                        allocated_cost: close_outcome.allocated_cost,
+                        matched_entry_cost: Some(close_outcome.matched_entry_cost),
+                        realized_gross_pnl: Some(close_outcome.realized_gross_pnl),
+                        realized_cost: Some(close_outcome.realized_cost),
+                        realized_net_pnl: Some(close_outcome.realized_net_pnl),
                     });
 
                     let new_side = state.side.opposite();
-                    let (opening_key, closed_trade) = finalize_trade(
+                    let closed_record = finalize_trade(
                         state,
-                        key,
+                        &key,
                         spec,
                         multiplier,
-                        &multiplier_rational,
+                        multiplier_rational,
                         TradeStatus::Closed,
                         Some(fill.timestamp_utc),
                     )?;
-                    sequenced_trades.push((opening_key, closed_trade));
+                    sequenced_trades.push(closed_record);
 
-                    group_trade_seq = group_trade_seq
+                    group.trade_seq = group
+                        .trade_seq
                         .checked_add(1)
                         .ok_or_else(|| overflow("trade_sequence"))?;
+                    let new_trade_id = format_trade_id(&key, group.trade_seq);
+                    let (new_initial_risk, new_positive_risk_rational) =
+                        resolve_trade_risk(&new_trade_id, spec, risk_map, &overflow)?;
+
                     let open_points = open_qty_rational
                         .checked_mul(&price_rational)
                         .ok_or_else(|| overflow("notional_value"))?;
                     let open_notional = open_points
-                        .checked_mul(&multiplier_rational)
+                        .checked_mul(multiplier_rational)
                         .and_then(|val| val.to_rounded_decimal())
                         .ok_or_else(|| overflow("notional_value"))?;
+
+                    let open_allocated_commission = open_entry_commission
+                        .to_monetary_amount()
+                        .ok_or_else(|| overflow("allocated_commission"))?;
+                    let open_allocated_fee = open_entry_fee
+                        .to_monetary_amount()
+                        .ok_or_else(|| overflow("allocated_fee"))?;
+                    let open_allocated_cost = open_entry_commission
+                        .checked_add(&open_entry_fee)
+                        .and_then(|cost| cost.to_monetary_amount())
+                        .ok_or_else(|| overflow("allocated_cost"))?;
+
+                    summaries.record_open_pool_update(
+                        &key.account_id,
+                        &key.contract,
+                        &spec.currency,
+                        &fill.fill_id,
+                        &ExactCost::zero(),
+                        &ExactCost::zero(),
+                        &open_entry_commission,
+                        &open_entry_fee,
+                    )?;
 
                     let open_leg = TradeLeg {
                         fill_id: fill.fill_id.clone(),
@@ -517,10 +974,17 @@ fn process_group_fills(
                         position_average_entry_price_after: Some(price),
                         commission,
                         fee,
+                        allocated_commission: open_allocated_commission,
+                        allocated_fee: open_allocated_fee,
+                        allocated_cost: open_allocated_cost,
+                        matched_entry_cost: None,
+                        realized_gross_pnl: None,
+                        realized_cost: None,
+                        realized_net_pnl: None,
                     };
 
-                    active = Some(ActiveTrade {
-                        trade_id: format_trade_id(key, group_trade_seq),
+                    group.active = Some(ActiveTrade {
+                        trade_id: new_trade_id,
                         opening_sort_key: sort_key,
                         side: new_side,
                         opened_at: fill.timestamp_utc,
@@ -533,7 +997,16 @@ fn process_group_fills(
                         max_quantity: open_qty_rational,
                         entry_cost_points: open_points,
                         exit_proceeds_points: ExactRational::zero(),
+                        open_commission: open_entry_commission,
+                        open_fee: open_entry_fee,
+                        realized_gross_pnl: SignedRational::zero(),
+                        realized_commission: ExactCost::zero(),
+                        realized_fee: ExactCost::zero(),
+                        initial_risk: new_initial_risk,
+                        positive_risk_rational: new_positive_risk_rational,
+                        r_state: ExactRState::NotCalculable,
                         has_missing_fee: missing_fee,
+                        has_missing_cost: missing_cost,
                         legs: vec![open_leg],
                     });
                 }
@@ -541,63 +1014,327 @@ fn process_group_fills(
         }
     }
 
-    let open_position = if let Some(state) = active {
-        let last_fill_id = state
-            .legs
-            .last()
-            .map(|leg| leg.fill_id.clone())
-            .unwrap_or_default();
-        let pos_overflow = |field: &'static str| LedgerError::ArithmeticOverflow {
-            account_id: key.account_id.clone(),
-            contract: key.contract.clone(),
-            fill_id: last_fill_id.clone(),
-            field,
-        };
-        let position_quantity = state
-            .open_quantity
-            .to_exact_decimal()
-            .ok_or_else(|| pos_overflow("open_quantity"))?;
-        let notional_value = state
-            .open_avg_rational
-            .checked_mul(&state.open_quantity)
-            .and_then(|pts| pts.checked_mul(&multiplier_rational))
-            .and_then(|val| val.to_rounded_decimal())
-            .ok_or_else(|| pos_overflow("position_notional"))?;
+    let mut positions = Vec::new();
+    for (key, group) in group_states {
+        if let Some(state) = group.active {
+            let last_fill_id = state
+                .legs
+                .last()
+                .map(|leg| leg.fill_id.clone())
+                .unwrap_or_default();
+            let pos_overflow = |field: &'static str| LedgerError::ArithmeticOverflow {
+                account_id: key.account_id.clone(),
+                contract: key.contract.clone(),
+                fill_id: last_fill_id.clone(),
+                field,
+            };
+            let position_quantity = state
+                .open_quantity
+                .to_exact_decimal()
+                .ok_or_else(|| pos_overflow("open_quantity"))?;
+            let notional_value = state
+                .open_avg_rational
+                .checked_mul(&state.open_quantity)
+                .and_then(|pts| pts.checked_mul(&group.multiplier_rational))
+                .and_then(|val| val.to_rounded_decimal())
+                .ok_or_else(|| pos_overflow("position_notional"))?;
+            let open_commission = state
+                .open_commission
+                .to_monetary_amount()
+                .ok_or_else(|| pos_overflow("open_commission"))?;
+            let open_fee = state
+                .open_fee
+                .to_monetary_amount()
+                .ok_or_else(|| pos_overflow("open_fee"))?;
+            let open_cost = state
+                .open_commission
+                .checked_add(&state.open_fee)
+                .and_then(|cost| cost.to_monetary_amount())
+                .ok_or_else(|| pos_overflow("open_cost"))?;
 
-        let position = Position {
-            account_id: key.account_id.clone(),
-            contract: key.contract.clone(),
-            instrument: spec.instrument.clone(),
-            contract_multiplier: multiplier,
-            trade_id: state.trade_id.clone(),
-            side: state.side,
-            quantity: position_quantity,
-            average_entry_price: state.open_avg_entry_price,
-            notional_value,
-            opened_at: state.opened_at,
-            last_fill_at: state.last_fill_at,
-            has_missing_fee: state.has_missing_fee,
+            let position = Position {
+                account_id: key.account_id.clone(),
+                contract: key.contract.clone(),
+                instrument: group.spec.instrument.clone(),
+                currency: group.spec.currency.clone(),
+                contract_multiplier: group.multiplier,
+                trade_id: state.trade_id.clone(),
+                side: state.side,
+                quantity: position_quantity,
+                average_entry_price: state.open_avg_entry_price,
+                notional_value,
+                open_commission,
+                open_fee,
+                open_cost,
+                opened_at: state.opened_at,
+                last_fill_at: state.last_fill_at,
+                has_missing_fee: state.has_missing_fee,
+                has_missing_cost: state.has_missing_cost,
+            };
+
+            let open_record = finalize_trade(
+                state,
+                &key,
+                group.spec,
+                group.multiplier,
+                &group.multiplier_rational,
+                TradeStatus::Open,
+                None,
+            )?;
+            sequenced_trades.push(open_record);
+            positions.push(position);
+        }
+    }
+
+    sequenced_trades.sort_by(|lhs, rhs| {
+        lhs.trade
+            .opened_at
+            .cmp(&rhs.trade.opened_at)
+            .then_with(|| lhs.trade.account_id.cmp(&rhs.trade.account_id))
+            .then_with(|| lhs.trade.contract.cmp(&rhs.trade.contract))
+            .then_with(|| lhs.opening_sort_key.cmp(&rhs.opening_sort_key))
+    });
+
+    let (currency_summaries, account_currency_summaries) = summaries.finalize(&sequenced_trades)?;
+
+    let trades = sequenced_trades
+        .into_iter()
+        .map(|record| record.trade)
+        .collect();
+
+    Ok(CalculationOutput {
+        positions,
+        trades,
+        currency_summaries,
+        account_currency_summaries,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_exit_slice(
+    state: &ActiveTrade,
+    matched_qty: &ExactRational,
+    exit_price: &ExactRational,
+    multiplier: &ExactRational,
+    exit_commission: &ExactCost,
+    exit_fee: &ExactCost,
+    is_full_close: bool,
+    overflow: &dyn Fn(&'static str) -> LedgerError,
+) -> Result<ExitSliceOutcome, LedgerError> {
+    let (matched_entry_commission, new_open_commission, matched_entry_fee, new_open_fee) =
+        if is_full_close {
+            (
+                state.open_commission.clone(),
+                ExactCost::zero(),
+                state.open_fee.clone(),
+                ExactCost::zero(),
+            )
+        } else {
+            let match_ratio = matched_qty
+                .checked_div(&state.open_quantity)
+                .ok_or_else(|| overflow("matched_entry_cost"))?;
+            let (mc, rc) = state
+                .open_commission
+                .checked_split(&match_ratio)
+                .ok_or_else(|| overflow("matched_entry_commission"))?;
+            let (mf, rf) = state
+                .open_fee
+                .checked_split(&match_ratio)
+                .ok_or_else(|| overflow("matched_entry_fee"))?;
+            (mc, rc, mf, rf)
         };
 
-        let (opening_key, open_trade) = finalize_trade(
-            state,
-            key,
-            spec,
-            multiplier,
-            &multiplier_rational,
-            TradeStatus::Open,
-            None,
-        )?;
-        sequenced_trades.push((opening_key, open_trade));
-        Some(position)
-    } else {
-        None
+    matched_entry_commission
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("matched_entry_commission"))?;
+    matched_entry_fee
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("matched_entry_fee"))?;
+    let matched_entry_cost = matched_entry_commission
+        .checked_add(&matched_entry_fee)
+        .and_then(|cost| cost.to_monetary_amount())
+        .ok_or_else(|| overflow("matched_entry_cost"))?;
+
+    new_open_commission
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("open_commission"))?;
+    new_open_fee
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("open_fee"))?;
+    new_open_commission
+        .checked_add(&new_open_fee)
+        .and_then(|cost| cost.to_monetary_amount())
+        .ok_or_else(|| overflow("open_cost"))?;
+
+    let allocated_commission = exit_commission
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("allocated_commission"))?;
+    let allocated_fee = exit_fee
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("allocated_fee"))?;
+    let allocated_cost = exit_commission
+        .checked_add(exit_fee)
+        .and_then(|cost| cost.to_monetary_amount())
+        .ok_or_else(|| overflow("allocated_cost"))?;
+
+    let leg_realized_commission = matched_entry_commission
+        .checked_add(exit_commission)
+        .ok_or_else(|| overflow("realized_commission"))?;
+    leg_realized_commission
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("realized_commission"))?;
+    let leg_realized_fee = matched_entry_fee
+        .checked_add(exit_fee)
+        .ok_or_else(|| overflow("realized_fee"))?;
+    leg_realized_fee
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("realized_fee"))?;
+    let leg_realized_cost_exact = leg_realized_commission
+        .checked_add(&leg_realized_fee)
+        .ok_or_else(|| overflow("realized_cost"))?;
+    let realized_cost = leg_realized_cost_exact
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("realized_cost"))?;
+
+    let price_diff = match state.side {
+        PositionSide::Long => {
+            SignedRational::diff_non_negative(exit_price, &state.open_avg_rational)
+        }
+        PositionSide::Short => {
+            SignedRational::diff_non_negative(&state.open_avg_rational, exit_price)
+        }
+    }
+    .ok_or_else(|| overflow("realized_gross_pnl"))?;
+    let leg_gross_rat = price_diff
+        .checked_mul_non_negative(matched_qty)
+        .and_then(|pts| pts.checked_mul_non_negative(multiplier))
+        .ok_or_else(|| overflow("realized_gross_pnl"))?;
+    let realized_gross_pnl = leg_gross_rat
+        .to_rounded_decimal()
+        .ok_or_else(|| overflow("realized_gross_pnl"))?;
+
+    let leg_net_exact =
+        ExactSignedAmount::from_gross_minus_cost(&leg_gross_rat, &leg_realized_cost_exact)
+            .ok_or_else(|| overflow("realized_net_pnl"))?;
+    let realized_net_pnl = leg_net_exact
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("realized_net_pnl"))?;
+
+    // Immediately validate cumulative trade realized gross, costs, net P&L, and R
+    // so any intermediate or cumulative overflow is attributed directly to this fill.
+    let new_trade_gross_pnl = state
+        .realized_gross_pnl
+        .checked_add(&leg_gross_rat)
+        .ok_or_else(|| overflow("realized_gross_pnl"))?;
+    new_trade_gross_pnl
+        .to_rounded_decimal()
+        .ok_or_else(|| overflow("realized_gross_pnl"))?;
+
+    let new_trade_realized_commission = state
+        .realized_commission
+        .checked_add(&leg_realized_commission)
+        .ok_or_else(|| overflow("realized_commission"))?;
+    new_trade_realized_commission
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("realized_commission"))?;
+
+    let new_trade_realized_fee = state
+        .realized_fee
+        .checked_add(&leg_realized_fee)
+        .ok_or_else(|| overflow("realized_fee"))?;
+    new_trade_realized_fee
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("realized_fee"))?;
+
+    let new_trade_realized_cost = new_trade_realized_commission
+        .checked_add(&new_trade_realized_fee)
+        .ok_or_else(|| overflow("realized_cost"))?;
+    new_trade_realized_cost
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("realized_cost"))?;
+
+    let new_trade_net_exact =
+        ExactSignedAmount::from_gross_minus_cost(&new_trade_gross_pnl, &new_trade_realized_cost)
+            .ok_or_else(|| overflow("realized_net_pnl"))?;
+    new_trade_net_exact
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("realized_net_pnl"))?;
+
+    let (leg_r_state, new_trade_r_state) = match &state.positive_risk_rational {
+        None => (ExactRState::NotCalculable, ExactRState::NotCalculable),
+        Some(risk_rat) => {
+            let leg_r = match &leg_net_exact {
+                ExactSignedAmount::Unknown => ExactRState::Unknown,
+                ExactSignedAmount::Known(net_rat) => {
+                    let r_rat = net_rat
+                        .checked_div_non_negative(risk_rat)
+                        .ok_or_else(|| overflow("r_multiple"))?;
+                    r_rat
+                        .to_rounded_decimal()
+                        .ok_or_else(|| overflow("r_multiple"))?;
+                    ExactRState::Calculated(r_rat)
+                }
+            };
+            let trade_r = match &new_trade_net_exact {
+                ExactSignedAmount::Unknown => ExactRState::Unknown,
+                ExactSignedAmount::Known(net_rat) => {
+                    let r_rat = net_rat
+                        .checked_div_non_negative(risk_rat)
+                        .ok_or_else(|| overflow("r_multiple"))?;
+                    r_rat
+                        .to_rounded_decimal()
+                        .ok_or_else(|| overflow("r_multiple"))?;
+                    ExactRState::Calculated(r_rat)
+                }
+            };
+            (leg_r, trade_r)
+        }
     };
 
-    Ok(GroupOutput {
-        position: open_position,
-        trades: sequenced_trades,
+    Ok(ExitSliceOutcome {
+        allocated_commission,
+        allocated_fee,
+        allocated_cost,
+        matched_entry_cost,
+        realized_gross_pnl,
+        realized_cost,
+        realized_net_pnl,
+        leg_gross_pnl: leg_gross_rat,
+        leg_realized_commission,
+        leg_realized_fee,
+        leg_r_state,
+        new_open_commission,
+        new_open_fee,
+        new_trade_gross_pnl,
+        new_trade_realized_commission,
+        new_trade_realized_fee,
+        new_trade_r_state,
     })
+}
+
+fn validate_currency(
+    context: &'static str,
+    identifier: &str,
+    currency: &str,
+) -> Result<(), LedgerError> {
+    if currency.trim().is_empty() {
+        return Err(LedgerError::EmptyField {
+            context,
+            field: "currency",
+        });
+    }
+    if !currency
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        || !currency.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return Err(LedgerError::InvalidCurrency {
+            context,
+            identifier: identifier.to_string(),
+            currency: currency.to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn build_contract_map(
@@ -617,6 +1354,7 @@ fn build_contract_map(
                 field: "instrument",
             });
         }
+        validate_currency("ContractSpec", &spec.contract, &spec.currency)?;
         if spec.multiplier.scale() > MAX_INPUT_SCALE {
             return Err(LedgerError::ScaleOutOfBounds {
                 context: "ContractSpec",
@@ -643,6 +1381,51 @@ fn build_contract_map(
         if map.insert(spec.contract.as_str(), spec).is_some() {
             return Err(LedgerError::DuplicateContractSpec {
                 contract: spec.contract.clone(),
+            });
+        }
+    }
+    Ok(map)
+}
+
+fn build_trade_risk_map(
+    trade_risks: &[TradeRisk],
+) -> Result<BTreeMap<&str, &TradeRisk>, LedgerError> {
+    let mut map = BTreeMap::new();
+    for risk in trade_risks {
+        if risk.trade_id.trim().is_empty() {
+            return Err(LedgerError::EmptyField {
+                context: "TradeRisk",
+                field: "trade_id",
+            });
+        }
+        validate_currency("TradeRisk", &risk.trade_id, &risk.currency)?;
+        if let Some(initial_risk) = risk.initial_risk {
+            if initial_risk.scale() > MAX_INPUT_SCALE {
+                return Err(LedgerError::ScaleOutOfBounds {
+                    context: "TradeRisk",
+                    identifier: risk.trade_id.clone(),
+                    field: "initial_risk",
+                    scale: initial_risk.scale(),
+                    max_scale: MAX_INPUT_SCALE,
+                });
+            }
+            if initial_risk < Decimal::ZERO {
+                return Err(LedgerError::NegativeInitialRisk {
+                    trade_id: risk.trade_id.clone(),
+                    initial_risk,
+                });
+            }
+            if initial_risk > MAX_INITIAL_RISK {
+                return Err(LedgerError::InitialRiskOutOfBounds {
+                    trade_id: risk.trade_id.clone(),
+                    initial_risk,
+                    max: MAX_INITIAL_RISK,
+                });
+            }
+        }
+        if map.insert(risk.trade_id.as_str(), risk).is_some() {
+            return Err(LedgerError::DuplicateTradeRisk {
+                trade_id: risk.trade_id.clone(),
             });
         }
     }
@@ -828,6 +1611,7 @@ fn encode_trade_id_segment(segment: &str) -> String {
     encoded
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_trade(
     state: ActiveTrade,
     key: &PositionKey,
@@ -836,16 +1620,31 @@ fn finalize_trade(
     multiplier_rational: &ExactRational,
     status: TradeStatus,
     closed_at: Option<UtcTimestamp>,
-) -> Result<(FillSortKey, Trade), LedgerError> {
+) -> Result<TradeRecord, LedgerError> {
     let last_fill_id = state
         .legs
         .last()
         .map(|leg| leg.fill_id.clone())
         .unwrap_or_default();
+    let last_exit_fill_id = state
+        .legs
+        .iter()
+        .rev()
+        .find(|leg| leg.role.is_exit())
+        .map(|leg| leg.fill_id.clone());
+
     let overflow = |field: &'static str| LedgerError::ArithmeticOverflow {
         account_id: key.account_id.clone(),
         contract: key.contract.clone(),
         fill_id: last_fill_id.clone(),
+        field,
+    };
+    let exit_overflow = |field: &'static str| LedgerError::ArithmeticOverflow {
+        account_id: key.account_id.clone(),
+        contract: key.contract.clone(),
+        fill_id: last_exit_fill_id
+            .clone()
+            .unwrap_or_else(|| last_fill_id.clone()),
         field,
     };
 
@@ -878,7 +1677,7 @@ fn finalize_trade(
                 .exit_proceeds_points
                 .checked_div(&state.exit_quantity)
                 .and_then(|avg| avg.to_rounded_decimal())
-                .ok_or_else(|| overflow("average_exit_price"))?,
+                .ok_or_else(|| exit_overflow("average_exit_price"))?,
         )
     } else {
         None
@@ -894,7 +1693,50 @@ fn finalize_trade(
         .exit_proceeds_points
         .checked_mul(multiplier_rational)
         .and_then(|val| val.to_rounded_decimal())
-        .ok_or_else(|| overflow("exit_notional"))?;
+        .ok_or_else(|| exit_overflow("exit_notional"))?;
+
+    let realized_gross_pnl = state
+        .realized_gross_pnl
+        .to_rounded_decimal()
+        .ok_or_else(|| exit_overflow("realized_gross_pnl"))?;
+    let realized_commission = state
+        .realized_commission
+        .to_monetary_amount()
+        .ok_or_else(|| exit_overflow("realized_commission"))?;
+    let realized_fee = state
+        .realized_fee
+        .to_monetary_amount()
+        .ok_or_else(|| exit_overflow("realized_fee"))?;
+    let realized_cost_exact = state
+        .realized_commission
+        .checked_add(&state.realized_fee)
+        .ok_or_else(|| exit_overflow("realized_cost"))?;
+    let realized_cost = realized_cost_exact
+        .to_monetary_amount()
+        .ok_or_else(|| exit_overflow("realized_cost"))?;
+    let realized_net_pnl =
+        ExactSignedAmount::from_gross_minus_cost(&state.realized_gross_pnl, &realized_cost_exact)
+            .and_then(|net| net.to_monetary_amount())
+            .ok_or_else(|| exit_overflow("realized_net_pnl"))?;
+
+    let open_commission = state
+        .open_commission
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("open_commission"))?;
+    let open_fee = state
+        .open_fee
+        .to_monetary_amount()
+        .ok_or_else(|| overflow("open_fee"))?;
+    let open_cost = state
+        .open_commission
+        .checked_add(&state.open_fee)
+        .and_then(|cost| cost.to_monetary_amount())
+        .ok_or_else(|| overflow("open_cost"))?;
+
+    let r_multiple = state
+        .r_state
+        .to_r_multiple()
+        .ok_or_else(|| exit_overflow("r_multiple"))?;
 
     let open_average_entry_price = match status {
         TradeStatus::Open => Some(state.open_avg_entry_price),
@@ -906,6 +1748,7 @@ fn finalize_trade(
         account_id: key.account_id.clone(),
         contract: key.contract.clone(),
         instrument: spec.instrument.clone(),
+        currency: spec.currency.clone(),
         contract_multiplier: multiplier,
         side: state.side,
         status,
@@ -920,11 +1763,557 @@ fn finalize_trade(
         average_exit_price,
         entry_notional,
         exit_notional,
+        realized_gross_pnl,
+        realized_commission,
+        realized_fee,
+        realized_cost,
+        realized_net_pnl,
+        open_commission,
+        open_fee,
+        open_cost,
+        initial_risk: state.initial_risk,
+        r_multiple,
         has_missing_fee: state.has_missing_fee,
+        has_missing_cost: state.has_missing_cost,
         legs: state.legs,
     };
 
-    Ok((state.opening_sort_key, trade))
+    Ok(TradeRecord {
+        opening_sort_key: state.opening_sort_key,
+        trade,
+        last_fill_id,
+    })
+}
+
+fn update_open_pool(
+    known_sum: &ExactRational,
+    unknown_count: u64,
+    old: &ExactCost,
+    new: &ExactCost,
+) -> Option<(ExactRational, u64)> {
+    let (after_remove_sum, after_remove_unknown) = match old {
+        ExactCost::Known(prev) => (known_sum.checked_sub(prev)?, unknown_count),
+        ExactCost::Unknown => (known_sum.clone(), unknown_count.checked_sub(1)?),
+    };
+    let (next_sum, next_unknown) = match new {
+        ExactCost::Known(next) => (after_remove_sum.checked_add(next)?, after_remove_unknown),
+        ExactCost::Unknown => (after_remove_sum, after_remove_unknown.checked_add(1)?),
+    };
+    Some((next_sum, next_unknown))
+}
+
+struct SummaryAccumulator {
+    closed_trade_count: u64,
+    open_trade_count: u64,
+    missing_cost_trade_count: u64,
+    realized_gross_pnl: SignedRational,
+    realized_commission: ExactCost,
+    realized_fee: ExactCost,
+    known_open_commission: ExactRational,
+    unknown_open_commission_count: u64,
+    known_open_fee: ExactRational,
+    unknown_open_fee_count: u64,
+    r_calculated_trade_count: u64,
+    r_state: ExactRState,
+}
+
+impl SummaryAccumulator {
+    fn new() -> Self {
+        Self {
+            closed_trade_count: 0,
+            open_trade_count: 0,
+            missing_cost_trade_count: 0,
+            realized_gross_pnl: SignedRational::zero(),
+            realized_commission: ExactCost::zero(),
+            realized_fee: ExactCost::zero(),
+            known_open_commission: ExactRational::zero(),
+            unknown_open_commission_count: 0,
+            known_open_fee: ExactRational::zero(),
+            unknown_open_fee_count: 0,
+            r_calculated_trade_count: 0,
+            r_state: ExactRState::NotCalculable,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_open_pool_update(
+        &mut self,
+        account_id: &str,
+        contract: &str,
+        fill_id: &str,
+        old_open_commission: &ExactCost,
+        old_open_fee: &ExactCost,
+        new_open_commission: &ExactCost,
+        new_open_fee: &ExactCost,
+        fields: SummaryFieldNames,
+    ) -> Result<(), LedgerError> {
+        let overflow = |field: &'static str| LedgerError::ArithmeticOverflow {
+            account_id: account_id.to_string(),
+            contract: contract.to_string(),
+            fill_id: fill_id.to_string(),
+            field,
+        };
+
+        let (next_comm_sum, next_comm_unknown) = update_open_pool(
+            &self.known_open_commission,
+            self.unknown_open_commission_count,
+            old_open_commission,
+            new_open_commission,
+        )
+        .ok_or_else(|| overflow(fields.open_commission))?;
+        if next_comm_unknown == 0 {
+            next_comm_sum
+                .to_rounded_decimal()
+                .ok_or_else(|| overflow(fields.open_commission))?;
+        }
+
+        let (next_fee_sum, next_fee_unknown) = update_open_pool(
+            &self.known_open_fee,
+            self.unknown_open_fee_count,
+            old_open_fee,
+            new_open_fee,
+        )
+        .ok_or_else(|| overflow(fields.open_fee))?;
+        if next_fee_unknown == 0 {
+            next_fee_sum
+                .to_rounded_decimal()
+                .ok_or_else(|| overflow(fields.open_fee))?;
+        }
+
+        if next_comm_unknown == 0 && next_fee_unknown == 0 {
+            next_comm_sum
+                .checked_add(&next_fee_sum)
+                .and_then(|sum| sum.to_rounded_decimal())
+                .ok_or_else(|| overflow(fields.open_cost))?;
+        }
+
+        self.known_open_commission = next_comm_sum;
+        self.unknown_open_commission_count = next_comm_unknown;
+        self.known_open_fee = next_fee_sum;
+        self.unknown_open_fee_count = next_fee_unknown;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_realized(
+        &mut self,
+        account_id: &str,
+        contract: &str,
+        fill_id: &str,
+        gross_pnl: &SignedRational,
+        realized_commission: &ExactCost,
+        realized_fee: &ExactCost,
+        delta_r: &ExactRState,
+        old_open_commission: &ExactCost,
+        old_open_fee: &ExactCost,
+        new_open_commission: &ExactCost,
+        new_open_fee: &ExactCost,
+        fields: SummaryFieldNames,
+    ) -> Result<(), LedgerError> {
+        let overflow = |field: &'static str| LedgerError::ArithmeticOverflow {
+            account_id: account_id.to_string(),
+            contract: contract.to_string(),
+            fill_id: fill_id.to_string(),
+            field,
+        };
+
+        let new_gross = self
+            .realized_gross_pnl
+            .checked_add(gross_pnl)
+            .ok_or_else(|| overflow(fields.realized_gross_pnl))?;
+        new_gross
+            .to_rounded_decimal()
+            .ok_or_else(|| overflow(fields.realized_gross_pnl))?;
+
+        let new_realized_comm = self
+            .realized_commission
+            .checked_add(realized_commission)
+            .ok_or_else(|| overflow(fields.realized_commission))?;
+        new_realized_comm
+            .to_monetary_amount()
+            .ok_or_else(|| overflow(fields.realized_commission))?;
+
+        let new_realized_fee = self
+            .realized_fee
+            .checked_add(realized_fee)
+            .ok_or_else(|| overflow(fields.realized_fee))?;
+        new_realized_fee
+            .to_monetary_amount()
+            .ok_or_else(|| overflow(fields.realized_fee))?;
+
+        let new_realized_cost = new_realized_comm
+            .checked_add(&new_realized_fee)
+            .ok_or_else(|| overflow(fields.realized_cost))?;
+        new_realized_cost
+            .to_monetary_amount()
+            .ok_or_else(|| overflow(fields.realized_cost))?;
+
+        ExactSignedAmount::from_gross_minus_cost(&new_gross, &new_realized_cost)
+            .and_then(|net| net.to_monetary_amount())
+            .ok_or_else(|| overflow(fields.realized_net_pnl))?;
+
+        let next_r_state = match delta_r {
+            ExactRState::NotCalculable => self.r_state.clone(),
+            ExactRState::Unknown => ExactRState::Unknown,
+            ExactRState::Calculated(r) => match &self.r_state {
+                ExactRState::NotCalculable => ExactRState::Calculated(r.clone()),
+                ExactRState::Calculated(prev) => {
+                    let sum = prev
+                        .checked_add(r)
+                        .ok_or_else(|| overflow(fields.total_r))?;
+                    sum.to_rounded_decimal()
+                        .ok_or_else(|| overflow(fields.total_r))?;
+                    ExactRState::Calculated(sum)
+                }
+                ExactRState::Unknown => ExactRState::Unknown,
+            },
+        };
+
+        self.apply_open_pool_update(
+            account_id,
+            contract,
+            fill_id,
+            old_open_commission,
+            old_open_fee,
+            new_open_commission,
+            new_open_fee,
+            fields,
+        )?;
+
+        self.realized_gross_pnl = new_gross;
+        self.realized_commission = new_realized_comm;
+        self.realized_fee = new_realized_fee;
+        self.r_state = next_r_state;
+        Ok(())
+    }
+
+    fn apply_trade_counts(
+        &mut self,
+        record: &TradeRecord,
+        fields: SummaryFieldNames,
+    ) -> Result<(), LedgerError> {
+        let count_overflow = |field: &'static str| LedgerError::ArithmeticOverflow {
+            account_id: record.trade.account_id.clone(),
+            contract: record.trade.contract.clone(),
+            fill_id: record.last_fill_id.clone(),
+            field,
+        };
+
+        match record.trade.status {
+            TradeStatus::Closed => {
+                self.closed_trade_count = self
+                    .closed_trade_count
+                    .checked_add(1)
+                    .ok_or_else(|| count_overflow(fields.trade_count))?;
+            }
+            TradeStatus::Open => {
+                self.open_trade_count = self
+                    .open_trade_count
+                    .checked_add(1)
+                    .ok_or_else(|| count_overflow(fields.trade_count))?;
+            }
+        }
+        if record.trade.has_missing_cost {
+            self.missing_cost_trade_count = self
+                .missing_cost_trade_count
+                .checked_add(1)
+                .ok_or_else(|| count_overflow(fields.trade_count))?;
+        }
+        if record.trade.r_multiple.is_calculated() {
+            self.r_calculated_trade_count = self
+                .r_calculated_trade_count
+                .checked_add(1)
+                .ok_or_else(|| count_overflow(fields.total_r))?;
+        }
+        Ok(())
+    }
+
+    fn into_currency_summary(self, currency: String) -> CurrencySummary {
+        let realized_gross_pnl = self
+            .realized_gross_pnl
+            .to_rounded_decimal()
+            .expect("validated during accumulation");
+        let realized_commission = self
+            .realized_commission
+            .to_monetary_amount()
+            .expect("validated during accumulation");
+        let realized_fee = self
+            .realized_fee
+            .to_monetary_amount()
+            .expect("validated during accumulation");
+        let realized_cost_exact = self
+            .realized_commission
+            .checked_add(&self.realized_fee)
+            .expect("validated during accumulation");
+        let realized_cost = realized_cost_exact
+            .to_monetary_amount()
+            .expect("validated during accumulation");
+        let realized_net_pnl = ExactSignedAmount::from_gross_minus_cost(
+            &self.realized_gross_pnl,
+            &realized_cost_exact,
+        )
+        .and_then(|net| net.to_monetary_amount())
+        .expect("validated during accumulation");
+
+        let open_commission = if self.unknown_open_commission_count == 0 {
+            MonetaryAmount::Known(
+                self.known_open_commission
+                    .to_rounded_decimal()
+                    .expect("validated during accumulation"),
+            )
+        } else {
+            MonetaryAmount::Unknown
+        };
+        let open_fee = if self.unknown_open_fee_count == 0 {
+            MonetaryAmount::Known(
+                self.known_open_fee
+                    .to_rounded_decimal()
+                    .expect("validated during accumulation"),
+            )
+        } else {
+            MonetaryAmount::Unknown
+        };
+        let open_cost =
+            if self.unknown_open_commission_count == 0 && self.unknown_open_fee_count == 0 {
+                MonetaryAmount::Known(
+                    self.known_open_commission
+                        .checked_add(&self.known_open_fee)
+                        .and_then(|sum| sum.to_rounded_decimal())
+                        .expect("validated during accumulation"),
+                )
+            } else {
+                MonetaryAmount::Unknown
+            };
+        let total_r = self
+            .r_state
+            .to_r_multiple()
+            .expect("validated during accumulation");
+
+        CurrencySummary {
+            currency,
+            closed_trade_count: self.closed_trade_count,
+            open_trade_count: self.open_trade_count,
+            missing_cost_trade_count: self.missing_cost_trade_count,
+            realized_gross_pnl,
+            realized_commission,
+            realized_fee,
+            realized_cost,
+            realized_net_pnl,
+            open_commission,
+            open_fee,
+            open_cost,
+            r_calculated_trade_count: self.r_calculated_trade_count,
+            total_r,
+        }
+    }
+
+    fn into_account_currency_summary(
+        self,
+        account_id: String,
+        currency: String,
+    ) -> AccountCurrencySummary {
+        let base = self.into_currency_summary(currency);
+        AccountCurrencySummary {
+            account_id,
+            currency: base.currency,
+            closed_trade_count: base.closed_trade_count,
+            open_trade_count: base.open_trade_count,
+            missing_cost_trade_count: base.missing_cost_trade_count,
+            realized_gross_pnl: base.realized_gross_pnl,
+            realized_commission: base.realized_commission,
+            realized_fee: base.realized_fee,
+            realized_cost: base.realized_cost,
+            realized_net_pnl: base.realized_net_pnl,
+            open_commission: base.open_commission,
+            open_fee: base.open_fee,
+            open_cost: base.open_cost,
+            r_calculated_trade_count: base.r_calculated_trade_count,
+            total_r: base.total_r,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SummaryFieldNames {
+    trade_count: &'static str,
+    realized_gross_pnl: &'static str,
+    realized_commission: &'static str,
+    realized_fee: &'static str,
+    realized_cost: &'static str,
+    realized_net_pnl: &'static str,
+    open_commission: &'static str,
+    open_fee: &'static str,
+    open_cost: &'static str,
+    total_r: &'static str,
+}
+
+const CURRENCY_SUMMARY_FIELDS: SummaryFieldNames = SummaryFieldNames {
+    trade_count: "currency_trade_count",
+    realized_gross_pnl: "currency_realized_gross_pnl",
+    realized_commission: "currency_realized_commission",
+    realized_fee: "currency_realized_fee",
+    realized_cost: "currency_realized_cost",
+    realized_net_pnl: "currency_realized_net_pnl",
+    open_commission: "currency_open_commission",
+    open_fee: "currency_open_fee",
+    open_cost: "currency_open_cost",
+    total_r: "currency_total_r",
+};
+
+const ACCOUNT_CURRENCY_SUMMARY_FIELDS: SummaryFieldNames = SummaryFieldNames {
+    trade_count: "account_currency_trade_count",
+    realized_gross_pnl: "account_currency_realized_gross_pnl",
+    realized_commission: "account_currency_realized_commission",
+    realized_fee: "account_currency_realized_fee",
+    realized_cost: "account_currency_realized_cost",
+    realized_net_pnl: "account_currency_realized_net_pnl",
+    open_commission: "account_currency_open_commission",
+    open_fee: "account_currency_open_fee",
+    open_cost: "account_currency_open_cost",
+    total_r: "account_currency_total_r",
+};
+
+struct SummaryState {
+    by_account_currency: BTreeMap<(String, String), SummaryAccumulator>,
+    by_currency: BTreeMap<String, SummaryAccumulator>,
+}
+
+impl SummaryState {
+    fn new() -> Self {
+        Self {
+            by_account_currency: BTreeMap::new(),
+            by_currency: BTreeMap::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_open_pool_update(
+        &mut self,
+        account_id: &str,
+        contract: &str,
+        currency: &str,
+        fill_id: &str,
+        old_open_commission: &ExactCost,
+        old_open_fee: &ExactCost,
+        new_open_commission: &ExactCost,
+        new_open_fee: &ExactCost,
+    ) -> Result<(), LedgerError> {
+        self.by_account_currency
+            .entry((account_id.to_string(), currency.to_string()))
+            .or_insert_with(SummaryAccumulator::new)
+            .apply_open_pool_update(
+                account_id,
+                contract,
+                fill_id,
+                old_open_commission,
+                old_open_fee,
+                new_open_commission,
+                new_open_fee,
+                ACCOUNT_CURRENCY_SUMMARY_FIELDS,
+            )?;
+        self.by_currency
+            .entry(currency.to_string())
+            .or_insert_with(SummaryAccumulator::new)
+            .apply_open_pool_update(
+                account_id,
+                contract,
+                fill_id,
+                old_open_commission,
+                old_open_fee,
+                new_open_commission,
+                new_open_fee,
+                CURRENCY_SUMMARY_FIELDS,
+            )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_realized(
+        &mut self,
+        account_id: &str,
+        contract: &str,
+        currency: &str,
+        fill_id: &str,
+        gross_pnl: &SignedRational,
+        realized_commission: &ExactCost,
+        realized_fee: &ExactCost,
+        delta_r: &ExactRState,
+        old_open_commission: &ExactCost,
+        old_open_fee: &ExactCost,
+        new_open_commission: &ExactCost,
+        new_open_fee: &ExactCost,
+    ) -> Result<(), LedgerError> {
+        self.by_account_currency
+            .entry((account_id.to_string(), currency.to_string()))
+            .or_insert_with(SummaryAccumulator::new)
+            .apply_realized(
+                account_id,
+                contract,
+                fill_id,
+                gross_pnl,
+                realized_commission,
+                realized_fee,
+                delta_r,
+                old_open_commission,
+                old_open_fee,
+                new_open_commission,
+                new_open_fee,
+                ACCOUNT_CURRENCY_SUMMARY_FIELDS,
+            )?;
+        self.by_currency
+            .entry(currency.to_string())
+            .or_insert_with(SummaryAccumulator::new)
+            .apply_realized(
+                account_id,
+                contract,
+                fill_id,
+                gross_pnl,
+                realized_commission,
+                realized_fee,
+                delta_r,
+                old_open_commission,
+                old_open_fee,
+                new_open_commission,
+                new_open_fee,
+                CURRENCY_SUMMARY_FIELDS,
+            )?;
+        Ok(())
+    }
+
+    fn finalize(
+        mut self,
+        records: &[TradeRecord],
+    ) -> Result<(Vec<CurrencySummary>, Vec<AccountCurrencySummary>), LedgerError> {
+        for record in records {
+            self.by_account_currency
+                .entry((
+                    record.trade.account_id.clone(),
+                    record.trade.currency.clone(),
+                ))
+                .or_insert_with(SummaryAccumulator::new)
+                .apply_trade_counts(record, ACCOUNT_CURRENCY_SUMMARY_FIELDS)?;
+
+            self.by_currency
+                .entry(record.trade.currency.clone())
+                .or_insert_with(SummaryAccumulator::new)
+                .apply_trade_counts(record, CURRENCY_SUMMARY_FIELDS)?;
+        }
+
+        let currency_summaries = self
+            .by_currency
+            .into_iter()
+            .map(|(currency, acc)| acc.into_currency_summary(currency))
+            .collect();
+        let account_currency_summaries = self
+            .by_account_currency
+            .into_iter()
+            .map(|((account_id, currency), acc)| {
+                acc.into_account_currency_summary(account_id, currency)
+            })
+            .collect();
+
+        Ok((currency_summaries, account_currency_summaries))
+    }
 }
 
 #[cfg(test)]
@@ -932,7 +2321,7 @@ mod tests {
     use super::*;
     use crate::types::{
         parse_contract_multiplier, parse_exact_input_decimal, parse_fill_cost, parse_fill_price,
-        parse_fill_quantity, DecimalParseError, Side,
+        parse_fill_quantity, parse_initial_risk, DecimalParseError, Side,
         MAX_WORST_CASE_FILLS_BEFORE_NOTIONAL_OVERFLOW,
     };
 
@@ -948,6 +2337,7 @@ mod tests {
         ContractSpec {
             contract: "SYN-IDX".to_string(),
             instrument: "SYN-IDX".to_string(),
+            currency: "USD".to_string(),
             multiplier: dec("5"),
         }
     }
@@ -1080,17 +2470,66 @@ mod tests {
 
         // JSON deserialization rejects binary float numbers, over-scale strings, and over-bound strings.
         assert!(serde_json::from_str::<ContractSpec>(
-            r#"{"contract":"SYN-X","instrument":"SYN-X","multiplier":"1.00000000001"}"#
+            r#"{"contract":"SYN-X","instrument":"SYN-X","currency":"USD","multiplier":"1.00000000001"}"#
         )
         .is_err());
         assert!(serde_json::from_str::<ContractSpec>(
-            r#"{"contract":"SYN-X","instrument":"SYN-X","multiplier":"100001"}"#
+            r#"{"contract":"SYN-X","instrument":"SYN-X","currency":"USD","multiplier":"100001"}"#
         )
         .is_err());
         assert!(serde_json::from_str::<ContractSpec>(
-            r#"{"contract":"SYN-X","instrument":"SYN-X","multiplier":5.0}"#
+            r#"{"contract":"SYN-X","instrument":"SYN-X","currency":"USD","multiplier":5.0}"#
         )
         .is_err());
+        // Missing currency is rejected on ContractSpec JSON.
+        assert!(serde_json::from_str::<ContractSpec>(
+            r#"{"contract":"SYN-X","instrument":"SYN-X","multiplier":"5"}"#
+        )
+        .is_err());
+
+        // TradeRisk parsing & serde validation.
+        assert_eq!(parse_initial_risk("0"), Ok(dec("0")));
+        assert_eq!(parse_initial_risk("1000000000000"), Ok(MAX_INITIAL_RISK));
+        assert!(matches!(
+            parse_initial_risk("-1"),
+            Err(DecimalParseError::OutOfBounds {
+                field: "initial_risk",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_initial_risk("1000000000001"),
+            Err(DecimalParseError::OutOfBounds {
+                field: "initial_risk",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_initial_risk("1.00000000001"),
+            Err(DecimalParseError::ScaleExceedsMax {
+                scale: 11,
+                max_scale: 10,
+                ..
+            })
+        ));
+        assert!(serde_json::from_str::<TradeRisk>(
+            r#"{"tradeId":"DEMO-A:SYN-IDX:1","currency":"USD","initialRisk":100.5}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<TradeRisk>(
+            r#"{"tradeId":"DEMO-A:SYN-IDX:1","currency":"USD","initialRisk":"1.00000000001"}"#
+        )
+        .is_err());
+        let parsed_risk: TradeRisk = serde_json::from_str(
+            r#"{"tradeId":"DEMO-A:SYN-IDX:1","currency":"USD","initialRisk":"25.50"}"#,
+        )
+        .expect("valid TradeRisk JSON");
+        assert_eq!(parsed_risk.initial_risk, Some(dec("25.50")));
+        let parsed_null_risk: TradeRisk = serde_json::from_str(
+            r#"{"tradeId":"DEMO-A:SYN-IDX:1","currency":"USD","initialRisk":null}"#,
+        )
+        .expect("null initialRisk valid");
+        assert_eq!(parsed_null_risk.initial_risk, None);
         let json_over_precision = r#"{
             "fillId": "F1",
             "orderId": null,
@@ -1178,10 +2617,11 @@ mod tests {
             Err(LedgerError::DuplicateContractSpec { .. })
         ));
 
-        // Non-positive, out-of-bounds, and over-scale multiplier
+        // Non-positive, out-of-bounds, and over-scale multiplier; invalid currency
         let zero_mult = ContractSpec {
             contract: "SYN-IDX".to_string(),
             instrument: "SYN-IDX".to_string(),
+            currency: "USD".to_string(),
             multiplier: dec("0"),
         };
         assert!(matches!(
@@ -1191,6 +2631,7 @@ mod tests {
         let tiny_mult = ContractSpec {
             contract: "SYN-IDX".to_string(),
             instrument: "SYN-IDX".to_string(),
+            currency: "USD".to_string(),
             multiplier: dec("0.0000001"),
         };
         assert!(matches!(
@@ -1200,6 +2641,7 @@ mod tests {
         let huge_mult = ContractSpec {
             contract: "SYN-IDX".to_string(),
             instrument: "SYN-IDX".to_string(),
+            currency: "USD".to_string(),
             multiplier: dec("100001"),
         };
         assert!(matches!(
@@ -1209,6 +2651,7 @@ mod tests {
         let over_scale_mult = ContractSpec {
             contract: "SYN-IDX".to_string(),
             instrument: "SYN-IDX".to_string(),
+            currency: "USD".to_string(),
             multiplier: dec("1.00000000001"),
         };
         assert!(matches!(
@@ -1220,6 +2663,145 @@ mod tests {
                 max_scale: 10,
                 ..
             })
+        ));
+        let empty_currency = ContractSpec {
+            contract: "SYN-IDX".to_string(),
+            instrument: "SYN-IDX".to_string(),
+            currency: "   ".to_string(),
+            multiplier: dec("5"),
+        };
+        assert!(matches!(
+            calculate_positions_and_trades(&[], &[empty_currency]),
+            Err(LedgerError::EmptyField {
+                context: "ContractSpec",
+                field: "currency",
+            })
+        ));
+        let lowercase_currency = ContractSpec {
+            contract: "SYN-IDX".to_string(),
+            instrument: "SYN-IDX".to_string(),
+            currency: "usd".to_string(),
+            multiplier: dec("5"),
+        };
+        assert!(matches!(
+            calculate_positions_and_trades(&[], &[lowercase_currency]),
+            Err(LedgerError::InvalidCurrency {
+                context: "ContractSpec",
+                ..
+            })
+        ));
+
+        // TradeRisk validation: empty trade_id, invalid currency, negative, over-bound, over-scale, duplicate, currency mismatch.
+        let valid_close_fills = vec![
+            sample_fill("F1", "2026-01-05T14:30:00Z", Side::Buy, "1", "100"),
+            sample_fill("F2", "2026-01-05T14:31:00Z", Side::Sell, "1", "102"),
+        ];
+        assert!(matches!(
+            calculate_positions_and_trades_with_risks(
+                &valid_close_fills,
+                &[sample_contract()],
+                &[TradeRisk {
+                    trade_id: " ".to_string(),
+                    currency: "USD".to_string(),
+                    initial_risk: Some(dec("10")),
+                }],
+            ),
+            Err(LedgerError::EmptyField {
+                context: "TradeRisk",
+                field: "trade_id",
+            })
+        ));
+        assert!(matches!(
+            calculate_positions_and_trades_with_risks(
+                &valid_close_fills,
+                &[sample_contract()],
+                &[TradeRisk {
+                    trade_id: "DEMO-A:SYN-IDX:1".to_string(),
+                    currency: "usd".to_string(),
+                    initial_risk: Some(dec("10")),
+                }],
+            ),
+            Err(LedgerError::InvalidCurrency {
+                context: "TradeRisk",
+                ..
+            })
+        ));
+        assert!(matches!(
+            calculate_positions_and_trades_with_risks(
+                &valid_close_fills,
+                &[sample_contract()],
+                &[TradeRisk {
+                    trade_id: "DEMO-A:SYN-IDX:1".to_string(),
+                    currency: "USD".to_string(),
+                    initial_risk: Some(dec("-5")),
+                }],
+            ),
+            Err(LedgerError::NegativeInitialRisk { .. })
+        ));
+        assert!(matches!(
+            calculate_positions_and_trades_with_risks(
+                &valid_close_fills,
+                &[sample_contract()],
+                &[TradeRisk {
+                    trade_id: "DEMO-A:SYN-IDX:1".to_string(),
+                    currency: "USD".to_string(),
+                    initial_risk: Some(dec("1000000000001")),
+                }],
+            ),
+            Err(LedgerError::InitialRiskOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            calculate_positions_and_trades_with_risks(
+                &valid_close_fills,
+                &[sample_contract()],
+                &[TradeRisk {
+                    trade_id: "DEMO-A:SYN-IDX:1".to_string(),
+                    currency: "USD".to_string(),
+                    initial_risk: Some(dec("1.00000000001")),
+                }],
+            ),
+            Err(LedgerError::ScaleOutOfBounds {
+                context: "TradeRisk",
+                field: "initial_risk",
+                scale: 11,
+                max_scale: 10,
+                ..
+            })
+        ));
+        assert!(matches!(
+            calculate_positions_and_trades_with_risks(
+                &valid_close_fills,
+                &[sample_contract()],
+                &[
+                    TradeRisk {
+                        trade_id: "DEMO-A:SYN-IDX:1".to_string(),
+                        currency: "USD".to_string(),
+                        initial_risk: Some(dec("10")),
+                    },
+                    TradeRisk {
+                        trade_id: "DEMO-A:SYN-IDX:1".to_string(),
+                        currency: "USD".to_string(),
+                        initial_risk: Some(dec("20")),
+                    },
+                ],
+            ),
+            Err(LedgerError::DuplicateTradeRisk { .. })
+        ));
+        assert!(matches!(
+            calculate_positions_and_trades_with_risks(
+                &valid_close_fills,
+                &[sample_contract()],
+                &[TradeRisk {
+                    trade_id: "DEMO-A:SYN-IDX:1".to_string(),
+                    currency: "EUR".to_string(),
+                    initial_risk: Some(dec("10")),
+                }],
+            ),
+            Err(LedgerError::RiskCurrencyMismatch {
+                ref trade_currency,
+                ref risk_currency,
+                ..
+            }) if trade_currency == "USD" && risk_currency == "EUR"
         ));
 
         // Non-positive, out-of-bounds, and over-scale quantity
@@ -1356,9 +2938,29 @@ mod tests {
         let spec = ContractSpec {
             contract: "SYN-BACKSTOP".to_string(),
             instrument: "SYN-BACKSTOP".to_string(),
+            currency: "USD".to_string(),
             multiplier: dec("1"),
         };
-        let key = PositionKey::new("DEMO-A", "SYN-BACKSTOP");
+        let mut contract_map: BTreeMap<&str, &ContractSpec> = BTreeMap::new();
+        contract_map.insert(spec.contract.as_str(), &spec);
+        let no_risks: BTreeMap<&str, &TradeRisk> = BTreeMap::new();
+        fn make_entries<'a>(fills: &[&'a Fill]) -> Vec<(GlobalFillKey, &'a Fill)> {
+            let mut out: Vec<_> = fills
+                .iter()
+                .map(|&f| {
+                    (
+                        GlobalFillKey {
+                            fill_sort_key: f.sort_key(),
+                            account_id: f.account_id.clone(),
+                            contract: f.contract.clone(),
+                        },
+                        f,
+                    )
+                })
+                .collect();
+            out.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
+            out
+        }
 
         // Case 1: entry_notional crosses Decimal::MAX at F2 (5e28 + 5e28 = 1e29 > 7.92e28),
         // followed by a harmless F3 partial close.
@@ -1401,13 +3003,9 @@ mod tests {
             commission: None,
             fee: None,
         };
-        let entries = vec![
-            (f1.sort_key(), &f1),
-            (f2.sort_key(), &f2),
-            (f3.sort_key(), &f3),
-        ];
+        let entries = make_entries(&[&f1, &f2, &f3]);
         assert_eq!(
-            process_group_fills(&key, &spec, entries).err(),
+            process_sorted_fills(entries, &contract_map, &no_risks).err(),
             Some(LedgerError::ArithmeticOverflow {
                 account_id: "DEMO-A".to_string(),
                 contract: "SYN-BACKSTOP".to_string(),
@@ -1470,14 +3068,9 @@ mod tests {
             commission: None,
             fee: None,
         };
-        let exit_entries = vec![
-            (e0.sort_key(), &e0),
-            (e1.sort_key(), &e1),
-            (e2.sort_key(), &e2),
-            (e3.sort_key(), &e3),
-        ];
+        let exit_entries = make_entries(&[&e0, &e1, &e2, &e3]);
         assert_eq!(
-            process_group_fills(&key, &spec, exit_entries).err(),
+            process_sorted_fills(exit_entries, &contract_map, &no_risks).err(),
             Some(LedgerError::ArithmeticOverflow {
                 account_id: "DEMO-A".to_string(),
                 contract: "SYN-BACKSTOP".to_string(),
@@ -1527,18 +3120,289 @@ mod tests {
             commission: None,
             fee: None,
         };
-        let qty_entries = vec![
-            (q1.sort_key(), &q1),
-            (q2.sort_key(), &q2),
-            (q3.sort_key(), &q3),
-        ];
+        let qty_entries = make_entries(&[&q1, &q2, &q3]);
         assert_eq!(
-            process_group_fills(&key, &spec, qty_entries).err(),
+            process_sorted_fills(qty_entries, &contract_map, &no_risks).err(),
             Some(LedgerError::ArithmeticOverflow {
                 account_id: "DEMO-A".to_string(),
                 contract: "SYN-BACKSTOP".to_string(),
                 fill_id: "F2".to_string(),
                 field: "open_quantity",
+            })
+        );
+
+        // Case 4: realized_net_pnl crosses Decimal::MIN at F2:
+        // M0 opens Long 1 @ Decimal::MAX (entry_notional = Decimal::MAX, fits).
+        // F2 sells 1 @ 0.5 with commission 2:
+        //   gross = -(Decimal::MAX - 0.5) (fits!)
+        //   net   = -(Decimal::MAX - 0.5) - 2 = -(Decimal::MAX + 1.5) < Decimal::MIN -> overflows!
+        // Trailing F3 is never blamed.
+        let m0 = Fill {
+            fill_id: "M0".to_string(),
+            order_id: None,
+            sequence: Some(0),
+            timestamp_utc: ts("2026-01-05T14:29:00Z"),
+            account_id: "DEMO-A".to_string(),
+            contract: "SYN-BACKSTOP".to_string(),
+            side: Side::Buy,
+            quantity: dec("1"),
+            price: Decimal::MAX,
+            commission: Some(dec("0")),
+            fee: Some(dec("0")),
+        };
+        let m1 = Fill {
+            fill_id: "F2".to_string(),
+            order_id: None,
+            sequence: Some(1),
+            timestamp_utc: ts("2026-01-05T14:30:00Z"),
+            account_id: "DEMO-A".to_string(),
+            contract: "SYN-BACKSTOP".to_string(),
+            side: Side::Sell,
+            quantity: dec("1"),
+            price: dec("0.5"),
+            commission: Some(dec("2")),
+            fee: Some(dec("0")),
+        };
+        let m2 = Fill {
+            fill_id: "F3".to_string(),
+            order_id: None,
+            sequence: Some(2),
+            timestamp_utc: ts("2026-01-05T14:31:00Z"),
+            account_id: "DEMO-A".to_string(),
+            contract: "SYN-BACKSTOP".to_string(),
+            side: Side::Buy,
+            quantity: dec("1"),
+            price: dec("1"),
+            commission: Some(dec("0")),
+            fee: Some(dec("0")),
+        };
+        let net_entries = make_entries(&[&m0, &m1, &m2]);
+        assert_eq!(
+            process_sorted_fills(net_entries, &contract_map, &no_risks).err(),
+            Some(LedgerError::ArithmeticOverflow {
+                account_id: "DEMO-A".to_string(),
+                contract: "SYN-BACKSTOP".to_string(),
+                fill_id: "F2".to_string(),
+                field: "realized_net_pnl",
+            })
+        );
+
+        // Case 5: currency_realized_gross_pnl overflows across two valid closed trades,
+        // attributed directly to the second trade's closing fill (never a trailing third trade).
+        let t1_open = Fill {
+            fill_id: "T1-OPEN".to_string(),
+            order_id: None,
+            sequence: Some(1),
+            timestamp_utc: ts("2026-01-05T14:30:00Z"),
+            account_id: "DEMO-A".to_string(),
+            contract: "SYN-BACKSTOP".to_string(),
+            side: Side::Buy,
+            quantity: dec("1"),
+            price: dec("1"),
+            commission: Some(dec("0")),
+            fee: Some(dec("0")),
+        };
+        let t1_close = Fill {
+            fill_id: "T1-CLOSE".to_string(),
+            order_id: None,
+            sequence: Some(2),
+            timestamp_utc: ts("2026-01-05T14:31:00Z"),
+            account_id: "DEMO-A".to_string(),
+            contract: "SYN-BACKSTOP".to_string(),
+            side: Side::Sell,
+            quantity: dec("1"),
+            price: dec("50000000000000000000000000001"),
+            commission: Some(dec("0")),
+            fee: Some(dec("0")),
+        };
+        let t2_open = Fill {
+            fill_id: "T2-OPEN".to_string(),
+            order_id: None,
+            sequence: Some(3),
+            timestamp_utc: ts("2026-01-05T14:32:00Z"),
+            account_id: "DEMO-A".to_string(),
+            contract: "SYN-BACKSTOP".to_string(),
+            side: Side::Buy,
+            quantity: dec("1"),
+            price: dec("1"),
+            commission: Some(dec("0")),
+            fee: Some(dec("0")),
+        };
+        let t2_close = Fill {
+            fill_id: "T2-CLOSE".to_string(),
+            order_id: None,
+            sequence: Some(4),
+            timestamp_utc: ts("2026-01-05T14:33:00Z"),
+            account_id: "DEMO-A".to_string(),
+            contract: "SYN-BACKSTOP".to_string(),
+            side: Side::Sell,
+            quantity: dec("1"),
+            price: dec("50000000000000000000000000001"),
+            commission: Some(dec("0")),
+            fee: Some(dec("0")),
+        };
+        let t3_open = Fill {
+            fill_id: "T3-OPEN".to_string(),
+            order_id: None,
+            sequence: Some(5),
+            timestamp_utc: ts("2026-01-05T14:34:00Z"),
+            account_id: "DEMO-A".to_string(),
+            contract: "SYN-BACKSTOP".to_string(),
+            side: Side::Buy,
+            quantity: dec("1"),
+            price: dec("10"),
+            commission: Some(dec("0")),
+            fee: Some(dec("0")),
+        };
+        let t3_close = Fill {
+            fill_id: "T3-CLOSE".to_string(),
+            order_id: None,
+            sequence: Some(6),
+            timestamp_utc: ts("2026-01-05T14:35:00Z"),
+            account_id: "DEMO-A".to_string(),
+            contract: "SYN-BACKSTOP".to_string(),
+            side: Side::Sell,
+            quantity: dec("1"),
+            price: dec("11"),
+            commission: Some(dec("0")),
+            fee: Some(dec("0")),
+        };
+        let summary_entries = make_entries(&[
+            &t1_open, &t1_close, &t2_open, &t2_close, &t3_open, &t3_close,
+        ]);
+        assert_eq!(
+            process_sorted_fills(summary_entries, &contract_map, &no_risks).err(),
+            Some(LedgerError::ArithmeticOverflow {
+                account_id: "DEMO-A".to_string(),
+                contract: "SYN-BACKSTOP".to_string(),
+                fill_id: "T2-CLOSE".to_string(),
+                field: "account_currency_realized_gross_pnl",
+            })
+        );
+
+        // Case 6: Two separate accounts in the same currency each fit within Decimal::MAX
+        // individually (5e28 each), so account-level summaries succeed while the combined
+        // currency summary overflows immediately at DEMO-B's closing fill.
+        let b1_open = Fill {
+            fill_id: "B1-OPEN".to_string(),
+            order_id: None,
+            sequence: Some(1),
+            timestamp_utc: ts("2026-01-05T14:32:00Z"),
+            account_id: "DEMO-B".to_string(),
+            contract: "SYN-BACKSTOP".to_string(),
+            side: Side::Buy,
+            quantity: dec("1"),
+            price: dec("1"),
+            commission: Some(dec("0")),
+            fee: Some(dec("0")),
+        };
+        let b1_close = Fill {
+            fill_id: "B1-CLOSE".to_string(),
+            order_id: None,
+            sequence: Some(2),
+            timestamp_utc: ts("2026-01-05T14:33:00Z"),
+            account_id: "DEMO-B".to_string(),
+            contract: "SYN-BACKSTOP".to_string(),
+            side: Side::Sell,
+            quantity: dec("1"),
+            price: dec("50000000000000000000000000001"),
+            commission: Some(dec("0")),
+            fee: Some(dec("0")),
+        };
+        let cross_account_entries = make_entries(&[&t1_open, &t1_close, &b1_open, &b1_close]);
+        assert_eq!(
+            process_sorted_fills(cross_account_entries, &contract_map, &no_risks).err(),
+            Some(LedgerError::ArithmeticOverflow {
+                account_id: "DEMO-B".to_string(),
+                contract: "SYN-BACKSTOP".to_string(),
+                fill_id: "B1-CLOSE".to_string(),
+                field: "currency_realized_gross_pnl",
+            })
+        );
+
+        // Case 7: currency_total_r overflows across two accounts whose individual R fits
+        // (~5e28 each -> sum ~1e29 > Decimal::MAX), attributed to DEMO-B's closing fill.
+        let r_spec = ContractSpec {
+            contract: "SYN-ROVF".to_string(),
+            instrument: "SYN-ROVF".to_string(),
+            currency: "USD".to_string(),
+            multiplier: dec("100000"),
+        };
+        let r_fills = vec![
+            Fill {
+                fill_id: "RA-1".to_string(),
+                order_id: None,
+                sequence: Some(1),
+                timestamp_utc: ts("2026-01-05T14:30:00Z"),
+                account_id: "DEMO-A".to_string(),
+                contract: "SYN-ROVF".to_string(),
+                side: Side::Buy,
+                quantity: dec("1000000000"),
+                price: dec("1"),
+                commission: Some(dec("0")),
+                fee: Some(dec("0")),
+            },
+            Fill {
+                fill_id: "RA-2".to_string(),
+                order_id: None,
+                sequence: Some(2),
+                timestamp_utc: ts("2026-01-05T14:31:00Z"),
+                account_id: "DEMO-A".to_string(),
+                contract: "SYN-ROVF".to_string(),
+                side: Side::Sell,
+                quantity: dec("1000000000"),
+                price: dec("500000001"),
+                commission: Some(dec("0")),
+                fee: Some(dec("0")),
+            },
+            Fill {
+                fill_id: "RB-1".to_string(),
+                order_id: None,
+                sequence: Some(1),
+                timestamp_utc: ts("2026-01-05T14:32:00Z"),
+                account_id: "DEMO-B".to_string(),
+                contract: "SYN-ROVF".to_string(),
+                side: Side::Buy,
+                quantity: dec("1000000000"),
+                price: dec("1"),
+                commission: Some(dec("0")),
+                fee: Some(dec("0")),
+            },
+            Fill {
+                fill_id: "RB-2".to_string(),
+                order_id: None,
+                sequence: Some(2),
+                timestamp_utc: ts("2026-01-05T14:33:00Z"),
+                account_id: "DEMO-B".to_string(),
+                contract: "SYN-ROVF".to_string(),
+                side: Side::Sell,
+                quantity: dec("1000000000"),
+                price: dec("500000001"),
+                commission: Some(dec("0")),
+                fee: Some(dec("0")),
+            },
+        ];
+        // Each trade gross = 5e8 * 1e9 * 1e5 = 5e22. With initial_risk = 0.000001 (1e-6),
+        // each trade R = 5e28 (fits!), while USD currency total_r = 1e29 > Decimal::MAX.
+        let r_risks = vec![
+            TradeRisk {
+                trade_id: "DEMO-A:SYN-ROVF:1".to_string(),
+                currency: "USD".to_string(),
+                initial_risk: Some(dec("0.000001")),
+            },
+            TradeRisk {
+                trade_id: "DEMO-B:SYN-ROVF:1".to_string(),
+                currency: "USD".to_string(),
+                initial_risk: Some(dec("0.000001")),
+            },
+        ];
+        assert_eq!(
+            calculate_positions_and_trades_with_risks(&r_fills, &[r_spec], &r_risks).err(),
+            Some(LedgerError::ArithmeticOverflow {
+                account_id: "DEMO-B".to_string(),
+                contract: "SYN-ROVF".to_string(),
+                fill_id: "RB-2".to_string(),
+                field: "currency_total_r",
             })
         );
     }
@@ -1588,21 +3452,45 @@ mod tests {
     }
 
     #[test]
-    fn json_serialization_uses_decimal_strings_and_preserves_null_missing_fee() {
-        let fill = Fill {
-            fee: None,
-            ..sample_fill("F1", "2026-01-05T14:30:00Z", Side::Buy, "2.5", "4200.25")
-        };
+    fn json_serialization_uses_decimal_strings_and_preserves_unknown_and_not_calculable_states() {
+        let fills = vec![
+            Fill {
+                fee: None,
+                ..sample_fill("F1", "2026-01-05T14:30:00Z", Side::Buy, "2.5", "4200.25")
+            },
+            sample_fill("F2", "2026-01-05T14:35:00Z", Side::Sell, "1", "4202.25"),
+        ];
 
         let output =
-            calculate_positions_and_trades(&[fill], &[sample_contract()]).expect("valid sequence");
+            calculate_positions_and_trades(&fills, &[sample_contract()]).expect("valid sequence");
         let json = serde_json::to_value(&output).expect("serialize output");
 
-        assert_eq!(json["positions"][0]["quantity"], "2.5");
+        assert_eq!(json["positions"][0]["currency"], "USD");
+        assert_eq!(json["positions"][0]["quantity"], "1.5");
         assert_eq!(json["positions"][0]["averageEntryPrice"], "4200.25");
-        assert_eq!(json["positions"][0]["notionalValue"], "52503.125");
+        assert_eq!(json["positions"][0]["notionalValue"], "31501.875");
         assert_eq!(json["positions"][0]["hasMissingFee"], true);
+        assert_eq!(json["positions"][0]["hasMissingCost"], true);
+        assert_eq!(json["positions"][0]["openCost"]["state"], "unknown");
         assert!(json["trades"][0]["legs"][0]["fee"].is_null());
+        assert_eq!(json["trades"][0]["realizedGrossPnl"], "10");
+        assert_eq!(json["trades"][0]["realizedCost"]["state"], "unknown");
+        assert_eq!(json["trades"][0]["realizedNetPnl"]["state"], "unknown");
+        assert_eq!(json["trades"][0]["rMultiple"]["state"], "notCalculable");
+        assert_eq!(json["currencySummaries"][0]["currency"], "USD");
+        assert_eq!(json["currencySummaries"][0]["realizedGrossPnl"], "10");
+        assert_eq!(
+            json["currencySummaries"][0]["realizedCost"]["state"],
+            "unknown"
+        );
+        assert_eq!(
+            json["currencySummaries"][0]["realizedNetPnl"]["state"],
+            "unknown"
+        );
+        assert_eq!(
+            json["currencySummaries"][0]["totalR"]["state"],
+            "notCalculable"
+        );
 
         let decoded: CalculationOutput =
             serde_json::from_value(json).expect("deserialize round-trip");
@@ -1690,11 +3578,13 @@ mod tests {
             ContractSpec {
                 contract: "SYN-IDX".to_string(),
                 instrument: "SYN-IDX".to_string(),
+                currency: "USD".to_string(),
                 multiplier: dec("5"),
             },
             ContractSpec {
                 contract: "SYN-FRAC".to_string(),
                 instrument: "SYN-FRAC".to_string(),
+                currency: "EUR".to_string(),
                 multiplier: dec("1"),
             },
         ];

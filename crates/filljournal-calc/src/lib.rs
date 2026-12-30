@@ -1,20 +1,23 @@
-//! Pure position and trade calculation crate for FillJournal.
+//! Pure position, trade, realized P&L, cost, and R calculation crate for FillJournal.
 //!
-//! This crate reconstructs open positions and trades from UTC execution fills
-//! using the weighted average price method with base-10 [`Decimal`] values.
-//! It has no Tauri, database, network, or system-clock dependencies.
+//! This crate reconstructs open positions, trades, realized gross/net P&L,
+//! proportionally allocated execution costs, R-multiples, and currency-separated
+//! summaries from UTC execution fills using the weighted average price method
+//! with base-10 [`Decimal`] values and exact arbitrary-precision rational
+//! intermediates. It has no Tauri, database, network, or system-clock dependencies.
 //!
 //! # Intake Bounds and Capacity
 //!
 //! To prevent decimal overflow in realistic trading workloads while keeping
 //! checked arithmetic as a strict backstop:
 //! - Fractional scale: at most [`MAX_INPUT_SCALE`] (`10`) decimal places on all
-//!   input quantities, prices, multipliers, commissions, and fees
+//!   input quantities, prices, multipliers, commissions, fees, and initial risks
 //! - Fill quantity: `0 < quantity <=` [`MAX_FILL_QUANTITY`] (`1e9`)
 //! - Fill price: `0 < price <=` [`MAX_FILL_PRICE`] (`1e9`)
 //! - Contract multiplier: [`MIN_CONTRACT_MULTIPLIER`] (`1e-6`) `<= multiplier <=`
 //!   [`MAX_CONTRACT_MULTIPLIER`] (`1e5`)
-//! - Optional commission and fee: `0 <= value <=` [`MAX_FILL_COST`] (`1e12`)
+//! - Optional commission, fee, and initial monetary risk: `0 <= value <=`
+//!   [`MAX_FILL_COST`] / [`MAX_INITIAL_RISK`] (`1e12`)
 //!
 //! Worst-case single-fill notional is `1e9 * 1e9 * 1e5 = 1e23`. Because
 //! `Decimal::MAX = 79_228_162_514_264_337_593_543_950_335` (`~7.9228e28`),
@@ -32,14 +35,16 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub use engine::calculate_positions_and_trades;
+pub use engine::{calculate_positions_and_trades, calculate_positions_and_trades_with_risks};
 pub use rust_decimal::Decimal;
 pub use timestamp::{TimestampError, UtcTimestamp};
 pub use types::{
     parse_contract_multiplier, parse_exact_input_decimal, parse_fill_cost, parse_fill_price,
-    parse_fill_quantity, CalculationOutput, ContractSpec, DecimalParseError, Fill, FillSortKey,
-    LedgerError, LegRole, Position, PositionKey, PositionSide, Side, Trade, TradeLeg, TradeStatus,
-    MAX_CONTRACT_MULTIPLIER, MAX_FILL_COST, MAX_FILL_PRICE, MAX_FILL_QUANTITY, MAX_INPUT_SCALE,
+    parse_fill_quantity, parse_initial_risk, AccountCurrencySummary, CalculationOutput,
+    ContractSpec, CurrencySummary, DecimalParseError, Fill, FillSortKey, LedgerError, LegRole,
+    MonetaryAmount, Position, PositionKey, PositionSide, RMultiple, Side, Trade, TradeLeg,
+    TradeRisk, TradeStatus, MAX_CONTRACT_MULTIPLIER, MAX_FILL_COST, MAX_FILL_PRICE,
+    MAX_FILL_QUANTITY, MAX_INITIAL_RISK, MAX_INPUT_SCALE,
     MAX_WORST_CASE_FILLS_BEFORE_NOTIONAL_OVERFLOW, MIN_CONTRACT_MULTIPLIER,
 };
 

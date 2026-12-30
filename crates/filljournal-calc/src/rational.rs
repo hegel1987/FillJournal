@@ -635,6 +635,149 @@ impl PartialOrd for ExactRational {
     }
 }
 
+/// Exact signed reduced arbitrary-precision rational `(-1)^negative * magnitude`.
+///
+/// Used internally for realized gross P&L, realized net P&L, R-multiples, and
+/// currency-level signed accumulators so intermediate results never lose
+/// precision, saturate, clamp, or produce `-0`.
+///
+/// Invariant: `negative` is always `false` when `magnitude.is_zero()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SignedRational {
+    negative: bool,
+    magnitude: ExactRational,
+}
+
+impl SignedRational {
+    pub(crate) fn zero() -> Self {
+        Self {
+            negative: false,
+            magnitude: ExactRational::zero(),
+        }
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
+        self.magnitude.is_zero()
+    }
+
+    pub(crate) fn from_non_negative(magnitude: ExactRational) -> Self {
+        Self {
+            negative: false,
+            magnitude,
+        }
+    }
+
+    pub(crate) fn from_parts(negative: bool, magnitude: ExactRational) -> Self {
+        Self {
+            negative: if magnitude.is_zero() { false } else { negative },
+            magnitude,
+        }
+    }
+
+    /// Computes exact `lhs - rhs` as a [`SignedRational`].
+    pub(crate) fn diff_non_negative(lhs: &ExactRational, rhs: &ExactRational) -> Option<Self> {
+        match lhs.cmp(rhs) {
+            Ordering::Equal => Some(Self::zero()),
+            Ordering::Greater => Some(Self::from_parts(false, lhs.checked_sub(rhs)?)),
+            Ordering::Less => Some(Self::from_parts(true, rhs.checked_sub(lhs)?)),
+        }
+    }
+
+    pub(crate) fn negate(&self) -> Self {
+        Self::from_parts(!self.negative, self.magnitude.clone())
+    }
+
+    pub(crate) fn checked_add(&self, rhs: &Self) -> Option<Self> {
+        if self.is_zero() {
+            return Some(rhs.clone());
+        }
+        if rhs.is_zero() {
+            return Some(self.clone());
+        }
+        if self.negative == rhs.negative {
+            let mag = self.magnitude.checked_add(&rhs.magnitude)?;
+            return Some(Self::from_parts(self.negative, mag));
+        }
+        match self.magnitude.cmp(&rhs.magnitude) {
+            Ordering::Equal => Some(Self::zero()),
+            Ordering::Greater => {
+                let mag = self.magnitude.checked_sub(&rhs.magnitude)?;
+                Some(Self::from_parts(self.negative, mag))
+            }
+            Ordering::Less => {
+                let mag = rhs.magnitude.checked_sub(&self.magnitude)?;
+                Some(Self::from_parts(rhs.negative, mag))
+            }
+        }
+    }
+
+    pub(crate) fn checked_sub(&self, rhs: &Self) -> Option<Self> {
+        self.checked_add(&rhs.negate())
+    }
+
+    pub(crate) fn checked_sub_non_negative(&self, rhs: &ExactRational) -> Option<Self> {
+        if rhs.is_zero() {
+            return Some(self.clone());
+        }
+        self.checked_sub(&Self::from_non_negative(rhs.clone()))
+    }
+
+    pub(crate) fn checked_mul_non_negative(&self, rhs: &ExactRational) -> Option<Self> {
+        if self.is_zero() || rhs.is_zero() {
+            return Some(Self::zero());
+        }
+        let mag = self.magnitude.checked_mul(rhs)?;
+        Some(Self::from_parts(self.negative, mag))
+    }
+
+    pub(crate) fn checked_div_non_negative(&self, rhs: &ExactRational) -> Option<Self> {
+        if rhs.is_zero() {
+            return None;
+        }
+        if self.is_zero() {
+            return Some(Self::zero());
+        }
+        let mag = self.magnitude.checked_div(rhs)?;
+        Some(Self::from_parts(self.negative, mag))
+    }
+
+    /// Converts this signed rational to the nearest representable [`Decimal`]
+    /// using round-half-even on exact ties for values in `[Decimal::MIN, Decimal::MAX]`.
+    ///
+    /// Returns `None` if `|self| > Decimal::MAX` (never saturates or clamps)
+    /// and always canonicalizes zero to non-negative `Decimal::ZERO`.
+    pub(crate) fn to_rounded_decimal(&self) -> Option<Decimal> {
+        let mag_dec = self.magnitude.to_rounded_decimal()?;
+        if mag_dec.is_zero() {
+            return Some(Decimal::ZERO);
+        }
+        if self.negative {
+            let mut neg = mag_dec;
+            neg.set_sign_negative(true);
+            Some(neg.normalize())
+        } else {
+            Some(mag_dec)
+        }
+    }
+}
+
+impl Ord for SignedRational {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.negative, other.negative) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => self.magnitude.cmp(&other.magnitude),
+            (true, true) => other.magnitude.cmp(&self.magnitude),
+        }
+    }
+}
+
+impl PartialOrd for SignedRational {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
@@ -1232,5 +1375,197 @@ mod tests {
             overflow_cases > 50,
             "expected >50 above-MAX overflow checks, got {overflow_cases}"
         );
+    }
+
+    #[test]
+    fn signed_rational_arithmetic_rounding_ties_overflow_and_canonical_zero() {
+        use num_bigint::BigUint as RefBigUint;
+
+        // Basic signed arithmetic and cancellation to canonical positive zero.
+        let pos_ten = SignedRational::from_non_negative(rat("10"));
+        let pos_fourteen = SignedRational::from_non_negative(rat("14"));
+        let diff = SignedRational::diff_non_negative(&rat("10"), &rat("14")).expect("diff");
+        assert_eq!(diff.to_rounded_decimal(), Some(dec("-4")));
+        let back_to_zero = diff
+            .checked_add(&SignedRational::from_non_negative(rat("4")))
+            .expect("cancel to zero");
+        assert!(back_to_zero.is_zero());
+        let zero_dec = back_to_zero.to_rounded_decimal().expect("zero");
+        assert_eq!(zero_dec, Decimal::ZERO);
+        assert!(!zero_dec.is_sign_negative());
+
+        // Exact repeating negative sum cancels cleanly without drift:
+        // (-1/3) + (-2/3) = -1, and (-1/3) + (1/3) = 0.
+        let neg_third =
+            SignedRational::from_parts(true, rat("1").checked_div(&rat("3")).expect("1/3"));
+        let neg_two_thirds =
+            SignedRational::from_parts(true, rat("2").checked_div(&rat("3")).expect("2/3"));
+        assert_eq!(
+            neg_third
+                .checked_add(&neg_two_thirds)
+                .expect("sum")
+                .to_rounded_decimal(),
+            Some(dec("-1"))
+        );
+        let cancel_thirds = neg_third
+            .checked_add(&SignedRational::from_non_negative(
+                rat("1").checked_div(&rat("3")).expect("1/3"),
+            ))
+            .expect("cancel");
+        assert_eq!(cancel_thirds.to_rounded_decimal(), Some(Decimal::ZERO));
+        assert!(!cancel_thirds
+            .to_rounded_decimal()
+            .expect("zero")
+            .is_sign_negative());
+
+        // Negative tiny midpoint tie `-0.5e-28` rounds half-even to canonical `+0` (never `-0`).
+        let ten = RefBigUint::from(10_u32);
+        let den_2e28 = RefBigUint::from(2_u32) * ten.pow(28);
+        let neg_half_ulp = SignedRational::from_parts(
+            true,
+            rat_from_num_bigint(&RefBigUint::from(1_u32), &den_2e28),
+        );
+        let rounded_zero = neg_half_ulp.to_rounded_decimal().expect("rounds to 0");
+        assert_eq!(rounded_zero, Decimal::ZERO);
+        assert!(!rounded_zero.is_sign_negative());
+        assert_eq!(rounded_zero.to_string(), "0");
+
+        // Negative `-1.5e-28` rounds half-even to `-2e-28`.
+        let neg_three_half_ulp = SignedRational::from_parts(
+            true,
+            rat_from_num_bigint(&RefBigUint::from(3_u32), &den_2e28),
+        );
+        assert_eq!(
+            neg_three_half_ulp.to_rounded_decimal(),
+            Some(dec("-0.0000000000000000000000000002"))
+        );
+
+        // Negative Decimal::MIN boundary fits, while -(Decimal::MAX + 0.1) overflows to None.
+        let min_rat = SignedRational::from_parts(
+            true,
+            ExactRational::from_non_negative_decimal(Decimal::MAX).expect("max"),
+        );
+        assert_eq!(min_rat.to_rounded_decimal(), Some(Decimal::MIN));
+        let below_min = min_rat
+            .checked_sub_non_negative(&rat("0.1"))
+            .expect("rational sub");
+        assert_eq!(below_min.to_rounded_decimal(), None);
+
+        // Negative mantissa-boundary gap matches symmetric nearest-representable rounding:
+        // -(2^96 / 10^20) = -792281625.14264337593543950336 -> -792281625.14264337593543950335
+        let factor = rat("28147.4976710656");
+        let neg_boundary =
+            SignedRational::from_parts(true, factor.checked_mul(&factor).expect("product"));
+        assert_eq!(
+            neg_boundary.to_rounded_decimal(),
+            Some(dec("-792281625.14264337593543950335"))
+        );
+
+        // Exact negative boundary-gap midpoint tie at scale 19->20 picks even -R:
+        // -792281625.142643375935439503375 -> -792281625.1426433759354395034
+        let mid_num = RefBigUint::from(MAX_DECIMAL_MANTISSA) * 2_u32 + 5_u32;
+        let mid_den = RefBigUint::from(2_u32) * ten.pow(20);
+        let neg_mid = SignedRational::from_parts(true, rat_from_num_bigint(&mid_num, &mid_den));
+        assert_eq!(
+            neg_mid.to_rounded_decimal(),
+            Some(dec("-792281625.1426433759354395034"))
+        );
+
+        // Ordering check across signs.
+        assert!(diff < SignedRational::zero());
+        assert!(SignedRational::zero() < pos_ten);
+        assert!(pos_ten < pos_fourteen);
+        assert!(neg_two_thirds < neg_third);
+    }
+
+    #[test]
+    fn property_signed_to_rounded_decimal_matches_signed_num_bigint_oracle() {
+        use num_bigint::BigUint as RefBigUint;
+
+        let ten = RefBigUint::from(10_u32);
+        let max_m = RefBigUint::from(MAX_DECIMAL_MANTISSA);
+
+        let mut prng: u64 = 0x516E_ED06_2026_1230;
+        let mut next_u64 = || -> u64 {
+            prng = prng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = prng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let mut checked_neg = 0usize;
+        let mut checked_overflow = 0usize;
+
+        for case in 0..400usize {
+            let negative = (next_u64() & 1) == 1 || case % 3 != 0;
+            let den = RefBigUint::from((next_u64() % 100_000) + 1);
+            let s = (next_u64() % 29) as u32;
+            let raw_hi = u128::from(next_u64());
+            let raw_lo = u128::from(next_u64());
+            let rand_m = ((raw_hi << 64) | raw_lo) % (MAX_DECIMAL_MANTISSA + 1);
+
+            let (num, full_den) = match case % 4 {
+                0 => {
+                    // Exact tie at random scale
+                    let q = rand_m % MAX_DECIMAL_MANTISSA;
+                    (
+                        (RefBigUint::from(q) * 2_u32 + 1_u32) * &den,
+                        RefBigUint::from(2_u32) * ten.pow(s) * &den,
+                    )
+                }
+                1 => {
+                    // Boundary gap
+                    let bs = (next_u64() % 28) as u32 + 1;
+                    let offset = (next_u64() % 600) as u32;
+                    ((&max_m * 100_u32 + offset) * &den, &den * ten.pow(bs + 2))
+                }
+                2 => {
+                    // Near +/- Decimal::MAX
+                    let delta = (next_u64() % 30) as u32;
+                    let n = if (next_u64() & 1) == 0 {
+                        (&max_m * 10_u32 + delta) * &den
+                    } else {
+                        (&max_m * 10_u32 - delta) * &den
+                    };
+                    (n, RefBigUint::from(10_u32) * &den)
+                }
+                _ => {
+                    // General signed ratio
+                    let n = RefBigUint::from(rand_m) * &den + (next_u64() % 1000);
+                    (n, ten.pow(s) * &den)
+                }
+            };
+
+            let mag_expected = reference_nearest_decimal(&num, &full_den);
+            let expected = mag_expected.map(|mag| {
+                if mag.is_zero() {
+                    Decimal::ZERO
+                } else if negative {
+                    let mut neg = mag;
+                    neg.set_sign_negative(true);
+                    neg.normalize()
+                } else {
+                    mag
+                }
+            });
+
+            let signed = SignedRational::from_parts(negative, rat_from_num_bigint(&num, &full_den));
+            let actual = signed.to_rounded_decimal();
+            assert_eq!(actual, expected, "signed oracle mismatch at case {case}");
+            if let Some(d) = actual {
+                if d.is_zero() {
+                    assert!(!d.is_sign_negative(), "must never emit -0");
+                }
+                if negative {
+                    checked_neg += 1;
+                }
+            } else {
+                checked_overflow += 1;
+            }
+        }
+
+        assert!(checked_neg > 200);
+        assert!(checked_overflow > 20);
     }
 }
