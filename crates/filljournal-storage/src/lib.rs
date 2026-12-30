@@ -1,0 +1,34 @@
+//! Local SQLite storage, versioned migrations, account and instrument
+//! management, and trade recalculation for FillJournal.
+//!
+//! Design invariants:
+//! - Reduced SQLite schema using `STRICT` tables, `PRAGMA journal_mode = WAL`,
+//!   and `PRAGMA foreign_keys = ON`.
+//! - Forward-only versioned migrations executed atomically inside
+//!   `BEGIN IMMEDIATE` transactions with SHA-256 checksums and
+//!   `PRAGMA user_version` tracking.
+//! - Existing databases are inspected in `SQLITE_OPEN_READ_ONLY` mode before
+//!   opening read-write so a database created by a newer schema version or an
+//!   unrelated application is never overwritten or modified.
+//! - Every decimal value (prices, quantities, multipliers, tick sizes, costs,
+//!   P&L, risks, R-multiples) is stored as an exact base-10 `TEXT` string,
+//!   never as `REAL`.
+//! - All trade, position, P&L, cost allocation, R-multiple, and summary
+//!   recalculations delegate strictly to [`filljournal_calc`].
+
+mod error;
+mod migrations;
+mod models;
+mod store;
+
+pub use error::StorageError;
+pub use migrations::{
+    sha256_hex, AppliedMigration, Migration, BUILTIN_MIGRATIONS, CURRENT_SCHEMA_VERSION,
+    FILLJOURNAL_APPLICATION_ID,
+};
+pub use models::{
+    AccountKind, AccountRecord, AssetClass, CreateAccountInput, CreateInstrumentInput,
+    InstrumentRecord, JournalInfo, NewFillInput, StoredFill, StoredTradeRisk, TradeRiskAnchor,
+    TradeRiskInput, UpdateAccountInput, UpdateInstrumentInput, MAX_SAFE_SEQUENCE,
+};
+pub use store::JournalStore;

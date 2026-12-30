@@ -4,23 +4,24 @@ FillJournal is an early scaffold of a local-first desktop trading journal.
 
 ## Status
 
-This repository currently contains only the initial v0.1 application scaffold:
+FillJournal is an early local-first desktop trading journal:
 
 - **Target platform (v0.1):** Windows desktop only.
-- **Backend:** Rust workspace with an isolated pure calculation crate (`crates/filljournal-calc`), a deterministic synthetic demo data generator (`crates/filljournal-demo`), and a Tauri 2 desktop shell (`src-tauri`).
+- **Backend:** Rust workspace with an isolated pure calculation crate (`crates/filljournal-calc`), a local SQLite storage and account management crate (`crates/filljournal-storage`), a deterministic synthetic demo data generator (`crates/filljournal-demo`), and a Tauri 2 desktop shell (`src-tauri`).
 - **Frontend:** React + TypeScript application bundled with Vite (`src/`).
-- **Transport:** Direct Tauri IPC (`@tauri-apps/api/core`) between the UI and Rust commands—no local HTTP server.
+- **Transport:** Versioned direct Tauri IPC (`v1_*` commands over `@tauri-apps/api/core`) between the UI and Rust commands—no local HTTP server.
 
 ## Repository Structure
 
 ```text
 .
 ├── crates/
-│   ├── filljournal-calc/   # Pure position and trade calculation crate and golden tests
-│   └── filljournal-demo/   # Seeded deterministic synthetic demo data generator
-├── src-tauri/              # Tauri 2 desktop application and IPC commands
-├── src/                    # React + TypeScript UI and Vitest tests
-└── .github/workflows/      # Windows CI workflow
+│   ├── filljournal-calc/    # Pure position, trade, P&L, cost, and R calculation crate
+│   ├── filljournal-storage/ # Reduced local SQLite WAL storage, migrations, accounts, and recalculation
+│   └── filljournal-demo/    # Seeded deterministic synthetic demo data generator
+├── src-tauri/               # Tauri 2 desktop application and versioned v1 IPC commands
+├── src/                     # React + TypeScript UI and Vitest tests
+└── .github/workflows/       # Windows CI workflow
 ```
 
 ## Development
@@ -69,6 +70,22 @@ cargo test -p filljournal-calc
 
 # Inspect the pure calculation crate dependency tree
 cargo tree -p filljournal-calc
+```
+
+## Local SQLite Storage & Account Management
+
+The `filljournal-storage` workspace crate provides local SQLite persistence for accounts, instruments, execution fills, trade initial risks, and recalculated trades/positions:
+
+- **Dedicated OS app-data database:** On first launch, the Tauri desktop app initializes an empty `filljournal.sqlite3` database strictly inside the operating system's application data directory (`app.path().app_data_dir()`). FillJournal never opens, reads, or writes external or unrelated databases.
+- **WAL, foreign keys, & `STRICT` schema:** Every connection enables and verifies `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, and `PRAGMA synchronous = FULL` over `STRICT` tables (`schema_migrations`, `accounts`, `instruments`, `fills`, `trade_risks`, `trades`, `trade_legs`, `positions`).
+- **Exact `TEXT` decimal storage:** Every quantity, price, multiplier, tick size, commission, fee, P&L, initial risk, and R-multiple is stored as an exact base-10 string in a `TEXT` column—never `REAL`. Missing commissions and fees remain SQL `NULL` and propagate as `MonetaryAmount::Unknown`.
+- **Safe, idempotent, versioned migrations:** Forward-only migrations run atomically inside `BEGIN IMMEDIATE` transactions with SHA-256 checksums and `PRAGMA user_version` tracking. Failed migrations roll back completely without corrupting the database. Existing files are inspected strictly in `SQLITE_OPEN_READ_ONLY` mode before opening read-write so databases with a newer schema version or unrelated SQLite files are never modified or overwritten.
+- **Account separation & calculation delegation:** Accounts remain strictly separated (`accounts`, per-account recalculation, and `UNIQUE (account_id, contract, fill_id)`). All trade, position, P&L, cost allocation, R-multiple, and summary recalculations delegate exclusively to `filljournal-calc` with no parallel calculation in the UI.
+- **Versioned Tauri IPC (`v1_*`):** `src-tauri` exposes versioned `v1_*` commands returning `{ apiVersion, schemaVersion, data }` envelopes and structured `{ apiVersion, code, message }` errors.
+
+```bash
+# Run migration and temporary-database integration tests
+cargo test -p filljournal-storage
 ```
 
 ## Synthetic Demo Data

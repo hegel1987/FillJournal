@@ -17,14 +17,14 @@ body {
 .app-shell {
   min-height: 100vh;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   padding: 2rem;
 }
 
 .card {
   width: 100%;
-  max-width: 34rem;
+  max-width: 56rem;
   background: #0f172a;
   border: 1px solid #1e293b;
   border-radius: 12px;
@@ -59,26 +59,61 @@ body {
 
 .actions {
   margin-top: 1.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.primary-button,
+.secondary-button,
+.small-button {
+  appearance: none;
+  border-radius: 8px;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .primary-button {
-  appearance: none;
   border: none;
-  border-radius: 8px;
   padding: 0.65rem 1.15rem;
   font-size: 0.95rem;
-  font-weight: 600;
   color: #042f2e;
   background: #2dd4bf;
-  cursor: pointer;
 }
 
 .primary-button:hover:not(:disabled) {
   background: #5eead4;
 }
 
-.primary-button:disabled {
-  opacity: 0.65;
+.secondary-button {
+  border: 1px solid #334155;
+  padding: 0.65rem 1.15rem;
+  font-size: 0.95rem;
+  color: #e2e8f0;
+  background: #1e293b;
+}
+
+.secondary-button:hover:not(:disabled) {
+  background: #334155;
+}
+
+.small-button {
+  border: 1px solid #334155;
+  padding: 0.3rem 0.65rem;
+  font-size: 0.8rem;
+  color: #e2e8f0;
+  background: #1e293b;
+}
+
+.small-button-danger {
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+}
+
+.primary-button:disabled,
+.secondary-button:disabled,
+.small-button:disabled {
+  opacity: 0.6;
   cursor: wait;
 }
 
@@ -93,7 +128,12 @@ body {
   border: 1px solid #1e3a5f;
 }
 
-.panel-success h2 {
+.panel-section {
+  background: #0d1629;
+  border: 1px solid #1e293b;
+}
+
+.panel h2 {
   margin: 0 0 0.75rem;
   font-size: 1rem;
   color: #f8fafc;
@@ -103,6 +143,26 @@ body {
   background: rgba(239, 68, 68, 0.12);
   border: 1px solid rgba(248, 113, 113, 0.4);
   color: #fecaca;
+}
+
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.75rem;
+}
+
+.section-header h2 {
+  margin: 0;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.85rem;
+  color: #94a3b8;
 }
 
 .status-list {
@@ -127,4 +187,102 @@ body {
   font-weight: 600;
   color: #f8fafc;
   text-align: right;
+}
+
+.account-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.account-form input,
+.account-form select,
+.section-header select {
+  background: #0b1120;
+  color: #e2e8f0;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  padding: 0.45rem 0.6rem;
+  font-size: 0.85rem;
+}
+
+.account-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.account-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.6rem 0.75rem;
+  background: #111c33;
+  border: 1px solid #1e293b;
+  border-radius: 6px;
+  font-size: 0.9rem;
+}
+
+.item-actions {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.pill {
+  display: inline-block;
+  font-size: 0.75rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  background: rgba(94, 234, 212, 0.12);
+  color: #5eead4;
+}
+
+.pill-muted {
+  background: rgba(148, 163, 184, 0.15);
+  color: #94a3b8;
+}
+
+.empty-state {
+  margin: 0;
+  font-size: 0.88rem;
+  color: #94a3b8;
+}
+
+.summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.summary-card {
+  background: #111c33;
+  border: 1px solid #1e3a5f;
+  border-radius: 6px;
+  padding: 0.75rem;
+  font-size: 0.85rem;
+  display: grid;
+  gap: 0.25rem;
+}
+
+.trades-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.trades-table th,
+.trades-table td {
+  text-align: left;
+  padding: 0.45rem 0.5rem;
+  border-bottom: 1px solid #1e293b;
+}
+
+.trades-table th {
+  color: #94a3b8;
+  font-weight: 600;
 }

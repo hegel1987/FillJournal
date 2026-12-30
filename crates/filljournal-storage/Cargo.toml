@@ -1,0 +1,16 @@
+[package]
+name = "filljournal-storage"
+description = "Local SQLite storage, migrations, account management, and trade recalculation for FillJournal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+filljournal-calc = { path = "../filljournal-calc" }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+filljournal-demo = { path = "../filljournal-demo" }
+serde_json = "1"
+tempfile = "3"

@@ -1,0 +1,2401 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::str::FromStr;
+
+use filljournal_calc::{
+    calculate_positions_and_trades, calculate_positions_and_trades_with_risks,
+    parse_contract_multiplier, parse_fill_cost, parse_fill_price, parse_fill_quantity,
+    parse_initial_risk, CalculationOutput, ContractSpec, Decimal, Fill, LegRole, MonetaryAmount,
+    Position, PositionSide, RMultiple, Side, Trade, TradeLeg, TradeRisk, TradeStatus, UtcTimestamp,
+};
+use rusqlite::config::DbConfig;
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
+
+use crate::error::StorageError;
+use crate::migrations::{
+    apply_pending_migrations, configure_and_verify_pragmas, current_utc_timestamp_string,
+    inspect_database_state, probe_active_wal_readonly_if_present,
+    probe_existing_database_immutable, validate_migration_list, AppliedMigration, Migration,
+    BUILTIN_MIGRATIONS,
+};
+use crate::models::{
+    canonical_decimal_string, normalize_optional_text, parse_tick_size, parse_trade_id_parts,
+    validate_currency, validate_identifier, validate_non_empty_text, validate_sequence,
+    AccountKind, AccountRecord, AssetClass, CreateAccountInput, CreateInstrumentInput,
+    InstrumentRecord, JournalInfo, NewFillInput, StoredFill, StoredTradeRisk, TradeRiskAnchor,
+    TradeRiskInput, UpdateAccountInput, UpdateInstrumentInput, MAX_SAFE_SEQUENCE,
+};
+
+/// Local SQLite journal store backed by WAL mode, foreign keys, versioned
+/// migrations, exact `TEXT` decimal storage, and `filljournal-calc` trade
+/// recalculation.
+#[derive(Debug)]
+pub struct JournalStore {
+    conn: Connection,
+    schema_version: u32,
+}
+
+impl JournalStore {
+    /// Opens or creates a FillJournal SQLite database at `path` using the
+    /// built-in versioned migrations.
+    ///
+    /// - If `path` does not exist (or is a 0-byte file), creates parent
+    ///   directories if needed and initializes an empty v1 database in WAL mode
+    ///   with `PRAGMA foreign_keys = ON`.
+    /// - If `path` already exists and is non-empty, inspects it in strictly
+    ///   read-only mode first so a newer schema version or unrelated database
+    ///   is never modified or overwritten.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_with_migrations(path, BUILTIN_MIGRATIONS)
+    }
+
+    /// Opens or creates a FillJournal SQLite database at `path` using a custom
+    /// migration sequence. Exposed for testing upgrade and failure-rollback
+    /// paths against temporary databases.
+    pub fn open_with_migrations(
+        path: impl AsRef<Path>,
+        migrations: &[Migration],
+    ) -> Result<Self, StorageError> {
+        let max_supported = validate_migration_list(migrations)?;
+        let path = path.as_ref();
+
+        let existing_non_empty = match std::fs::metadata(path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    return Err(StorageError::Validation {
+                        field: "database_path",
+                        detail: "database path points to a directory".to_string(),
+                    });
+                }
+                meta.len() > 0
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(StorageError::Io(err)),
+        };
+
+        if existing_non_empty {
+            // Strictly read-only immutable URI identification BEFORE any writable
+            // open, WAL switch, or migration so unrelated or newer-version
+            // databases are never modified and never get `-wal`/`-shm` sidecars.
+            probe_existing_database_immutable(path, migrations)?;
+            probe_active_wal_readonly_if_present(path, migrations)?;
+
+            let mut conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            // Prevent close-time WAL checkpointing while re-verifying recovered
+            // WAL state so an uncheckpointed newer schema version in `-wal` is
+            // rejected without modifying the main database file.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+            inspect_database_state(&conn, migrations, max_supported, false)?;
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+
+            configure_and_verify_pragmas(&conn, true)?;
+            let schema_version = apply_pending_migrations(&mut conn, migrations, false)?;
+            return Ok(Self {
+                conn,
+                schema_version,
+            });
+        }
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        // Apply initial migrations (setting `PRAGMA application_id` and
+        // `PRAGMA user_version`) directly to the main database file BEFORE
+        // switching to WAL mode so even an immediate post-init crash preserves
+        // FillJournal's application_id durably in page 1.
+        configure_and_verify_pragmas(&conn, false)?;
+        let schema_version = apply_pending_migrations(&mut conn, migrations, true)?;
+        configure_and_verify_pragmas(&conn, true)?;
+
+        Ok(Self {
+            conn,
+            schema_version,
+        })
+    }
+
+    /// Returns the active schema version of this database.
+    pub const fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    /// Returns all migration records stored in `schema_migrations` ordered by
+    /// version ascending.
+    pub fn applied_migrations(&self) -> Result<Vec<AppliedMigration>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT version, name, checksum, applied_at_utc
+             FROM schema_migrations
+             ORDER BY version ASC;",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let version_i64: i64 = row.get(0)?;
+            Ok((
+                version_i64,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            let (version_i64, name, checksum, applied_at_utc) = row?;
+            let version = u32::try_from(version_i64).map_err(|_| StorageError::CorruptData {
+                context: "schema_migrations.version",
+                detail: format!("invalid migration version {version_i64}"),
+            })?;
+            result.push(AppliedMigration {
+                version,
+                name,
+                checksum,
+                applied_at_utc,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Returns high-level storage diagnostics and row counts for this journal.
+    pub fn journal_info(&self) -> Result<JournalInfo, StorageError> {
+        let journal_mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+        let fk_raw: i64 = self
+            .conn
+            .query_row("PRAGMA foreign_keys;", [], |row| row.get(0))?;
+        let account_count = count_table(&self.conn, "accounts")?;
+        let instrument_count = count_table(&self.conn, "instruments")?;
+        let fill_count = count_table(&self.conn, "fills")?;
+        let trade_count = count_table(&self.conn, "trades")?;
+        let open_position_count = count_table(&self.conn, "positions")?;
+
+        Ok(JournalInfo {
+            schema_version: self.schema_version,
+            journal_mode: journal_mode.to_ascii_lowercase(),
+            foreign_keys_enabled: fk_raw == 1,
+            account_count,
+            instrument_count,
+            fill_count,
+            trade_count,
+            open_position_count,
+        })
+    }
+
+    /// Runs SQLite `PRAGMA integrity_check` and `PRAGMA foreign_key_check`.
+    pub fn integrity_check(&self) -> Result<(), StorageError> {
+        let mut stmt = self.conn.prepare("PRAGMA integrity_check;")?;
+        let mut rows = stmt.query([])?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            messages.push(row.get::<_, String>(0)?);
+        }
+        if messages != ["ok"] {
+            return Err(StorageError::IntegrityCheckFailed {
+                detail: messages.join("; "),
+            });
+        }
+
+        let mut fk_stmt = self.conn.prepare("PRAGMA foreign_key_check;")?;
+        let mut fk_rows = fk_stmt.query([])?;
+        let mut fk_violations = 0_u64;
+        while fk_rows.next()?.is_some() {
+            fk_violations += 1;
+        }
+        if fk_violations > 0 {
+            return Err(StorageError::ForeignKeyViolation {
+                detail: format!("PRAGMA foreign_key_check reported {fk_violations} violation(s)"),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Creates a new trading account.
+    pub fn create_account(
+        &mut self,
+        input: &CreateAccountInput,
+    ) -> Result<AccountRecord, StorageError> {
+        validate_identifier("account_id", &input.account_id)?;
+        let display_name = validate_non_empty_text("display_name", &input.display_name)?;
+        validate_currency("base_currency", &input.base_currency)?;
+        let broker = normalize_optional_text(input.broker.as_deref());
+        let notes = normalize_optional_text(input.notes.as_deref());
+        let now = current_utc_timestamp_string();
+
+        let result = self.conn.execute(
+            "INSERT INTO accounts (
+                account_id, display_name, account_kind, base_currency,
+                broker, is_archived, notes, created_at_utc, updated_at_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8);",
+            params![
+                input.account_id,
+                display_name,
+                input.account_kind.as_str(),
+                input.base_currency,
+                broker,
+                notes,
+                now,
+                now,
+            ],
+        );
+
+        if let Err(err) = result {
+            if is_unique_or_pk_violation(&err) {
+                return Err(StorageError::DuplicateAccount {
+                    account_id: input.account_id.clone(),
+                });
+            }
+            return Err(map_sqlite_error(err));
+        }
+
+        Ok(AccountRecord {
+            account_id: input.account_id.clone(),
+            display_name,
+            account_kind: input.account_kind,
+            base_currency: input.base_currency.clone(),
+            broker,
+            is_archived: false,
+            notes,
+            created_at_utc: now.clone(),
+            updated_at_utc: now,
+        })
+    }
+
+    /// Updates an existing trading account's mutable metadata.
+    pub fn update_account(
+        &mut self,
+        input: &UpdateAccountInput,
+    ) -> Result<AccountRecord, StorageError> {
+        validate_identifier("account_id", &input.account_id)?;
+        let display_name = validate_non_empty_text("display_name", &input.display_name)?;
+        validate_currency("base_currency", &input.base_currency)?;
+        let broker = normalize_optional_text(input.broker.as_deref());
+        let notes = normalize_optional_text(input.notes.as_deref());
+        let now = current_utc_timestamp_string();
+
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE accounts
+                 SET display_name = ?2,
+                     account_kind = ?3,
+                     base_currency = ?4,
+                     broker = ?5,
+                     is_archived = ?6,
+                     notes = ?7,
+                     updated_at_utc = ?8
+                 WHERE account_id = ?1;",
+                params![
+                    input.account_id,
+                    display_name,
+                    input.account_kind.as_str(),
+                    input.base_currency,
+                    broker,
+                    i64::from(input.is_archived),
+                    notes,
+                    now,
+                ],
+            )
+            .map_err(map_sqlite_error)?;
+
+        if affected == 0 {
+            return Err(StorageError::AccountNotFound {
+                account_id: input.account_id.clone(),
+            });
+        }
+
+        self.get_account(&input.account_id)?
+            .ok_or_else(|| StorageError::AccountNotFound {
+                account_id: input.account_id.clone(),
+            })
+    }
+
+    /// Archives or unarchives an existing trading account.
+    pub fn set_account_archived(
+        &mut self,
+        account_id: &str,
+        archived: bool,
+    ) -> Result<AccountRecord, StorageError> {
+        validate_identifier("account_id", account_id)?;
+        let now = current_utc_timestamp_string();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE accounts
+                 SET is_archived = ?2, updated_at_utc = ?3
+                 WHERE account_id = ?1;",
+                params![account_id, i64::from(archived), now],
+            )
+            .map_err(map_sqlite_error)?;
+
+        if affected == 0 {
+            return Err(StorageError::AccountNotFound {
+                account_id: account_id.to_string(),
+            });
+        }
+
+        self.get_account(account_id)?
+            .ok_or_else(|| StorageError::AccountNotFound {
+                account_id: account_id.to_string(),
+            })
+    }
+
+    /// Deletes an account if and only if no fills reference it.
+    pub fn delete_account(&mut self, account_id: &str) -> Result<bool, StorageError> {
+        validate_identifier("account_id", account_id)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE account_id = ?1);",
+            params![account_id],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if !exists {
+            return Err(StorageError::AccountNotFound {
+                account_id: account_id.to_string(),
+            });
+        }
+
+        let fill_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM fills WHERE account_id = ?1;",
+            params![account_id],
+            |row| row.get(0),
+        )?;
+        if fill_count > 0 {
+            return Err(StorageError::AccountHasFills {
+                account_id: account_id.to_string(),
+            });
+        }
+
+        tx.execute(
+            "DELETE FROM positions WHERE account_id = ?1;",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM trades WHERE account_id = ?1;",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM trade_risks WHERE account_id = ?1;",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM accounts WHERE account_id = ?1;",
+            params![account_id],
+        )
+        .map_err(map_sqlite_error)?;
+
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Fetches a single trading account by `account_id`.
+    pub fn get_account(&self, account_id: &str) -> Result<Option<AccountRecord>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT account_id, display_name, account_kind, base_currency,
+                        broker, is_archived, notes, created_at_utc, updated_at_utc
+                 FROM accounts
+                 WHERE account_id = ?1;",
+                params![account_id],
+                read_account_row,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    /// Lists trading accounts ordered deterministically by `account_id` ascending.
+    pub fn list_accounts(
+        &self,
+        include_archived: bool,
+    ) -> Result<Vec<AccountRecord>, StorageError> {
+        let sql = if include_archived {
+            "SELECT account_id, display_name, account_kind, base_currency,
+                    broker, is_archived, notes, created_at_utc, updated_at_utc
+             FROM accounts
+             ORDER BY account_id ASC;"
+        } else {
+            "SELECT account_id, display_name, account_kind, base_currency,
+                    broker, is_archived, notes, created_at_utc, updated_at_utc
+             FROM accounts
+             WHERE is_archived = 0
+             ORDER BY account_id ASC;"
+        };
+
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], read_account_row)?;
+        let mut accounts = Vec::new();
+        for row in rows {
+            accounts.push(row??);
+        }
+        Ok(accounts)
+    }
+
+    /// Creates a new instrument / contract specification.
+    pub fn create_instrument(
+        &mut self,
+        input: &CreateInstrumentInput,
+    ) -> Result<InstrumentRecord, StorageError> {
+        validate_identifier("symbol", &input.symbol)?;
+        let root_symbol = match &input.root_symbol {
+            None => input.symbol.clone(),
+            Some(root) => {
+                validate_identifier("root_symbol", root)?;
+                root.clone()
+            }
+        };
+        let name = validate_non_empty_text("name", &input.name)?;
+        validate_currency("currency", &input.currency)?;
+        let multiplier_dec = parse_contract_multiplier(&input.multiplier).map_err(|source| {
+            StorageError::DecimalParse {
+                field: "multiplier",
+                source,
+            }
+        })?;
+        let multiplier = canonical_decimal_string(multiplier_dec);
+        let tick_size = match &input.tick_size {
+            None => None,
+            Some(raw) => {
+                let parsed = parse_tick_size(raw).map_err(|source| StorageError::DecimalParse {
+                    field: "tick_size",
+                    source,
+                })?;
+                Some(canonical_decimal_string(parsed))
+            }
+        };
+        let now = current_utc_timestamp_string();
+
+        let result = self.conn.execute(
+            "INSERT INTO instruments (
+                symbol, root_symbol, name, asset_class, currency,
+                multiplier, tick_size, created_at_utc, updated_at_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+            params![
+                input.symbol,
+                root_symbol,
+                name,
+                input.asset_class.as_str(),
+                input.currency,
+                multiplier,
+                tick_size,
+                now,
+                now,
+            ],
+        );
+
+        if let Err(err) = result {
+            if is_unique_or_pk_violation(&err) {
+                return Err(StorageError::DuplicateInstrument {
+                    symbol: input.symbol.clone(),
+                });
+            }
+            return Err(map_sqlite_error(err));
+        }
+
+        Ok(InstrumentRecord {
+            symbol: input.symbol.clone(),
+            root_symbol,
+            name,
+            asset_class: input.asset_class,
+            currency: input.currency.clone(),
+            multiplier,
+            tick_size,
+            created_at_utc: now.clone(),
+            updated_at_utc: now,
+        })
+    }
+
+    /// Updates an existing instrument / contract specification.
+    ///
+    /// Atomically rejects currency changes while stored `trade_risks` for this
+    /// instrument remain denominated in a different currency so recalculation
+    /// cannot fail with a cross-currency mismatch.
+    pub fn update_instrument(
+        &mut self,
+        input: &UpdateInstrumentInput,
+    ) -> Result<InstrumentRecord, StorageError> {
+        validate_identifier("symbol", &input.symbol)?;
+        validate_identifier("root_symbol", &input.root_symbol)?;
+        let name = validate_non_empty_text("name", &input.name)?;
+        validate_currency("currency", &input.currency)?;
+        let multiplier_dec = parse_contract_multiplier(&input.multiplier).map_err(|source| {
+            StorageError::DecimalParse {
+                field: "multiplier",
+                source,
+            }
+        })?;
+        let multiplier = canonical_decimal_string(multiplier_dec);
+        let tick_size = match &input.tick_size {
+            None => None,
+            Some(raw) => {
+                let parsed = parse_tick_size(raw).map_err(|source| StorageError::DecimalParse {
+                    field: "tick_size",
+                    source,
+                })?;
+                Some(canonical_decimal_string(parsed))
+            }
+        };
+        let now = current_utc_timestamp_string();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing_currency: Option<String> = tx
+            .query_row(
+                "SELECT currency FROM instruments WHERE symbol = ?1;",
+                params![input.symbol],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(existing_currency) = existing_currency else {
+            return Err(StorageError::InstrumentNotFound {
+                symbol: input.symbol.clone(),
+            });
+        };
+
+        if existing_currency != input.currency {
+            let conflicting_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM trade_risks WHERE contract = ?1 AND currency != ?2;",
+                params![input.symbol, input.currency],
+                |row| row.get(0),
+            )?;
+            if conflicting_count > 0 {
+                return Err(StorageError::InstrumentCurrencyConflict {
+                    symbol: input.symbol.clone(),
+                    existing_currency,
+                    requested_currency: input.currency.clone(),
+                    conflicting_risk_count: u64::try_from(conflicting_count).unwrap_or(u64::MAX),
+                });
+            }
+        }
+
+        tx.execute(
+            "UPDATE instruments
+             SET root_symbol = ?2,
+                 name = ?3,
+                 asset_class = ?4,
+                 currency = ?5,
+                 multiplier = ?6,
+                 tick_size = ?7,
+                 updated_at_utc = ?8
+             WHERE symbol = ?1;",
+            params![
+                input.symbol,
+                input.root_symbol,
+                name,
+                input.asset_class.as_str(),
+                input.currency,
+                multiplier,
+                tick_size,
+                now,
+            ],
+        )
+        .map_err(map_sqlite_error)?;
+
+        tx.commit()?;
+
+        self.get_instrument(&input.symbol)?
+            .ok_or_else(|| StorageError::InstrumentNotFound {
+                symbol: input.symbol.clone(),
+            })
+    }
+
+    /// Deletes an instrument if and only if no fills reference it.
+    pub fn delete_instrument(&mut self, symbol: &str) -> Result<bool, StorageError> {
+        validate_identifier("symbol", symbol)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM instruments WHERE symbol = ?1);",
+            params![symbol],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if !exists {
+            return Err(StorageError::InstrumentNotFound {
+                symbol: symbol.to_string(),
+            });
+        }
+
+        let fill_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM fills WHERE contract = ?1;",
+            params![symbol],
+            |row| row.get(0),
+        )?;
+        if fill_count > 0 {
+            return Err(StorageError::InstrumentHasFills {
+                symbol: symbol.to_string(),
+            });
+        }
+
+        tx.execute(
+            "DELETE FROM positions WHERE contract = ?1;",
+            params![symbol],
+        )?;
+        tx.execute("DELETE FROM trades WHERE contract = ?1;", params![symbol])?;
+        tx.execute(
+            "DELETE FROM instruments WHERE symbol = ?1;",
+            params![symbol],
+        )
+        .map_err(map_sqlite_error)?;
+
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Fetches a single instrument by `symbol`.
+    pub fn get_instrument(&self, symbol: &str) -> Result<Option<InstrumentRecord>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT symbol, root_symbol, name, asset_class, currency,
+                        multiplier, tick_size, created_at_utc, updated_at_utc
+                 FROM instruments
+                 WHERE symbol = ?1;",
+                params![symbol],
+                read_instrument_row,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    /// Lists all instruments ordered deterministically by `symbol` ascending.
+    pub fn list_instruments(&self) -> Result<Vec<InstrumentRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT symbol, root_symbol, name, asset_class, currency,
+                    multiplier, tick_size, created_at_utc, updated_at_utc
+             FROM instruments
+             ORDER BY symbol ASC;",
+        )?;
+        let rows = stmt.query_map([], read_instrument_row)?;
+        let mut instruments = Vec::new();
+        for row in rows {
+            instruments.push(row??);
+        }
+        Ok(instruments)
+    }
+
+    /// Inserts a single validated execution fill.
+    pub fn insert_fill(&mut self, input: &NewFillInput) -> Result<StoredFill, StorageError> {
+        let mut inserted = self.insert_fills(std::slice::from_ref(input))?;
+        Ok(inserted.remove(0))
+    }
+
+    /// Inserts a batch of execution fills atomically inside a single transaction.
+    pub fn insert_fills(
+        &mut self,
+        inputs: &[NewFillInput],
+    ) -> Result<Vec<StoredFill>, StorageError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let validated: Vec<ValidatedFill> = inputs
+            .iter()
+            .map(validate_new_fill)
+            .collect::<Result<Vec<_>, _>>()?;
+        let now = current_utc_timestamp_string();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut stored = Vec::with_capacity(validated.len());
+        let mut touched_groups: BTreeSet<(String, String)> = BTreeSet::new();
+        for fill in validated {
+            let result = tx.execute(
+                "INSERT INTO fills (
+                    account_id, contract, fill_id, order_id, sequence,
+                    timestamp_utc, timestamp_secs, timestamp_subsec_nanos,
+                    side, quantity, price, commission, fee, created_at_utc
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);",
+                params![
+                    fill.account_id,
+                    fill.contract,
+                    fill.fill_id,
+                    fill.order_id,
+                    fill.sequence_i64,
+                    fill.timestamp_utc,
+                    fill.timestamp_secs,
+                    fill.timestamp_subsec_nanos,
+                    side_as_str(fill.side),
+                    fill.quantity,
+                    fill.price,
+                    fill.commission,
+                    fill.fee,
+                    now,
+                ],
+            );
+
+            if let Err(err) = result {
+                if is_unique_or_pk_violation(&err) {
+                    return Err(StorageError::DuplicateFill {
+                        account_id: fill.account_id,
+                        contract: fill.contract,
+                        fill_id: fill.fill_id,
+                    });
+                }
+                return Err(map_sqlite_error(err));
+            }
+
+            touched_groups.insert((fill.account_id.clone(), fill.contract.clone()));
+            let id = tx.last_insert_rowid();
+            stored.push(StoredFill {
+                id,
+                fill_id: fill.fill_id,
+                order_id: fill.order_id,
+                sequence: fill.sequence,
+                timestamp_utc: fill.timestamp_utc,
+                account_id: fill.account_id,
+                contract: fill.contract,
+                side: fill.side,
+                quantity: fill.quantity,
+                price: fill.price,
+                commission: fill.commission,
+                fee: fill.fee,
+                created_at_utc: now.clone(),
+            });
+        }
+
+        // Clear cached positional `trade_id` values for affected `(account_id, contract)`
+        // groups until recalculation refreshes them, preventing stale positional IDs
+        // from appearing after historical backfills while keeping stable opening-fill
+        // anchors intact.
+        for (account_id, contract) in touched_groups {
+            tx.execute(
+                "UPDATE trade_risks
+                 SET trade_id = NULL
+                 WHERE account_id = ?1 AND contract = ?2;",
+                params![account_id, contract],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    /// Deletes a stored fill by row ID and atomically recalculates derived trades
+    /// and positions for the affected account via `filljournal-calc`.
+    pub fn delete_fill(&mut self, fill_row_id: i64) -> Result<bool, StorageError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let account_id: Option<String> = tx
+            .query_row(
+                "SELECT account_id FROM fills WHERE id = ?1;",
+                params![fill_row_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let Some(account_id) = account_id else {
+            return Err(StorageError::FillNotFound { fill_row_id });
+        };
+
+        tx.execute("DELETE FROM fills WHERE id = ?1;", params![fill_row_id])?;
+        recalculate_account_in_tx(&tx, &account_id)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Fetches a single stored fill by row ID.
+    pub fn get_fill(&self, fill_row_id: i64) -> Result<Option<StoredFill>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, fill_id, order_id, sequence, timestamp_utc,
+                        account_id, contract, side, quantity, price,
+                        commission, fee, created_at_utc
+                 FROM fills
+                 WHERE id = ?1;",
+                params![fill_row_id],
+                read_fill_row,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    /// Lists stored fills optionally filtered by `account_id` and/or `contract`,
+    /// ordered deterministically by `filljournal-calc` realization order.
+    pub fn list_fills(
+        &self,
+        account_id: Option<&str>,
+        contract: Option<&str>,
+    ) -> Result<Vec<StoredFill>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, fill_id, order_id, sequence, timestamp_utc,
+                    account_id, contract, side, quantity, price,
+                    commission, fee, created_at_utc
+             FROM fills
+             WHERE (?1 IS NULL OR account_id = ?1)
+               AND (?2 IS NULL OR contract = ?2)
+             ORDER BY timestamp_secs ASC,
+                      timestamp_subsec_nanos ASC,
+                      (sequence IS NULL) ASC,
+                      sequence ASC,
+                      fill_id ASC,
+                      account_id ASC,
+                      contract ASC;",
+        )?;
+        let rows = stmt.query_map(params![account_id, contract], read_fill_row)?;
+        let mut fills = Vec::new();
+        for row in rows {
+            fills.push(row??);
+        }
+        Ok(fills)
+    }
+
+    /// Inserts or updates a user-provided initial monetary risk entry anchored
+    /// directly to the trade's stable opening fill
+    /// `(account_id, contract, opening_fill_id)` and opening leg fingerprint.
+    ///
+    /// Never resolves by mutable positional `trade_id`, so edits after
+    /// historical backfills always target the exact opening fill and can never
+    /// cross account boundaries or silently retarget another trade.
+    pub fn upsert_trade_risk(
+        &mut self,
+        input: &TradeRiskInput,
+    ) -> Result<StoredTradeRisk, StorageError> {
+        validate_identifier("account_id", &input.account_id)?;
+        validate_identifier("contract", &input.contract)?;
+        validate_identifier("opening_fill_id", &input.opening_fill_id)?;
+        validate_currency("currency", &input.currency)?;
+        let initial_risk = match &input.initial_risk {
+            None => None,
+            Some(raw) => {
+                let parsed =
+                    parse_initial_risk(raw).map_err(|source| StorageError::DecimalParse {
+                        field: "initial_risk",
+                        source,
+                    })?;
+                Some(canonical_decimal_string(parsed))
+            }
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let account_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE account_id = ?1);",
+            params![input.account_id],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if !account_exists {
+            return Err(StorageError::AccountNotFound {
+                account_id: input.account_id.clone(),
+            });
+        }
+
+        let instrument_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM instruments WHERE symbol = ?1);",
+            params![input.contract],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if !instrument_exists {
+            return Err(StorageError::InstrumentNotFound {
+                symbol: input.contract.clone(),
+            });
+        }
+
+        // Resolve the opening fill strictly within `input.account_id`'s live fills
+        // so cross-account anchors, missing fills, and non-opening fills are rejected.
+        let contracts = load_contract_specs_tx(&tx)?;
+        let account_fills = load_calc_fills_tx(&tx, Some(&input.account_id))?;
+        let account_calc = calculate_positions_and_trades(&account_fills, &contracts)?;
+        let trade = account_calc
+            .trades
+            .iter()
+            .find(|trade| {
+                trade.account_id == input.account_id
+                    && trade.contract == input.contract
+                    && trade
+                        .legs
+                        .first()
+                        .is_some_and(|leg| leg.fill_id == input.opening_fill_id)
+            })
+            .ok_or_else(|| StorageError::TradeNotFound {
+                trade_id: format!(
+                    "{}:{}:{}",
+                    input.account_id, input.contract, input.opening_fill_id
+                ),
+                account_id: input.account_id.clone(),
+            })?;
+
+        if trade.currency != input.currency {
+            return Err(StorageError::Validation {
+                field: "currency",
+                detail: format!(
+                    "trade opened by '{}' on '{}' is denominated in '{}', not '{}'",
+                    input.opening_fill_id, input.contract, trade.currency, input.currency
+                ),
+            });
+        }
+
+        let opening_leg = trade
+            .legs
+            .first()
+            .ok_or_else(|| StorageError::CorruptData {
+                context: "CalculationOutput.trades",
+                detail: format!("trade '{}' has no opening leg", trade.trade_id),
+            })?;
+        let opening_side = position_side_as_str(trade.side);
+        let opening_role = leg_role_as_str(opening_leg.role);
+        let opening_quantity = opening_leg.quantity.to_string();
+        let current_trade_id = trade.trade_id.clone();
+        let now = current_utc_timestamp_string();
+
+        // Clear any stale row pointing at this current positional trade_id before upserting.
+        tx.execute(
+            "UPDATE trade_risks
+             SET trade_id = NULL
+             WHERE trade_id = ?1
+               AND NOT (account_id = ?2 AND contract = ?3 AND opening_fill_id = ?4);",
+            params![
+                current_trade_id,
+                input.account_id,
+                input.contract,
+                input.opening_fill_id
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO trade_risks (
+                account_id, contract, opening_fill_id,
+                opening_side, opening_role, opening_quantity,
+                trade_id, currency, initial_risk, updated_at_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(account_id, contract, opening_fill_id) DO UPDATE SET
+                 opening_side = excluded.opening_side,
+                 opening_role = excluded.opening_role,
+                 opening_quantity = excluded.opening_quantity,
+                 trade_id = excluded.trade_id,
+                 currency = excluded.currency,
+                 initial_risk = excluded.initial_risk,
+                 updated_at_utc = excluded.updated_at_utc;",
+            params![
+                input.account_id,
+                input.contract,
+                input.opening_fill_id,
+                opening_side,
+                opening_role,
+                opening_quantity,
+                current_trade_id,
+                input.currency,
+                initial_risk,
+                now,
+            ],
+        )
+        .map_err(map_sqlite_error)?;
+
+        tx.commit()?;
+
+        Ok(StoredTradeRisk {
+            trade_id: Some(current_trade_id),
+            account_id: input.account_id.clone(),
+            contract: input.contract.clone(),
+            opening_fill_id: input.opening_fill_id.clone(),
+            currency: input.currency.clone(),
+            initial_risk,
+            updated_at_utc: now,
+        })
+    }
+
+    /// Deletes a stored trade risk entry by its stable opening-fill anchor
+    /// `(account_id, contract, opening_fill_id)`.
+    ///
+    /// Works identically for active, shifted, and invalidated (`trade_id = None`)
+    /// risk rows without ever relying on mutable positional trade IDs.
+    pub fn delete_trade_risk(&mut self, anchor: &TradeRiskAnchor) -> Result<bool, StorageError> {
+        validate_identifier("account_id", &anchor.account_id)?;
+        validate_identifier("contract", &anchor.contract)?;
+        validate_identifier("opening_fill_id", &anchor.opening_fill_id)?;
+        let affected = self.conn.execute(
+            "DELETE FROM trade_risks
+             WHERE account_id = ?1 AND contract = ?2 AND opening_fill_id = ?3;",
+            params![anchor.account_id, anchor.contract, anchor.opening_fill_id],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::TradeRiskNotFound {
+                trade_id: format!(
+                    "{}:{}:{}",
+                    anchor.account_id, anchor.contract, anchor.opening_fill_id
+                ),
+            });
+        }
+        Ok(true)
+    }
+
+    /// Lists stored trade risk entries, optionally filtered by `account_id`.
+    pub fn list_trade_risks(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<Vec<StoredTradeRisk>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT trade_id, account_id, contract, opening_fill_id,
+                    currency, initial_risk, updated_at_utc
+             FROM trade_risks
+             WHERE (?1 IS NULL OR account_id = ?1)
+             ORDER BY account_id ASC, contract ASC, opening_fill_id ASC;",
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| {
+            Ok(StoredTradeRisk {
+                trade_id: row.get(0)?,
+                account_id: row.get(1)?,
+                contract: row.get(2)?,
+                opening_fill_id: row.get(3)?,
+                currency: row.get(4)?,
+                initial_risk: row.get(5)?,
+                updated_at_utc: row.get(6)?,
+            })
+        })?;
+        let mut risks = Vec::new();
+        for row in rows {
+            risks.push(row?);
+        }
+        Ok(risks)
+    }
+
+    /// Recalculates all positions, trades, realized P&L, allocated costs, R,
+    /// and currency-separated summaries across the entire journal strictly from
+    /// stored fills using `filljournal-calc`, atomically replacing the derived
+    /// `trades`, `trade_legs`, and `positions` tables.
+    pub fn recalculate_all(&mut self) -> Result<CalculationOutput, StorageError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let output = recalculate_all_in_tx(&tx)?;
+        tx.commit()?;
+        Ok(output)
+    }
+
+    /// Recalculates positions, trades, realized P&L, allocated costs, R, and
+    /// currency-separated summaries strictly for a single account using
+    /// `filljournal-calc`, atomically replacing only that account's derived
+    /// `trades`, `trade_legs`, and `positions` rows while leaving all other
+    /// accounts untouched.
+    pub fn recalculate_account(
+        &mut self,
+        account_id: &str,
+    ) -> Result<CalculationOutput, StorageError> {
+        validate_identifier("account_id", account_id)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE account_id = ?1);",
+            params![account_id],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if !exists {
+            return Err(StorageError::AccountNotFound {
+                account_id: account_id.to_string(),
+            });
+        }
+
+        let output = recalculate_account_in_tx(&tx, account_id)?;
+        tx.commit()?;
+        Ok(output)
+    }
+
+    /// Reads persisted recalculated trades (with all legs) from SQLite,
+    /// optionally filtered by `account_id`, in deterministic `filljournal-calc`
+    /// order.
+    pub fn list_trades(&self, account_id: Option<&str>) -> Result<Vec<Trade>, StorageError> {
+        let mut legs_by_trade: BTreeMap<String, Vec<TradeLeg>> = BTreeMap::new();
+        {
+            let mut leg_stmt = self.conn.prepare(
+                "SELECT tl.trade_id, tl.fill_id, tl.order_id, tl.sequence, tl.timestamp_utc,
+                        tl.side, tl.role, tl.quantity, tl.fill_quantity, tl.price,
+                        tl.notional_value, tl.matched_entry_price, tl.position_quantity_after,
+                        tl.position_average_entry_price_after, tl.commission, tl.fee,
+                        tl.allocated_commission_state, tl.allocated_commission,
+                        tl.allocated_fee_state, tl.allocated_fee,
+                        tl.allocated_cost_state, tl.allocated_cost,
+                        tl.matched_entry_cost_state, tl.matched_entry_cost,
+                        tl.realized_gross_pnl,
+                        tl.realized_cost_state, tl.realized_cost,
+                        tl.realized_net_pnl_state, tl.realized_net_pnl
+                 FROM trade_legs tl
+                 INNER JOIN trades t ON t.trade_id = tl.trade_id
+                 WHERE (?1 IS NULL OR t.account_id = ?1)
+                 ORDER BY tl.trade_id ASC, tl.leg_index ASC;",
+            )?;
+            let rows = leg_stmt.query_map(params![account_id], read_trade_leg_row)?;
+            for row in rows {
+                let (trade_id, leg) = row??;
+                legs_by_trade.entry(trade_id).or_default().push(leg);
+            }
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT trade_id, account_id, contract, instrument, currency, contract_multiplier,
+                    side, status, opened_at_utc, closed_at_utc,
+                    entry_quantity, exit_quantity, open_quantity, max_quantity,
+                    average_entry_price, open_average_entry_price, average_exit_price,
+                    entry_notional, exit_notional, realized_gross_pnl,
+                    realized_commission_state, realized_commission,
+                    realized_fee_state, realized_fee,
+                    realized_cost_state, realized_cost,
+                    realized_net_pnl_state, realized_net_pnl,
+                    open_commission_state, open_commission,
+                    open_fee_state, open_fee,
+                    open_cost_state, open_cost,
+                    initial_risk, r_multiple_state, r_multiple,
+                    has_missing_fee, has_missing_cost
+             FROM trades
+             WHERE (?1 IS NULL OR account_id = ?1)
+             ORDER BY opened_at_secs ASC,
+                      opened_at_subsec_nanos ASC,
+                      account_id ASC,
+                      contract ASC,
+                      (opening_sequence IS NULL) ASC,
+                      opening_sequence ASC,
+                      opening_fill_id ASC;",
+        )?;
+
+        let rows = stmt.query_map(params![account_id], read_trade_row)?;
+        let mut trades = Vec::new();
+        for row in rows {
+            let mut trade = row??;
+            trade.legs = legs_by_trade.remove(&trade.trade_id).unwrap_or_default();
+            trades.push(trade);
+        }
+
+        Ok(trades)
+    }
+
+    /// Reads persisted recalculated open positions from SQLite, optionally
+    /// filtered by `account_id`, ordered deterministically by
+    /// `(account_id, contract)` ascending.
+    pub fn list_positions(&self, account_id: Option<&str>) -> Result<Vec<Position>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account_id, contract, instrument, currency, contract_multiplier,
+                    trade_id, side, quantity, average_entry_price, notional_value,
+                    open_commission_state, open_commission,
+                    open_fee_state, open_fee,
+                    open_cost_state, open_cost,
+                    opened_at_utc, last_fill_at_utc,
+                    has_missing_fee, has_missing_cost
+             FROM positions
+             WHERE (?1 IS NULL OR account_id = ?1)
+             ORDER BY account_id ASC, contract ASC;",
+        )?;
+        let rows = stmt.query_map(params![account_id], read_position_row)?;
+        let mut positions = Vec::new();
+        for row in rows {
+            positions.push(row??);
+        }
+        Ok(positions)
+    }
+}
+
+struct ValidatedFill {
+    fill_id: String,
+    order_id: Option<String>,
+    sequence: Option<u64>,
+    sequence_i64: Option<i64>,
+    timestamp_utc: String,
+    timestamp_secs: i64,
+    timestamp_subsec_nanos: i64,
+    account_id: String,
+    contract: String,
+    side: Side,
+    quantity: String,
+    price: String,
+    commission: Option<String>,
+    fee: Option<String>,
+}
+
+fn validate_new_fill(input: &NewFillInput) -> Result<ValidatedFill, StorageError> {
+    validate_identifier("fill_id", &input.fill_id)?;
+    validate_identifier("account_id", &input.account_id)?;
+    validate_identifier("contract", &input.contract)?;
+
+    let order_id = match &input.order_id {
+        None => None,
+        Some(raw) => {
+            validate_identifier("order_id", raw)?;
+            Some(raw.clone())
+        }
+    };
+
+    let sequence_i64 = validate_sequence(input.sequence)?;
+
+    let ts = UtcTimestamp::parse_rfc3339_utc(&input.timestamp_utc).map_err(|source| {
+        StorageError::TimestampParse {
+            field: "timestamp_utc",
+            source,
+        }
+    })?;
+    let timestamp_secs =
+        i64::try_from(ts.as_unix_secs()).map_err(|_| StorageError::Validation {
+            field: "timestamp_utc",
+            detail: "timestamp seconds outside 64-bit signed integer range".to_string(),
+        })?;
+    let timestamp_subsec_nanos = i64::from(ts.subsec_nanos());
+
+    let quantity_dec =
+        parse_fill_quantity(&input.quantity).map_err(|source| StorageError::DecimalParse {
+            field: "quantity",
+            source,
+        })?;
+    let price_dec =
+        parse_fill_price(&input.price).map_err(|source| StorageError::DecimalParse {
+            field: "price",
+            source,
+        })?;
+    let commission = match &input.commission {
+        None => None,
+        Some(raw) => {
+            let dec = parse_fill_cost(raw).map_err(|source| StorageError::DecimalParse {
+                field: "commission",
+                source,
+            })?;
+            Some(canonical_decimal_string(dec))
+        }
+    };
+    let fee = match &input.fee {
+        None => None,
+        Some(raw) => {
+            let dec = parse_fill_cost(raw).map_err(|source| StorageError::DecimalParse {
+                field: "fee",
+                source,
+            })?;
+            Some(canonical_decimal_string(dec))
+        }
+    };
+
+    Ok(ValidatedFill {
+        fill_id: input.fill_id.clone(),
+        order_id,
+        sequence: input.sequence,
+        sequence_i64,
+        timestamp_utc: ts.to_string(),
+        timestamp_secs,
+        timestamp_subsec_nanos,
+        account_id: input.account_id.clone(),
+        contract: input.contract.clone(),
+        side: input.side,
+        quantity: canonical_decimal_string(quantity_dec),
+        price: canonical_decimal_string(price_dec),
+        commission,
+        fee,
+    })
+}
+
+struct StoredAnchoredRisk {
+    record: StoredTradeRisk,
+    opening_side: PositionSide,
+    opening_role: LegRole,
+    opening_quantity: Decimal,
+}
+
+fn recalculate_all_in_tx(tx: &Transaction<'_>) -> Result<CalculationOutput, StorageError> {
+    recalculate_scope_in_tx(tx, None)
+}
+
+fn recalculate_account_in_tx(
+    tx: &Transaction<'_>,
+    account_id: &str,
+) -> Result<CalculationOutput, StorageError> {
+    recalculate_scope_in_tx(tx, Some(account_id))
+}
+
+fn recalculate_scope_in_tx(
+    tx: &Transaction<'_>,
+    account_filter: Option<&str>,
+) -> Result<CalculationOutput, StorageError> {
+    let contracts = load_contract_specs_tx(tx)?;
+    let fills = load_calc_fills_tx(tx, account_filter)?;
+    let anchored_risks = load_anchored_trade_risks_tx(tx, account_filter)?;
+
+    // Pass 1: Reconstruct trades from stored fills to obtain each trade's current
+    // positional `trade_id` and stable opening leg `(account_id, contract, opening_fill_id)`.
+    let base_output = calculate_positions_and_trades(&fills, &contracts)?;
+
+    let mut trade_by_anchor: BTreeMap<(&str, &str, &str), &Trade> = BTreeMap::new();
+    for trade in &base_output.trades {
+        if let Some(opening_leg) = trade.legs.first() {
+            trade_by_anchor.insert(
+                (
+                    trade.account_id.as_str(),
+                    trade.contract.as_str(),
+                    opening_leg.fill_id.as_str(),
+                ),
+                trade,
+            );
+        }
+    }
+
+    let mut resolved_risks: Vec<TradeRisk> = Vec::new();
+    let mut updated_trade_id_bindings: Vec<(&str, &str, &str, String)> = Vec::new();
+
+    for anchored in &anchored_risks {
+        // Defense-in-depth account-boundary check even against raw SQL tampering.
+        if let Some(existing_tid) = anchored.record.trade_id.as_deref() {
+            if let Some((encoded_acc, _, _)) = parse_trade_id_parts(existing_tid) {
+                if encoded_acc != anchored.record.account_id {
+                    return Err(StorageError::TradeAccountMismatch {
+                        trade_id: existing_tid.to_string(),
+                        expected_account_id: encoded_acc,
+                        actual_account_id: anchored.record.account_id.clone(),
+                    });
+                }
+            }
+        }
+
+        let key = (
+            anchored.record.account_id.as_str(),
+            anchored.record.contract.as_str(),
+            anchored.record.opening_fill_id.as_str(),
+        );
+        if let Some(matched_trade) = trade_by_anchor.get(&key) {
+            if let Some(opening_leg) = matched_trade.legs.first() {
+                let fingerprint_matches = matched_trade.side == anchored.opening_side
+                    && opening_leg.role == anchored.opening_role
+                    && opening_leg.quantity == anchored.opening_quantity
+                    && matched_trade.currency == anchored.record.currency;
+                if fingerprint_matches {
+                    resolved_risks.push(
+                        anchored
+                            .record
+                            .to_calc_trade_risk_for(matched_trade.trade_id.clone())?,
+                    );
+                    updated_trade_id_bindings.push((
+                        anchored.record.account_id.as_str(),
+                        anchored.record.contract.as_str(),
+                        anchored.record.opening_fill_id.as_str(),
+                        matched_trade.trade_id.clone(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Pass 2: Compute final trades, positions, R-multiples, and summaries strictly
+    // inside `filljournal-calc` using only verified, account-scoped, fingerprint-matched risks.
+    let output = if resolved_risks.is_empty() {
+        base_output
+    } else {
+        calculate_positions_and_trades_with_risks(&fills, &contracts, &resolved_risks)?
+    };
+
+    // Clear trade_id bindings in scope first so positional shifts (e.g. #1 -> #2, #2 -> #3)
+    // never collide on the partial unique index, and any invalidated anchors remain NULL.
+    match account_filter {
+        None => {
+            tx.execute("UPDATE trade_risks SET trade_id = NULL;", [])?;
+            tx.execute("DELETE FROM positions;", [])?;
+            tx.execute("DELETE FROM trades;", [])?;
+        }
+        Some(account_id) => {
+            tx.execute(
+                "UPDATE trade_risks SET trade_id = NULL WHERE account_id = ?1;",
+                params![account_id],
+            )?;
+            tx.execute(
+                "DELETE FROM positions WHERE account_id = ?1;",
+                params![account_id],
+            )?;
+            tx.execute(
+                "DELETE FROM trades WHERE account_id = ?1;",
+                params![account_id],
+            )?;
+        }
+    }
+
+    {
+        let mut update_risk_stmt = tx.prepare(
+            "UPDATE trade_risks
+             SET trade_id = ?4
+             WHERE account_id = ?1 AND contract = ?2 AND opening_fill_id = ?3;",
+        )?;
+        for (account_id, contract, opening_fill_id, new_trade_id) in updated_trade_id_bindings {
+            update_risk_stmt.execute(params![
+                account_id,
+                contract,
+                opening_fill_id,
+                new_trade_id
+            ])?;
+        }
+    }
+
+    persist_output_in_tx(tx, &output)?;
+    Ok(output)
+}
+
+fn load_contract_specs_tx(tx: &Transaction<'_>) -> Result<Vec<ContractSpec>, StorageError> {
+    let mut stmt = tx.prepare(
+        "SELECT symbol, root_symbol, name, asset_class, currency,
+                multiplier, tick_size, created_at_utc, updated_at_utc
+         FROM instruments
+         ORDER BY symbol ASC;",
+    )?;
+    let rows = stmt.query_map([], read_instrument_row)?;
+    let mut specs = Vec::new();
+    for row in rows {
+        let record = row??;
+        specs.push(record.to_contract_spec()?);
+    }
+    Ok(specs)
+}
+
+fn load_calc_fills_tx(
+    tx: &Transaction<'_>,
+    account_id: Option<&str>,
+) -> Result<Vec<Fill>, StorageError> {
+    let mut stmt = tx.prepare(
+        "SELECT id, fill_id, order_id, sequence, timestamp_utc,
+                account_id, contract, side, quantity, price,
+                commission, fee, created_at_utc
+         FROM fills
+         WHERE (?1 IS NULL OR account_id = ?1)
+         ORDER BY timestamp_secs ASC,
+                  timestamp_subsec_nanos ASC,
+                  (sequence IS NULL) ASC,
+                  sequence ASC,
+                  fill_id ASC,
+                  account_id ASC,
+                  contract ASC;",
+    )?;
+    let rows = stmt.query_map(params![account_id], read_fill_row)?;
+    let mut fills = Vec::new();
+    for row in rows {
+        let stored = row??;
+        fills.push(stored.to_calc_fill()?);
+    }
+    Ok(fills)
+}
+
+fn load_anchored_trade_risks_tx(
+    tx: &Transaction<'_>,
+    account_id: Option<&str>,
+) -> Result<Vec<StoredAnchoredRisk>, StorageError> {
+    let mut stmt = tx.prepare(
+        "SELECT trade_id, account_id, contract, opening_fill_id,
+                opening_side, opening_role, opening_quantity,
+                currency, initial_risk, updated_at_utc
+         FROM trade_risks
+         WHERE (?1 IS NULL OR account_id = ?1)
+         ORDER BY account_id ASC, contract ASC, opening_fill_id ASC;",
+    )?;
+    let rows = stmt.query_map(params![account_id], |row| {
+        let trade_id: Option<String> = row.get(0)?;
+        let account_id: String = row.get(1)?;
+        let contract: String = row.get(2)?;
+        let opening_fill_id: String = row.get(3)?;
+        let opening_side_raw: String = row.get(4)?;
+        let opening_role_raw: String = row.get(5)?;
+        let opening_quantity_raw: String = row.get(6)?;
+        let currency: String = row.get(7)?;
+        let initial_risk: Option<String> = row.get(8)?;
+        let updated_at_utc: String = row.get(9)?;
+
+        Ok((|| -> Result<StoredAnchoredRisk, StorageError> {
+            let opening_side = parse_position_side(&opening_side_raw)?;
+            let opening_role = parse_leg_role(&opening_role_raw)?;
+            let opening_quantity =
+                parse_stored_decimal("trade_risks.opening_quantity", &opening_quantity_raw)?;
+            Ok(StoredAnchoredRisk {
+                record: StoredTradeRisk {
+                    trade_id,
+                    account_id,
+                    contract,
+                    opening_fill_id,
+                    currency,
+                    initial_risk,
+                    updated_at_utc,
+                },
+                opening_side,
+                opening_role,
+                opening_quantity,
+            })
+        })())
+    })?;
+
+    let mut risks = Vec::new();
+    for row in rows {
+        risks.push(row??);
+    }
+    Ok(risks)
+}
+
+fn persist_output_in_tx(
+    tx: &Transaction<'_>,
+    output: &CalculationOutput,
+) -> Result<(), StorageError> {
+    let mut trade_stmt = tx.prepare(
+        "INSERT INTO trades (
+            trade_id, account_id, contract, instrument, currency, contract_multiplier,
+            side, status, opened_at_utc, opened_at_secs, opened_at_subsec_nanos,
+            opening_sequence, opening_fill_id, closed_at_utc,
+            entry_quantity, exit_quantity, open_quantity, max_quantity,
+            average_entry_price, open_average_entry_price, average_exit_price,
+            entry_notional, exit_notional, realized_gross_pnl,
+            realized_commission_state, realized_commission,
+            realized_fee_state, realized_fee,
+            realized_cost_state, realized_cost,
+            realized_net_pnl_state, realized_net_pnl,
+            open_commission_state, open_commission,
+            open_fee_state, open_fee,
+            open_cost_state, open_cost,
+            initial_risk, r_multiple_state, r_multiple,
+            has_missing_fee, has_missing_cost
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14,
+            ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21,
+            ?22, ?23, ?24,
+            ?25, ?26,
+            ?27, ?28,
+            ?29, ?30,
+            ?31, ?32,
+            ?33, ?34,
+            ?35, ?36,
+            ?37, ?38,
+            ?39, ?40, ?41,
+            ?42, ?43
+         );",
+    )?;
+
+    let mut leg_stmt = tx.prepare(
+        "INSERT INTO trade_legs (
+            trade_id, leg_index, account_id, contract, fill_id, order_id, sequence,
+            timestamp_utc, side, role, quantity, fill_quantity, price, notional_value,
+            matched_entry_price, position_quantity_after, position_average_entry_price_after,
+            commission, fee,
+            allocated_commission_state, allocated_commission,
+            allocated_fee_state, allocated_fee,
+            allocated_cost_state, allocated_cost,
+            matched_entry_cost_state, matched_entry_cost,
+            realized_gross_pnl,
+            realized_cost_state, realized_cost,
+            realized_net_pnl_state, realized_net_pnl
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+            ?15, ?16, ?17,
+            ?18, ?19,
+            ?20, ?21,
+            ?22, ?23,
+            ?24, ?25,
+            ?26, ?27,
+            ?28,
+            ?29, ?30,
+            ?31, ?32
+         );",
+    )?;
+
+    for trade in &output.trades {
+        let opening_leg = trade
+            .legs
+            .first()
+            .ok_or_else(|| StorageError::CorruptData {
+                context: "CalculationOutput.trades",
+                detail: format!("trade '{}' has no legs", trade.trade_id),
+            })?;
+        let opened_at_secs = i64::try_from(trade.opened_at.as_unix_secs()).map_err(|_| {
+            StorageError::CorruptData {
+                context: "trades.opened_at",
+                detail: format!("trade '{}' opened_at out of i64 range", trade.trade_id),
+            }
+        })?;
+        let opened_at_subsec_nanos = i64::from(trade.opened_at.subsec_nanos());
+        let opening_sequence = validate_sequence(opening_leg.sequence)?;
+
+        let (realized_commission_state, realized_commission) =
+            encode_monetary_amount(trade.realized_commission);
+        let (realized_fee_state, realized_fee) = encode_monetary_amount(trade.realized_fee);
+        let (realized_cost_state, realized_cost) = encode_monetary_amount(trade.realized_cost);
+        let (realized_net_pnl_state, realized_net_pnl) =
+            encode_monetary_amount(trade.realized_net_pnl);
+        let (open_commission_state, open_commission) =
+            encode_monetary_amount(trade.open_commission);
+        let (open_fee_state, open_fee) = encode_monetary_amount(trade.open_fee);
+        let (open_cost_state, open_cost) = encode_monetary_amount(trade.open_cost);
+        let (r_multiple_state, r_multiple) = encode_r_multiple(trade.r_multiple);
+
+        trade_stmt.execute(params![
+            trade.trade_id,
+            trade.account_id,
+            trade.contract,
+            trade.instrument,
+            trade.currency,
+            trade.contract_multiplier.to_string(),
+            position_side_as_str(trade.side),
+            trade_status_as_str(trade.status),
+            trade.opened_at.to_string(),
+            opened_at_secs,
+            opened_at_subsec_nanos,
+            opening_sequence,
+            opening_leg.fill_id,
+            trade.closed_at.map(|ts| ts.to_string()),
+            trade.entry_quantity.to_string(),
+            trade.exit_quantity.to_string(),
+            trade.open_quantity.to_string(),
+            trade.max_quantity.to_string(),
+            trade.average_entry_price.to_string(),
+            trade.open_average_entry_price.map(|v| v.to_string()),
+            trade.average_exit_price.map(|v| v.to_string()),
+            trade.entry_notional.to_string(),
+            trade.exit_notional.to_string(),
+            trade.realized_gross_pnl.to_string(),
+            realized_commission_state,
+            realized_commission,
+            realized_fee_state,
+            realized_fee,
+            realized_cost_state,
+            realized_cost,
+            realized_net_pnl_state,
+            realized_net_pnl,
+            open_commission_state,
+            open_commission,
+            open_fee_state,
+            open_fee,
+            open_cost_state,
+            open_cost,
+            trade.initial_risk.map(|v| v.to_string()),
+            r_multiple_state,
+            r_multiple,
+            i64::from(trade.has_missing_fee),
+            i64::from(trade.has_missing_cost),
+        ])?;
+
+        for (index, leg) in trade.legs.iter().enumerate() {
+            let leg_index = i64::try_from(index).map_err(|_| StorageError::CorruptData {
+                context: "trade_legs.leg_index",
+                detail: "leg index overflow".to_string(),
+            })?;
+            let seq_i64 = validate_sequence(leg.sequence)?;
+            let (alloc_comm_state, alloc_comm) = encode_monetary_amount(leg.allocated_commission);
+            let (alloc_fee_state, alloc_fee) = encode_monetary_amount(leg.allocated_fee);
+            let (alloc_cost_state, alloc_cost) = encode_monetary_amount(leg.allocated_cost);
+            let (matched_entry_cost_state, matched_entry_cost) =
+                encode_opt_monetary_amount(leg.matched_entry_cost);
+            let (realized_cost_state, realized_cost) =
+                encode_opt_monetary_amount(leg.realized_cost);
+            let (realized_net_pnl_state, realized_net_pnl) =
+                encode_opt_monetary_amount(leg.realized_net_pnl);
+
+            leg_stmt.execute(params![
+                trade.trade_id,
+                leg_index,
+                trade.account_id,
+                trade.contract,
+                leg.fill_id,
+                leg.order_id,
+                seq_i64,
+                leg.timestamp_utc.to_string(),
+                side_as_str(leg.side),
+                leg_role_as_str(leg.role),
+                leg.quantity.to_string(),
+                leg.fill_quantity.to_string(),
+                leg.price.to_string(),
+                leg.notional_value.to_string(),
+                leg.matched_entry_price.map(|v| v.to_string()),
+                leg.position_quantity_after.to_string(),
+                leg.position_average_entry_price_after
+                    .map(|v| v.to_string()),
+                leg.commission.map(|v| v.to_string()),
+                leg.fee.map(|v| v.to_string()),
+                alloc_comm_state,
+                alloc_comm,
+                alloc_fee_state,
+                alloc_fee,
+                alloc_cost_state,
+                alloc_cost,
+                matched_entry_cost_state,
+                matched_entry_cost,
+                leg.realized_gross_pnl.map(|v| v.to_string()),
+                realized_cost_state,
+                realized_cost,
+                realized_net_pnl_state,
+                realized_net_pnl,
+            ])?;
+        }
+    }
+
+    let mut pos_stmt = tx.prepare(
+        "INSERT INTO positions (
+            account_id, contract, instrument, currency, contract_multiplier,
+            trade_id, side, quantity, average_entry_price, notional_value,
+            open_commission_state, open_commission,
+            open_fee_state, open_fee,
+            open_cost_state, open_cost,
+            opened_at_utc, last_fill_at_utc,
+            has_missing_fee, has_missing_cost
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9, ?10,
+            ?11, ?12,
+            ?13, ?14,
+            ?15, ?16,
+            ?17, ?18,
+            ?19, ?20
+         );",
+    )?;
+
+    for pos in &output.positions {
+        let (open_comm_state, open_comm) = encode_monetary_amount(pos.open_commission);
+        let (open_fee_state, open_fee) = encode_monetary_amount(pos.open_fee);
+        let (open_cost_state, open_cost) = encode_monetary_amount(pos.open_cost);
+
+        pos_stmt.execute(params![
+            pos.account_id,
+            pos.contract,
+            pos.instrument,
+            pos.currency,
+            pos.contract_multiplier.to_string(),
+            pos.trade_id,
+            position_side_as_str(pos.side),
+            pos.quantity.to_string(),
+            pos.average_entry_price.to_string(),
+            pos.notional_value.to_string(),
+            open_comm_state,
+            open_comm,
+            open_fee_state,
+            open_fee,
+            open_cost_state,
+            open_cost,
+            pos.opened_at.to_string(),
+            pos.last_fill_at.to_string(),
+            i64::from(pos.has_missing_fee),
+            i64::from(pos.has_missing_cost),
+        ])?;
+    }
+
+    Ok(())
+}
+
+fn count_table(conn: &Connection, table: &str) -> Result<u64, StorageError> {
+    let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table};"), [], |row| {
+        row.get(0)
+    })?;
+    u64::try_from(count).map_err(|_| StorageError::CorruptData {
+        context: "count",
+        detail: format!("negative row count {count} in table '{table}'"),
+    })
+}
+
+fn read_account_row(row: &Row<'_>) -> rusqlite::Result<Result<AccountRecord, StorageError>> {
+    let account_id: String = row.get(0)?;
+    let display_name: String = row.get(1)?;
+    let kind_raw: String = row.get(2)?;
+    let base_currency: String = row.get(3)?;
+    let broker: Option<String> = row.get(4)?;
+    let is_archived: i64 = row.get(5)?;
+    let notes: Option<String> = row.get(6)?;
+    let created_at_utc: String = row.get(7)?;
+    let updated_at_utc: String = row.get(8)?;
+
+    Ok((|| {
+        let account_kind = AccountKind::from_str(&kind_raw)?;
+        Ok(AccountRecord {
+            account_id,
+            display_name,
+            account_kind,
+            base_currency,
+            broker,
+            is_archived: is_archived != 0,
+            notes,
+            created_at_utc,
+            updated_at_utc,
+        })
+    })())
+}
+
+fn read_instrument_row(row: &Row<'_>) -> rusqlite::Result<Result<InstrumentRecord, StorageError>> {
+    let symbol: String = row.get(0)?;
+    let root_symbol: String = row.get(1)?;
+    let name: String = row.get(2)?;
+    let asset_class_raw: String = row.get(3)?;
+    let currency: String = row.get(4)?;
+    let multiplier: String = row.get(5)?;
+    let tick_size: Option<String> = row.get(6)?;
+    let created_at_utc: String = row.get(7)?;
+    let updated_at_utc: String = row.get(8)?;
+
+    Ok((|| {
+        let asset_class = AssetClass::from_str(&asset_class_raw)?;
+        Ok(InstrumentRecord {
+            symbol,
+            root_symbol,
+            name,
+            asset_class,
+            currency,
+            multiplier,
+            tick_size,
+            created_at_utc,
+            updated_at_utc,
+        })
+    })())
+}
+
+fn read_fill_row(row: &Row<'_>) -> rusqlite::Result<Result<StoredFill, StorageError>> {
+    let id: i64 = row.get(0)?;
+    let fill_id: String = row.get(1)?;
+    let order_id: Option<String> = row.get(2)?;
+    let sequence_raw: Option<i64> = row.get(3)?;
+    let timestamp_utc: String = row.get(4)?;
+    let account_id: String = row.get(5)?;
+    let contract: String = row.get(6)?;
+    let side_raw: String = row.get(7)?;
+    let quantity: String = row.get(8)?;
+    let price: String = row.get(9)?;
+    let commission: Option<String> = row.get(10)?;
+    let fee: Option<String> = row.get(11)?;
+    let created_at_utc: String = row.get(12)?;
+
+    Ok((|| {
+        let sequence = decode_opt_sequence("fills.sequence", sequence_raw)?;
+        let side = parse_side(&side_raw)?;
+        Ok(StoredFill {
+            id,
+            fill_id,
+            order_id,
+            sequence,
+            timestamp_utc,
+            account_id,
+            contract,
+            side,
+            quantity,
+            price,
+            commission,
+            fee,
+            created_at_utc,
+        })
+    })())
+}
+
+fn read_trade_row(row: &Row<'_>) -> rusqlite::Result<Result<Trade, StorageError>> {
+    let trade_id: String = row.get(0)?;
+    let account_id: String = row.get(1)?;
+    let contract: String = row.get(2)?;
+    let instrument: String = row.get(3)?;
+    let currency: String = row.get(4)?;
+    let contract_multiplier_raw: String = row.get(5)?;
+    let side_raw: String = row.get(6)?;
+    let status_raw: String = row.get(7)?;
+    let opened_at_raw: String = row.get(8)?;
+    let closed_at_raw: Option<String> = row.get(9)?;
+    let entry_qty_raw: String = row.get(10)?;
+    let exit_qty_raw: String = row.get(11)?;
+    let open_qty_raw: String = row.get(12)?;
+    let max_qty_raw: String = row.get(13)?;
+    let avg_entry_raw: String = row.get(14)?;
+    let open_avg_entry_raw: Option<String> = row.get(15)?;
+    let avg_exit_raw: Option<String> = row.get(16)?;
+    let entry_notional_raw: String = row.get(17)?;
+    let exit_notional_raw: String = row.get(18)?;
+    let realized_gross_raw: String = row.get(19)?;
+    let realized_comm_state: String = row.get(20)?;
+    let realized_comm_val: Option<String> = row.get(21)?;
+    let realized_fee_state: String = row.get(22)?;
+    let realized_fee_val: Option<String> = row.get(23)?;
+    let realized_cost_state: String = row.get(24)?;
+    let realized_cost_val: Option<String> = row.get(25)?;
+    let realized_net_state: String = row.get(26)?;
+    let realized_net_val: Option<String> = row.get(27)?;
+    let open_comm_state: String = row.get(28)?;
+    let open_comm_val: Option<String> = row.get(29)?;
+    let open_fee_state: String = row.get(30)?;
+    let open_fee_val: Option<String> = row.get(31)?;
+    let open_cost_state: String = row.get(32)?;
+    let open_cost_val: Option<String> = row.get(33)?;
+    let initial_risk_raw: Option<String> = row.get(34)?;
+    let r_state: String = row.get(35)?;
+    let r_val: Option<String> = row.get(36)?;
+    let has_missing_fee: i64 = row.get(37)?;
+    let has_missing_cost: i64 = row.get(38)?;
+
+    Ok((|| {
+        Ok(Trade {
+            trade_id,
+            account_id,
+            contract,
+            instrument,
+            currency,
+            contract_multiplier: parse_stored_decimal(
+                "trades.contract_multiplier",
+                &contract_multiplier_raw,
+            )?,
+            side: parse_position_side(&side_raw)?,
+            status: parse_trade_status(&status_raw)?,
+            opened_at: parse_stored_ts("trades.opened_at_utc", &opened_at_raw)?,
+            closed_at: closed_at_raw
+                .as_deref()
+                .map(|raw| parse_stored_ts("trades.closed_at_utc", raw))
+                .transpose()?,
+            entry_quantity: parse_stored_decimal("trades.entry_quantity", &entry_qty_raw)?,
+            exit_quantity: parse_stored_decimal("trades.exit_quantity", &exit_qty_raw)?,
+            open_quantity: parse_stored_decimal("trades.open_quantity", &open_qty_raw)?,
+            max_quantity: parse_stored_decimal("trades.max_quantity", &max_qty_raw)?,
+            average_entry_price: parse_stored_decimal(
+                "trades.average_entry_price",
+                &avg_entry_raw,
+            )?,
+            open_average_entry_price: open_avg_entry_raw
+                .as_deref()
+                .map(|raw| parse_stored_decimal("trades.open_average_entry_price", raw))
+                .transpose()?,
+            average_exit_price: avg_exit_raw
+                .as_deref()
+                .map(|raw| parse_stored_decimal("trades.average_exit_price", raw))
+                .transpose()?,
+            entry_notional: parse_stored_decimal("trades.entry_notional", &entry_notional_raw)?,
+            exit_notional: parse_stored_decimal("trades.exit_notional", &exit_notional_raw)?,
+            realized_gross_pnl: parse_stored_decimal(
+                "trades.realized_gross_pnl",
+                &realized_gross_raw,
+            )?,
+            realized_commission: decode_monetary_amount(
+                "trades.realized_commission",
+                &realized_comm_state,
+                realized_comm_val.as_deref(),
+            )?,
+            realized_fee: decode_monetary_amount(
+                "trades.realized_fee",
+                &realized_fee_state,
+                realized_fee_val.as_deref(),
+            )?,
+            realized_cost: decode_monetary_amount(
+                "trades.realized_cost",
+                &realized_cost_state,
+                realized_cost_val.as_deref(),
+            )?,
+            realized_net_pnl: decode_monetary_amount(
+                "trades.realized_net_pnl",
+                &realized_net_state,
+                realized_net_val.as_deref(),
+            )?,
+            open_commission: decode_monetary_amount(
+                "trades.open_commission",
+                &open_comm_state,
+                open_comm_val.as_deref(),
+            )?,
+            open_fee: decode_monetary_amount(
+                "trades.open_fee",
+                &open_fee_state,
+                open_fee_val.as_deref(),
+            )?,
+            open_cost: decode_monetary_amount(
+                "trades.open_cost",
+                &open_cost_state,
+                open_cost_val.as_deref(),
+            )?,
+            initial_risk: initial_risk_raw
+                .as_deref()
+                .map(|raw| parse_stored_decimal("trades.initial_risk", raw))
+                .transpose()?,
+            r_multiple: decode_r_multiple("trades.r_multiple", &r_state, r_val.as_deref())?,
+            has_missing_fee: has_missing_fee != 0,
+            has_missing_cost: has_missing_cost != 0,
+            legs: Vec::new(),
+        })
+    })())
+}
+
+fn read_trade_leg_row(row: &Row<'_>) -> rusqlite::Result<Result<(String, TradeLeg), StorageError>> {
+    let trade_id: String = row.get(0)?;
+    let fill_id: String = row.get(1)?;
+    let order_id: Option<String> = row.get(2)?;
+    let sequence_raw: Option<i64> = row.get(3)?;
+    let timestamp_raw: String = row.get(4)?;
+    let side_raw: String = row.get(5)?;
+    let role_raw: String = row.get(6)?;
+    let quantity_raw: String = row.get(7)?;
+    let fill_quantity_raw: String = row.get(8)?;
+    let price_raw: String = row.get(9)?;
+    let notional_raw: String = row.get(10)?;
+    let matched_entry_raw: Option<String> = row.get(11)?;
+    let pos_qty_after_raw: String = row.get(12)?;
+    let pos_avg_after_raw: Option<String> = row.get(13)?;
+    let commission_raw: Option<String> = row.get(14)?;
+    let fee_raw: Option<String> = row.get(15)?;
+    let alloc_comm_state: String = row.get(16)?;
+    let alloc_comm_val: Option<String> = row.get(17)?;
+    let alloc_fee_state: String = row.get(18)?;
+    let alloc_fee_val: Option<String> = row.get(19)?;
+    let alloc_cost_state: String = row.get(20)?;
+    let alloc_cost_val: Option<String> = row.get(21)?;
+    let matched_entry_cost_state: Option<String> = row.get(22)?;
+    let matched_entry_cost_val: Option<String> = row.get(23)?;
+    let realized_gross_raw: Option<String> = row.get(24)?;
+    let realized_cost_state: Option<String> = row.get(25)?;
+    let realized_cost_val: Option<String> = row.get(26)?;
+    let realized_net_state: Option<String> = row.get(27)?;
+    let realized_net_val: Option<String> = row.get(28)?;
+
+    Ok((|| {
+        let leg = TradeLeg {
+            fill_id,
+            order_id,
+            sequence: decode_opt_sequence("trade_legs.sequence", sequence_raw)?,
+            timestamp_utc: parse_stored_ts("trade_legs.timestamp_utc", &timestamp_raw)?,
+            side: parse_side(&side_raw)?,
+            role: parse_leg_role(&role_raw)?,
+            quantity: parse_stored_decimal("trade_legs.quantity", &quantity_raw)?,
+            fill_quantity: parse_stored_decimal("trade_legs.fill_quantity", &fill_quantity_raw)?,
+            price: parse_stored_decimal("trade_legs.price", &price_raw)?,
+            notional_value: parse_stored_decimal("trade_legs.notional_value", &notional_raw)?,
+            matched_entry_price: matched_entry_raw
+                .as_deref()
+                .map(|raw| parse_stored_decimal("trade_legs.matched_entry_price", raw))
+                .transpose()?,
+            position_quantity_after: parse_stored_decimal(
+                "trade_legs.position_quantity_after",
+                &pos_qty_after_raw,
+            )?,
+            position_average_entry_price_after: pos_avg_after_raw
+                .as_deref()
+                .map(|raw| {
+                    parse_stored_decimal("trade_legs.position_average_entry_price_after", raw)
+                })
+                .transpose()?,
+            commission: commission_raw
+                .as_deref()
+                .map(|raw| parse_stored_decimal("trade_legs.commission", raw))
+                .transpose()?,
+            fee: fee_raw
+                .as_deref()
+                .map(|raw| parse_stored_decimal("trade_legs.fee", raw))
+                .transpose()?,
+            allocated_commission: decode_monetary_amount(
+                "trade_legs.allocated_commission",
+                &alloc_comm_state,
+                alloc_comm_val.as_deref(),
+            )?,
+            allocated_fee: decode_monetary_amount(
+                "trade_legs.allocated_fee",
+                &alloc_fee_state,
+                alloc_fee_val.as_deref(),
+            )?,
+            allocated_cost: decode_monetary_amount(
+                "trade_legs.allocated_cost",
+                &alloc_cost_state,
+                alloc_cost_val.as_deref(),
+            )?,
+            matched_entry_cost: decode_opt_monetary_amount(
+                "trade_legs.matched_entry_cost",
+                matched_entry_cost_state.as_deref(),
+                matched_entry_cost_val.as_deref(),
+            )?,
+            realized_gross_pnl: realized_gross_raw
+                .as_deref()
+                .map(|raw| parse_stored_decimal("trade_legs.realized_gross_pnl", raw))
+                .transpose()?,
+            realized_cost: decode_opt_monetary_amount(
+                "trade_legs.realized_cost",
+                realized_cost_state.as_deref(),
+                realized_cost_val.as_deref(),
+            )?,
+            realized_net_pnl: decode_opt_monetary_amount(
+                "trade_legs.realized_net_pnl",
+                realized_net_state.as_deref(),
+                realized_net_val.as_deref(),
+            )?,
+        };
+        Ok((trade_id, leg))
+    })())
+}
+
+fn read_position_row(row: &Row<'_>) -> rusqlite::Result<Result<Position, StorageError>> {
+    let account_id: String = row.get(0)?;
+    let contract: String = row.get(1)?;
+    let instrument: String = row.get(2)?;
+    let currency: String = row.get(3)?;
+    let multiplier_raw: String = row.get(4)?;
+    let trade_id: String = row.get(5)?;
+    let side_raw: String = row.get(6)?;
+    let quantity_raw: String = row.get(7)?;
+    let avg_entry_raw: String = row.get(8)?;
+    let notional_raw: String = row.get(9)?;
+    let open_comm_state: String = row.get(10)?;
+    let open_comm_val: Option<String> = row.get(11)?;
+    let open_fee_state: String = row.get(12)?;
+    let open_fee_val: Option<String> = row.get(13)?;
+    let open_cost_state: String = row.get(14)?;
+    let open_cost_val: Option<String> = row.get(15)?;
+    let opened_at_raw: String = row.get(16)?;
+    let last_fill_at_raw: String = row.get(17)?;
+    let has_missing_fee: i64 = row.get(18)?;
+    let has_missing_cost: i64 = row.get(19)?;
+
+    Ok((|| {
+        Ok(Position {
+            account_id,
+            contract,
+            instrument,
+            currency,
+            contract_multiplier: parse_stored_decimal(
+                "positions.contract_multiplier",
+                &multiplier_raw,
+            )?,
+            trade_id,
+            side: parse_position_side(&side_raw)?,
+            quantity: parse_stored_decimal("positions.quantity", &quantity_raw)?,
+            average_entry_price: parse_stored_decimal(
+                "positions.average_entry_price",
+                &avg_entry_raw,
+            )?,
+            notional_value: parse_stored_decimal("positions.notional_value", &notional_raw)?,
+            open_commission: decode_monetary_amount(
+                "positions.open_commission",
+                &open_comm_state,
+                open_comm_val.as_deref(),
+            )?,
+            open_fee: decode_monetary_amount(
+                "positions.open_fee",
+                &open_fee_state,
+                open_fee_val.as_deref(),
+            )?,
+            open_cost: decode_monetary_amount(
+                "positions.open_cost",
+                &open_cost_state,
+                open_cost_val.as_deref(),
+            )?,
+            opened_at: parse_stored_ts("positions.opened_at_utc", &opened_at_raw)?,
+            last_fill_at: parse_stored_ts("positions.last_fill_at_utc", &last_fill_at_raw)?,
+            has_missing_fee: has_missing_fee != 0,
+            has_missing_cost: has_missing_cost != 0,
+        })
+    })())
+}
+
+fn encode_monetary_amount(amount: MonetaryAmount) -> (&'static str, Option<String>) {
+    match amount {
+        MonetaryAmount::Known(val) => ("known", Some(val.to_string())),
+        MonetaryAmount::Unknown => ("unknown", None),
+    }
+}
+
+fn encode_opt_monetary_amount(
+    amount: Option<MonetaryAmount>,
+) -> (Option<&'static str>, Option<String>) {
+    match amount {
+        None => (None, None),
+        Some(value) => {
+            let (state, text) = encode_monetary_amount(value);
+            (Some(state), text)
+        }
+    }
+}
+
+fn decode_monetary_amount(
+    context: &'static str,
+    state: &str,
+    value: Option<&str>,
+) -> Result<MonetaryAmount, StorageError> {
+    match (state, value) {
+        ("known", Some(raw)) => Ok(MonetaryAmount::Known(parse_stored_decimal(context, raw)?)),
+        ("unknown", None) => Ok(MonetaryAmount::Unknown),
+        _ => Err(StorageError::CorruptData {
+            context,
+            detail: format!("invalid monetary amount encoding state='{state}', value={value:?}"),
+        }),
+    }
+}
+
+fn decode_opt_monetary_amount(
+    context: &'static str,
+    state: Option<&str>,
+    value: Option<&str>,
+) -> Result<Option<MonetaryAmount>, StorageError> {
+    match state {
+        None => {
+            if value.is_some() {
+                return Err(StorageError::CorruptData {
+                    context,
+                    detail: "non-null monetary value paired with null state".to_string(),
+                });
+            }
+            Ok(None)
+        }
+        Some(s) => Ok(Some(decode_monetary_amount(context, s, value)?)),
+    }
+}
+
+fn encode_r_multiple(value: RMultiple) -> (&'static str, Option<String>) {
+    match value {
+        RMultiple::Calculated(val) => ("calculated", Some(val.to_string())),
+        RMultiple::NotCalculable => ("notCalculable", None),
+        RMultiple::Unknown => ("unknown", None),
+    }
+}
+
+fn decode_r_multiple(
+    context: &'static str,
+    state: &str,
+    value: Option<&str>,
+) -> Result<RMultiple, StorageError> {
+    match (state, value) {
+        ("calculated", Some(raw)) => Ok(RMultiple::Calculated(parse_stored_decimal(context, raw)?)),
+        ("notCalculable", None) => Ok(RMultiple::NotCalculable),
+        ("unknown", None) => Ok(RMultiple::Unknown),
+        _ => Err(StorageError::CorruptData {
+            context,
+            detail: format!("invalid R-multiple encoding state='{state}', value={value:?}"),
+        }),
+    }
+}
+
+fn parse_stored_decimal(context: &'static str, raw: &str) -> Result<Decimal, StorageError> {
+    Decimal::from_str_exact(raw).map_err(|err| StorageError::CorruptData {
+        context,
+        detail: format!("invalid stored base-10 decimal '{raw}': {err}"),
+    })
+}
+
+fn parse_stored_ts(context: &'static str, raw: &str) -> Result<UtcTimestamp, StorageError> {
+    UtcTimestamp::parse_rfc3339_utc(raw).map_err(|err| StorageError::CorruptData {
+        context,
+        detail: format!("invalid stored UTC timestamp '{raw}': {err}"),
+    })
+}
+
+fn decode_opt_sequence(
+    context: &'static str,
+    value: Option<i64>,
+) -> Result<Option<u64>, StorageError> {
+    match value {
+        None => Ok(None),
+        Some(raw) => {
+            let parsed = u64::try_from(raw).map_err(|_| StorageError::CorruptData {
+                context,
+                detail: format!("negative sequence value {raw}"),
+            })?;
+            if parsed > MAX_SAFE_SEQUENCE {
+                return Err(StorageError::CorruptData {
+                    context,
+                    detail: format!(
+                        "sequence value {parsed} exceeds maximum safe IPC integer {MAX_SAFE_SEQUENCE}"
+                    ),
+                });
+            }
+            Ok(Some(parsed))
+        }
+    }
+}
+
+fn side_as_str(side: Side) -> &'static str {
+    match side {
+        Side::Buy => "buy",
+        Side::Sell => "sell",
+    }
+}
+
+fn parse_side(raw: &str) -> Result<Side, StorageError> {
+    match raw {
+        "buy" => Ok(Side::Buy),
+        "sell" => Ok(Side::Sell),
+        other => Err(StorageError::CorruptData {
+            context: "side",
+            detail: format!("invalid side '{other}'"),
+        }),
+    }
+}
+
+fn position_side_as_str(side: PositionSide) -> &'static str {
+    match side {
+        PositionSide::Long => "long",
+        PositionSide::Short => "short",
+    }
+}
+
+fn parse_position_side(raw: &str) -> Result<PositionSide, StorageError> {
+    match raw {
+        "long" => Ok(PositionSide::Long),
+        "short" => Ok(PositionSide::Short),
+        other => Err(StorageError::CorruptData {
+            context: "position_side",
+            detail: format!("invalid position side '{other}'"),
+        }),
+    }
+}
+
+fn trade_status_as_str(status: TradeStatus) -> &'static str {
+    match status {
+        TradeStatus::Open => "open",
+        TradeStatus::Closed => "closed",
+    }
+}
+
+fn parse_trade_status(raw: &str) -> Result<TradeStatus, StorageError> {
+    match raw {
+        "open" => Ok(TradeStatus::Open),
+        "closed" => Ok(TradeStatus::Closed),
+        other => Err(StorageError::CorruptData {
+            context: "trade_status",
+            detail: format!("invalid trade status '{other}'"),
+        }),
+    }
+}
+
+fn leg_role_as_str(role: LegRole) -> &'static str {
+    match role {
+        LegRole::Open => "open",
+        LegRole::Add => "add",
+        LegRole::PartialClose => "partialClose",
+        LegRole::Close => "close",
+        LegRole::ReversalClose => "reversalClose",
+        LegRole::ReversalOpen => "reversalOpen",
+    }
+}
+
+fn parse_leg_role(raw: &str) -> Result<LegRole, StorageError> {
+    match raw {
+        "open" => Ok(LegRole::Open),
+        "add" => Ok(LegRole::Add),
+        "partialClose" => Ok(LegRole::PartialClose),
+        "close" => Ok(LegRole::Close),
+        "reversalClose" => Ok(LegRole::ReversalClose),
+        "reversalOpen" => Ok(LegRole::ReversalOpen),
+        other => Err(StorageError::CorruptData {
+            context: "leg_role",
+            detail: format!("invalid trade leg role '{other}'"),
+        }),
+    }
+}
+
+fn is_unique_or_pk_violation(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                || ffi_err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+    )
+}
+
+fn map_sqlite_error(err: rusqlite::Error) -> StorageError {
+    if let rusqlite::Error::SqliteFailure(ffi_err, ref msg) = err {
+        if ffi_err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY {
+            return StorageError::ForeignKeyViolation {
+                detail: msg
+                    .clone()
+                    .unwrap_or_else(|| "foreign key constraint failed".to_string()),
+            };
+        }
+    }
+    StorageError::Sqlite(err)
+}
