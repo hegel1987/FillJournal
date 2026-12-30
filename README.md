@@ -7,7 +7,7 @@ FillJournal is an early scaffold of a local-first desktop trading journal.
 This repository currently contains only the initial v0.1 application scaffold:
 
 - **Target platform (v0.1):** Windows desktop only.
-- **Backend:** Rust workspace with a dedicated calculation crate placeholder (`crates/filljournal-calc`), a deterministic synthetic demo data generator (`crates/filljournal-demo`), and a Tauri 2 desktop shell (`src-tauri`).
+- **Backend:** Rust workspace with an isolated pure calculation crate (`crates/filljournal-calc`), a deterministic synthetic demo data generator (`crates/filljournal-demo`), and a Tauri 2 desktop shell (`src-tauri`).
 - **Frontend:** React + TypeScript application bundled with Vite (`src/`).
 - **Transport:** Direct Tauri IPC (`@tauri-apps/api/core`) between the UI and Rust commands—no local HTTP server.
 
@@ -16,7 +16,7 @@ This repository currently contains only the initial v0.1 application scaffold:
 ```text
 .
 ├── crates/
-│   ├── filljournal-calc/   # Calculation crate placeholder and unit tests
+│   ├── filljournal-calc/   # Pure position and trade calculation crate and golden tests
 │   └── filljournal-demo/   # Seeded deterministic synthetic demo data generator
 ├── src-tauri/              # Tauri 2 desktop application and IPC commands
 ├── src/                    # React + TypeScript UI and Vitest tests
@@ -48,6 +48,24 @@ cargo test --workspace
 
 # Launch the Tauri 2 desktop window in development mode
 npm run tauri dev
+```
+
+## Calculation Crate
+
+The `filljournal-calc` crate turns UTC execution fills into open positions and trades using the weighted average price method with base-10 `Decimal` arithmetic (`rust_decimal`) and no Tauri, database, network, or system-clock dependencies:
+
+- **Account + contract grouping:** Fills are grouped strictly by `(account_id, contract)`. Separate accounts trading the same instrument always remain separate (no copy-trading merge).
+- **Lifecycle coverage:** Handles long and short positions, scale-in additions, partial closes, full closes, single-fill reversals (long to short and short to long), multiple instruments, and contract multipliers.
+- **Deterministic UTC ordering:** Timestamps are parsed and stored in UTC. Fills sharing the same timestamp are ordered by optional `sequence` (`Some(n)` ascending before `None`), then `fill_id` ascending. Permutations of fills with unique sort keys produce identical results.
+- **Documented intake bounds, exact parsing, & checked arithmetic:** Input quantities and prices must satisfy `0 < value <= 1e9` (`MAX_FILL_QUANTITY`, `MAX_FILL_PRICE`), contract multipliers must satisfy `1e-6 <= multiplier <= 1e5` (`MIN_CONTRACT_MULTIPLIER`..=`MAX_CONTRACT_MULTIPLIER`), optional commissions and fees must satisfy `0 <= value <= 1e12` (`MAX_FILL_COST`), and all inputs have scale `<= 10` decimal places (`MAX_INPUT_SCALE`). Worst-case single-fill notional is `1e9 * 1e9 * 1e5 = 1e23`, so up to `792,281` consecutive max-notional fills fit before `Decimal::MAX` (`~7.9228e28`). String parsing and JSON deserialization use `Decimal::from_str_exact` and reject over-scale or out-of-bounds values before rounding; checked arithmetic remains active and attributes any overflow immediately to the offending fill and field.
+- **Missing-fee fidelity:** Omitted fees (`fee: None`) are preserved as `None` on trade legs and surfaced through `has_missing_fee` without coercing missing values to zero.
+
+```bash
+# Run unit and hand-calculated golden tests for the calculation crate
+cargo test -p filljournal-calc
+
+# Inspect the pure calculation crate dependency tree
+cargo tree -p filljournal-calc
 ```
 
 ## Synthetic Demo Data
