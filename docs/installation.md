@@ -1,13 +1,35 @@
 # Installation & Getting Started
 
-This guide explains how to build, run, and test FillJournal from source as an outside user or developer.
+This guide explains how to install FillJournal on Windows using the prebuilt installers, verify package checksums, or build and test FillJournal from source as a developer.
 
 ## Supported Platform
 
-- **Desktop target (v0.1):** Windows 10/11 (64-bit) with WebView2 Runtime.
+- **Desktop target (v0.1):** Windows 10/11 (64-bit) with Microsoft Edge WebView2 Runtime.
+- **No Python or Node.js required for end users:** The packaged Windows application bundles the compiled UI, Rust backend, statically linked SQLite, and static MSVC runtime into a native desktop executable.
 - **Development and testing:** The Rust workspace (`crates/*` and `src-tauri` tests) and React/TypeScript frontend (`npm run lint`, `npm test`, `npm run build`) run on both Windows and Linux.
 
-## Prerequisites
+## Installing on Windows (NSIS or MSI)
+
+Two Windows 64-bit installer formats are built for FillJournal:
+
+- **`FillJournal_0.1.0_x64-setup.exe` (NSIS, recommended for most users):** Installs per-user into `%LOCALAPPDATA%\FillJournal` without requiring Administrator privileges.
+- **`FillJournal_0.1.0_x64_en-US.msi` (WiX MSI):** Standard Windows Installer package installing machine-wide into `%ProgramFiles%\FillJournal` (with directory selection available in the interactive installer).
+
+Both packages install `filljournal.exe` together with the Apache-2.0 `LICENSE` and `NOTICE` files and contain zero user data.
+
+### Verify SHA-256 Checksums Before Installing
+
+Compare the installer hash against `SHA256SUMS.txt` in Windows PowerShell:
+
+```powershell
+Get-FileHash .\FillJournal_0.1.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\FillJournal_0.1.0_x64_en-US.msi -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
+```
+
+> **Note for v0.1.0:** Installers are not yet Authenticode code-signed, so Windows SmartScreen may show an "Unknown publisher" warning. Always verify the SHA-256 hash against `SHA256SUMS.txt`.
+
+## Prerequisites (Building from Source)
 
 Install the following tools before building FillJournal from source:
 
@@ -112,6 +134,38 @@ npm test
 # TypeScript type-check and production Vite bundle
 npm run build
 ```
+
+## Building and Verifying Windows Installers
+
+On Windows 10/11 (with Visual Studio C++ Build Tools, Rust stable, and Node.js 22+ installed), build both NSIS (`.exe`) and WiX (`.msi`) installers with:
+
+```powershell
+npx tauri build --bundles msi,nsis
+```
+
+### Local Installer Verification Prerequisites
+
+Before running `scripts/verify-windows-installers.ps1` locally, ensure the verification environment satisfies all of the following prerequisites:
+
+- **PowerShell 7 (`pwsh`)**
+- **Host Python 3 with built-in `sqlite3` support** (used strictly after the application exits for read-only SQLite `PRAGMA` and empty-table verification; both installers and `filljournal.exe` are launched with Python, Node.js, npm, Cargo, and Rust stripped from `PATH`)
+- **Installed Microsoft Edge WebView2 Runtime**
+- **Administrator / Windows Installer (MSI) privileges** (required for silent per-machine MSI install/uninstall under `%ProgramFiles%\FillJournal`)
+- **Clean disposable Windows user profile** (no pre-existing `%APPDATA%\app.filljournal.desktop`, `%LOCALAPPDATA%\app.filljournal.desktop`, `%ProgramFiles%\FillJournal`, `HKCU:\Software\FillJournal`, or `HKLM:\Software\FillJournal` — the verifier refuses to run if any of those already exist and never deletes or overwrites pre-existing files or settings)
+- **A new or empty `-OutputDir`** (the verifier refuses any non-empty output directory rather than deleting pre-existing files)
+
+Run the behavioral safety tests and clean-environment installer verifier in PowerShell 7:
+
+```powershell
+# Run behavioral safety tests using disposable sentinel directories
+./scripts/test-verify-windows-installers.ps1
+
+# Stage installers into a new/empty directory, generate/verify SHA256SUMS.txt,
+# audit package contents, and run the clean-environment installer startup test
+./scripts/verify-windows-installers.ps1 -OutputDir target/release/release-artifacts
+```
+
+In GitHub Actions, `.github/workflows/release-windows.yml` runs both the behavioral safety tests and the full Windows installer build and clean-environment verification on `windows-latest`, uploading the built installers, `SHA256SUMS.txt`, and startup test log as **CI artifacts only** (without creating git tags, creating GitHub Releases, or publishing packages).
 
 ## Workspace Architecture
 

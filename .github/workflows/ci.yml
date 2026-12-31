@@ -45,6 +45,12 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
+      - name: Run Windows installer verifier behavioral safety tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/test-verify-windows-installers.ps1 -RequireProfileTests
+
   gitleaks:
     name: Gitleaks Secret Scan
     runs-on: windows-latest

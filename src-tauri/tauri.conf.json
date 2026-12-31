@@ -7,7 +7,10 @@
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "npm run build",
-    "frontendDist": "../dist"
+    "frontendDist": "../dist",
+    "windows": {
+      "staticVCRuntime": true
+    }
   },
   "app": {
     "windows": [
@@ -26,11 +29,42 @@
   "bundle": {
     "active": true,
     "targets": ["msi", "nsis"],
+    "publisher": "FillJournal",
+    "homepage": "https://github.com/hegel1987/FillJournal",
+    "copyright": "Copyright (c) 2026 FillJournal Contributors",
+    "category": "Finance",
+    "shortDescription": "Local-first desktop trading journal",
+    "longDescription": "Local-first desktop trading journal for Windows with exact base-10 weighted-average position tracking, realized gross and net P&L, proportional cost allocation, R-multiples, guided CSV import, reports, and WAL-safe backups.",
+    "license": "Apache-2.0",
+    "licenseFile": "../LICENSE",
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "../NOTICE": "NOTICE"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "allowDowngrades": false,
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English"],
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
+      },
+      "wix": {
+        "language": "en-US",
+        "upgradeCode": "7e1a3316-7875-5274-a024-5f64ac9222b8"
+      }
+    }
   }
 }

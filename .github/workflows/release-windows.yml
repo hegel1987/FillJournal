@@ -1,0 +1,90 @@
+# Builds Windows installer packages (NSIS and MSI), generates SHA-256 checksums,
+# verifies clean-environment installer startup without Python or Node.js on PATH,
+# and uploads the outputs as CI workflow artifacts ONLY.
+#
+# Release boundary:
+# - Read-only repository permissions (contents: read).
+# - Does NOT create or push git tags.
+# - Does NOT create GitHub Releases or upload release assets.
+# - Does NOT publish packages to any registry or distribution channel.
+# Publishing a release requires a separate, explicitly approved manual step.
+name: Windows Release Packages
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-packages:
+    name: Windows Packages & Startup Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run behavioral safety tests for Windows installer verifier
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/test-verify-windows-installers.ps1 -RequireProfileTests
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Windows installers (NSIS and MSI)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npx tauri build --bundles msi,nsis
+
+      - name: Stage packages, generate SHA-256 checksums, and run clean-environment startup test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outputDir = Join-Path $env:RUNNER_TEMP "filljournal-release-artifacts-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          ./scripts/verify-windows-installers.ps1 `
+            -BundleDir target/release/bundle `
+            -OutputDir $outputDir `
+            -ExpectedVersion 0.1.0
+
+      - name: Upload Windows installer packages and SHA-256 checksums (CI artifact only)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: filljournal-0.1.0-windows-x64-packages
+          path: |
+            ${{ runner.temp }}/filljournal-release-artifacts-${{ github.run_id }}-${{ github.run_attempt }}/*.exe
+            ${{ runner.temp }}/filljournal-release-artifacts-${{ github.run_id }}-${{ github.run_attempt }}/*.msi
+            ${{ runner.temp }}/filljournal-release-artifacts-${{ github.run_id }}-${{ github.run_attempt }}/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload clean-environment startup test log (CI artifact only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: filljournal-0.1.0-windows-x64-startup-log
+          path: ${{ runner.temp }}/filljournal-release-artifacts-${{ github.run_id }}-${{ github.run_attempt }}/windows-installer-startup-test.log
+          if-no-files-found: warn
+          retention-days: 30

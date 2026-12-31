@@ -2,7 +2,7 @@
   "name": "filljournal",
   "private": true,
   "version": "0.1.0",
-  "description": "Early scaffold for FillJournal, a local-first desktop trading journal.",
+  "description": "Local-first desktop trading journal built with Rust, SQLite, Tauri 2, and React.",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {

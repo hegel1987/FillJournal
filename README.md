@@ -39,10 +39,12 @@ All screenshots below were captured from FillJournal's isolated **Demo Mode** (`
 
 ## Documentation
 
-- [Installation & Getting Started](docs/installation.md) — prerequisites, building from source, launching in dev mode, Demo Mode walkthrough, and local directory layout
+- [Installation & Getting Started](docs/installation.md) — Windows installers (NSIS/MSI), SHA-256 verification, building from source, Demo Mode walkthrough, and local directory layout
 - [CSV Import Format & Column Mapping](docs/csv-format.md) — built-in presets, execution vs. completed-trade CSV examples, exact decimal parsing, time zones & DST prompts, duplicate detection, and undo
 - [Calculation Principles](docs/calculation-principles.md) — weighted-average position lifecycle, P&L & cost allocation formulas, exact `TEXT` decimal storage, missing-cost `Unknown` propagation, R-multiples, and report rules
 - [Privacy, Local Storage & Security Model](docs/privacy.md) — offline local-first architecture, `PRAGMA application_id` database protection, Demo Mode isolation, strict CSP, XSS-safe notes, and backup/export safeguards
+- [CHANGELOG](CHANGELOG.md) — version history and `v0.1.0` summary
+- [v0.1.0 Release Notes Draft](docs/release-notes-v0.1.0.md) — Windows package summary, verification steps, and known limitations for `v0.1.0`
 
 ## Quick Start for Developers
 
@@ -88,10 +90,12 @@ cargo test -p filljournal --test full_chain_e2e -- --nocapture
 │   ├── filljournal-import/  # Common importer trait, declarative JSON mappings, and read-only CSV preview
 │   ├── filljournal-storage/ # Local SQLite WAL storage, migrations, queries, backups, export, and Demo Mode
 │   └── filljournal-demo/    # Deterministic seeded synthetic demo dataset generator
-├── docs/                    # English user & developer guides and metadata-free demo screenshots
-├── src-tauri/               # Tauri 2 desktop shell, versioned v1 IPC commands, and full-chain E2E test
+├── docs/                    # English user & developer guides, v0.1.0 release notes draft, and metadata-free demo screenshots
+├── scripts/                 # Windows installer checksum and clean-environment startup verifier
+├── src-tauri/               # Tauri 2 desktop shell, Windows installer config, versioned v1 IPC commands, and full-chain E2E test
 ├── src/                     # React + TypeScript UI and Vitest test suite
-└── .github/workflows/       # Windows CI verification and gitleaks secret scan
+├── CHANGELOG.md             # Project changelog
+└── .github/workflows/       # Windows CI verification, gitleaks secret scan, and build-only Windows package workflow
 ```
 
 ## License

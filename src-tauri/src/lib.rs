@@ -3887,4 +3887,184 @@ mod tests {
             "rejected restore must not create spurious pre-restore backup"
         );
     }
+
+    #[test]
+    fn tauri_windows_packaging_config_is_complete_and_contains_no_user_data() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("parse tauri.conf");
+        let pkg: serde_json::Value =
+            serde_json::from_str(include_str!("../../package.json")).expect("parse package.json");
+        let tauri_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        // Version consistency across Rust crate, Tauri config, and package.json.
+        assert_eq!(conf["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(pkg["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(conf["productName"].as_str(), Some("FillJournal"));
+        assert_eq!(conf["identifier"].as_str(), Some("app.filljournal.desktop"));
+
+        // Self-contained Windows MSVC runtime linking.
+        assert_eq!(
+            conf["build"]["windows"]["staticVCRuntime"].as_bool(),
+            Some(true)
+        );
+
+        let bundle = &conf["bundle"];
+        assert_eq!(bundle["active"].as_bool(), Some(true));
+        let targets: Vec<&str> = bundle["targets"]
+            .as_array()
+            .expect("bundle.targets array")
+            .iter()
+            .map(|v| v.as_str().expect("string target"))
+            .collect();
+        assert!(
+            targets.contains(&"msi"),
+            "MSI bundle target must be enabled"
+        );
+        assert!(
+            targets.contains(&"nsis"),
+            "NSIS bundle target must be enabled"
+        );
+
+        assert_eq!(bundle["publisher"].as_str(), Some("FillJournal"));
+        assert_eq!(bundle["license"].as_str(), Some("Apache-2.0"));
+        assert_eq!(bundle["licenseFile"].as_str(), Some("../LICENSE"));
+        assert!(
+            tauri_dir.join("../LICENSE").is_file(),
+            "bundle.licenseFile must point to existing Apache-2.0 LICENSE"
+        );
+
+        // Bundled resources must include Apache-2.0 LICENSE and NOTICE only, never user data.
+        let resources = bundle["resources"]
+            .as_object()
+            .expect("bundle.resources map");
+        assert_eq!(
+            resources.get("../LICENSE").and_then(|v| v.as_str()),
+            Some("LICENSE")
+        );
+        assert_eq!(
+            resources.get("../NOTICE").and_then(|v| v.as_str()),
+            Some("NOTICE")
+        );
+        assert_eq!(
+            resources.len(),
+            2,
+            "only LICENSE and NOTICE should be bundled as extra installer resources"
+        );
+        for (src, dest) in resources {
+            let src_path = tauri_dir.join(src);
+            assert!(src_path.is_file(), "bundled resource must exist: {src}");
+            let lower = format!(
+                "{} {}",
+                src.to_ascii_lowercase(),
+                dest.as_str().unwrap_or("").to_ascii_lowercase()
+            );
+            for forbidden in [".sqlite", ".db", ".csv", ".env", "demo", "backup"] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "bundled resource must not include user/database data ({forbidden}): {src}"
+                );
+            }
+        }
+
+        // Windows installer specifics (NSIS + WiX MSI).
+        let windows = &bundle["windows"];
+        assert_eq!(windows["allowDowngrades"].as_bool(), Some(false));
+        assert_eq!(
+            windows["webviewInstallMode"]["type"].as_str(),
+            Some("downloadBootstrapper")
+        );
+        assert_eq!(
+            windows["webviewInstallMode"]["silent"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(windows["nsis"]["installMode"].as_str(), Some("currentUser"));
+        assert_eq!(windows["nsis"]["languages"], serde_json::json!(["English"]));
+        assert_eq!(
+            windows["nsis"]["displayLanguageSelector"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(windows["nsis"]["compression"].as_str(), Some("lzma"));
+        assert_eq!(
+            windows["nsis"]["installerIcon"].as_str(),
+            Some("icons/icon.ico")
+        );
+        assert_eq!(
+            windows["nsis"]["uninstallerIcon"].as_str(),
+            Some("icons/icon.ico")
+        );
+        assert_eq!(windows["wix"]["language"].as_str(), Some("en-US"));
+        assert_eq!(
+            windows["wix"]["upgradeCode"].as_str(),
+            Some("7e1a3316-7875-5274-a024-5f64ac9222b8")
+        );
+    }
+
+    #[test]
+    fn windows_release_workflow_builds_artifacts_only_and_docs_exist() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+
+        let workflow =
+            std::fs::read_to_string(repo_root.join(".github/workflows/release-windows.yml"))
+                .expect("read release-windows.yml");
+        let workflow_active_lines: String = workflow
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            workflow_active_lines.contains("contents: read"),
+            "release-windows.yml must use read-only repository permissions"
+        );
+        for forbidden in [
+            "contents: write",
+            "gh release",
+            "action-gh-release",
+            "tauri-action",
+            "git tag",
+            "git push",
+            "upload-release-asset",
+            "tags:",
+        ] {
+            assert!(
+                !workflow_active_lines.contains(forbidden),
+                "release-windows.yml must not publish or tag releases (found '{forbidden}')"
+            );
+        }
+        assert!(
+            workflow_active_lines.contains("actions/upload-artifact@"),
+            "release-windows.yml must upload packages as CI artifacts"
+        );
+
+        let verifier = repo_root.join("scripts/verify-windows-installers.ps1");
+        assert!(
+            verifier.is_file(),
+            "Windows installer verifier script must exist"
+        );
+        let verifier_tests = repo_root.join("scripts/test-verify-windows-installers.ps1");
+        assert!(
+            verifier_tests.is_file(),
+            "Behavioral PowerShell safety test suite for the Windows verifier must exist"
+        );
+        assert!(
+            workflow_active_lines.contains("./scripts/test-verify-windows-installers.ps1"),
+            "release-windows.yml must run the behavioral verifier safety tests on Windows CI"
+        );
+        let ci_workflow = std::fs::read_to_string(repo_root.join(".github/workflows/ci.yml"))
+            .expect("read ci.yml");
+        assert!(
+            ci_workflow.contains("./scripts/test-verify-windows-installers.ps1"),
+            "ci.yml must run the behavioral verifier safety tests on Windows CI"
+        );
+
+        let changelog =
+            std::fs::read_to_string(repo_root.join("CHANGELOG.md")).expect("read CHANGELOG.md");
+        assert!(changelog.contains("## [0.1.0]"));
+
+        let release_notes = std::fs::read_to_string(repo_root.join("docs/release-notes-v0.1.0.md"))
+            .expect("read docs/release-notes-v0.1.0.md");
+        assert!(release_notes.contains("FillJournal v0.1.0"));
+        assert!(release_notes.contains("SHA256SUMS.txt"));
+    }
 }
