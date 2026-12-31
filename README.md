@@ -7,7 +7,7 @@ FillJournal is an early scaffold of a local-first desktop trading journal.
 FillJournal is an early local-first desktop trading journal:
 
 - **Target platform (v0.1):** Windows desktop only.
-- **Backend:** Rust workspace with an isolated pure calculation crate (`crates/filljournal-calc`), a local SQLite storage and account management crate (`crates/filljournal-storage`), a deterministic synthetic demo data generator (`crates/filljournal-demo`), and a Tauri 2 desktop shell (`src-tauri`).
+- **Backend:** Rust workspace with an isolated pure calculation crate (`crates/filljournal-calc`), a common importer and CSV preview crate (`crates/filljournal-import`), a local SQLite storage and account management crate (`crates/filljournal-storage`), a deterministic synthetic demo data generator (`crates/filljournal-demo`), and a Tauri 2 desktop shell (`src-tauri`).
 - **Frontend:** React + TypeScript application bundled with Vite (`src/`).
 - **Transport:** Versioned direct Tauri IPC (`v1_*` commands over `@tauri-apps/api/core`) between the UI and Rust commands—no local HTTP server.
 
@@ -17,7 +17,8 @@ FillJournal is an early local-first desktop trading journal:
 .
 ├── crates/
 │   ├── filljournal-calc/    # Pure position, trade, P&L, cost, and R calculation crate
-│   ├── filljournal-storage/ # Reduced local SQLite WAL storage, migrations, accounts, and recalculation
+│   ├── filljournal-import/  # Common importer trait, declarative JSON mappings, and read-only CSV preview
+│   ├── filljournal-storage/ # Reduced local SQLite WAL storage, migrations, accounts, mappings, and recalculation
 │   └── filljournal-demo/    # Seeded deterministic synthetic demo data generator
 ├── src-tauri/               # Tauri 2 desktop application and versioned v1 IPC commands
 ├── src/                     # React + TypeScript UI and Vitest tests
@@ -77,7 +78,7 @@ cargo tree -p filljournal-calc
 The `filljournal-storage` workspace crate provides local SQLite persistence for accounts, instruments, execution fills, trade initial risks, and recalculated trades/positions:
 
 - **Dedicated OS app-data database:** On first launch, the Tauri desktop app initializes an empty `filljournal.sqlite3` database strictly inside the operating system's application data directory (`app.path().app_data_dir()`). FillJournal never opens, reads, or writes external or unrelated databases.
-- **WAL, foreign keys, & `STRICT` schema:** Every connection enables and verifies `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, and `PRAGMA synchronous = FULL` over `STRICT` tables (`schema_migrations`, `accounts`, `instruments`, `fills`, `trade_risks`, `trades`, `trade_legs`, `positions`).
+- **WAL, foreign keys, & `STRICT` schema:** Every connection enables and verifies `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, and `PRAGMA synchronous = FULL` over `STRICT` tables (`schema_migrations`, `accounts`, `instruments`, `fills`, `trade_risks`, `trades`, `trade_legs`, `positions`, `import_mappings`).
 - **Exact `TEXT` decimal storage:** Every quantity, price, multiplier, tick size, commission, fee, P&L, initial risk, and R-multiple is stored as an exact base-10 string in a `TEXT` column—never `REAL`. Missing commissions and fees remain SQL `NULL` and propagate as `MonetaryAmount::Unknown`.
 - **Safe, idempotent, versioned migrations:** Forward-only migrations run atomically inside `BEGIN IMMEDIATE` transactions with SHA-256 checksums and `PRAGMA user_version` tracking. Failed migrations roll back completely without corrupting the database. Existing files are inspected strictly in `SQLITE_OPEN_READ_ONLY` mode before opening read-write so databases with a newer schema version or unrelated SQLite files are never modified or overwritten.
 - **Account separation & calculation delegation:** Accounts remain strictly separated (`accounts`, per-account recalculation, and `UNIQUE (account_id, contract, fill_id)`). All trade, position, P&L, cost allocation, R-multiple, and summary recalculations delegate exclusively to `filljournal-calc` with no parallel calculation in the UI.
@@ -86,6 +87,23 @@ The `filljournal-storage` workspace crate provides local SQLite persistence for 
 ```bash
 # Run migration and temporary-database integration tests
 cargo test -p filljournal-storage
+```
+
+## CSV Parsing & Import Preview
+
+The `filljournal-import` workspace crate implements a common Rust `Importer` trait, declarative JSON column mapping profiles, and strictly read-only CSV import preview:
+
+- **Declarative JSON column mappings:** Built-in presets (`generic-executions-iso`, `generic-executions-eu`, `generic-completed-trades`) ship as declarative `.json` profiles alongside user-saved JSON mappings stored in SQLite's `import_mappings` table (schema v2).
+- **Execution & completed trade rows:** Supports both direct execution-fill rows and completed round-trip trade rows converted into deterministic opening and closing execution fills with exact base-10 cost conservation.
+- **Delimiters, decimals, dates, & time zones:** Configurable delimiters (`,`, `;`, `\t`, etc.), dot or comma decimal separators with strict thousands grouping, exact `filljournal-calc` base-10 parsing (never `REAL`/`f64`), separate or combined date/time columns, and IANA time zones.
+- **Interactive timezone & DST prompts:** Missing time zones on naive timestamps, ambiguous timezone abbreviations (`CST`, `EST`, `IST`, etc.), DST fall-back folds, and DST spring-forward gaps are never guessed silently—preview surfaces structured questions with exact line numbers and UTC candidates for user resolution.
+- **Per-account duplicate detection & file size limit:** Duplicates are detected strictly per `(account_id, contract, fill_id)` against both existing database fills and earlier rows in the same CSV; the same identifier on two different accounts is never treated as a duplicate. File size limits (default `10 MiB`) are enforced with bounded reads before allocating input buffers.
+- **Strictly read-only preview:** Preview enforces `PRAGMA query_only = ON` in SQLite (and supports strictly read-only database opens gated by Phase 7 `PRAGMA application_id` identification), reports every invalid row with its exact 1-based physical CSV line number, delegates optional post-import P&L simulation exclusively to `filljournal-calc`, and never writes to the database.
+
+```bash
+# Run synthetic CSV preview contract tests
+cargo test -p filljournal-import
+cargo test -p filljournal-storage --test csv_import_preview_contract
 ```
 
 ## Synthetic Demo Data

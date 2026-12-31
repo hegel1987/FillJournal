@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "mappingId": "generic-executions-iso",
+  "name": "Generic Executions (ISO / Comma)",
+  "description": "Comma-delimited execution fills with dot decimal separator and ISO 8601 / RFC 3339 timestamps.",
+  "rowMode": "execution",
+  "csv": {
+    "delimiter": ",",
+    "quoteChar": "\"",
+    "hasHeader": true,
+    "skipRows": 0,
+    "trimFields": true,
+    "ignoreEmptyRows": true,
+    "commentPrefix": null
+  },
+  "numberFormat": {
+    "decimalSeparator": ".",
+    "thousandsSeparator": null,
+    "currencySymbols": [],
+    "allowParenthesesNegative": false,
+    "costSignConvention": "nonNegative"
+  },
+  "timestamp": {
+    "formats": [
+      "rfc3339",
+      "%Y-%m-%dT%H:%M:%S%.f",
+      "%Y-%m-%d %H:%M:%S%.f",
+      "%Y-%m-%d %H:%M:%S"
+    ],
+    "timezone": {
+      "mode": "requireExplicit"
+    }
+  },
+  "defaults": {
+    "accountId": null,
+    "contract": null
+  },
+  "sideValues": {
+    "buy": ["buy", "b", "bot", "bought", "long"],
+    "sell": ["sell", "s", "sld", "sold", "short"]
+  },
+  "columns": {
+    "fillId": { "header": "fill_id" },
+    "orderId": { "header": "order_id" },
+    "sequence": { "header": "sequence" },
+    "timestamp": { "header": "timestamp" },
+    "date": null,
+    "time": null,
+    "timezone": { "header": "timezone" },
+    "accountId": { "header": "account_id" },
+    "contract": { "header": "contract" },
+    "side": { "header": "side" },
+    "quantity": { "header": "quantity" },
+    "price": { "header": "price" },
+    "commission": { "header": "commission" },
+    "fee": { "header": "fee" }
+  }
+}

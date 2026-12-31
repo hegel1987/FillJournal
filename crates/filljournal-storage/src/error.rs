@@ -1,6 +1,7 @@
 use std::fmt;
 
 use filljournal_calc::{DecimalParseError, LedgerError, TimestampError};
+use filljournal_import::ImportError;
 
 /// Errors returned by [`crate::JournalStore`] and schema migration routines.
 #[derive(Debug)]
@@ -94,6 +95,13 @@ pub enum StorageError {
     TradeRiskNotFound {
         trade_id: String,
     },
+    ImportMappingNotFound {
+        mapping_id: String,
+    },
+    BuiltinImportMappingImmutable {
+        mapping_id: String,
+    },
+    Import(ImportError),
     ForeignKeyViolation {
         detail: String,
     },
@@ -133,6 +141,9 @@ impl StorageError {
             Self::TradeNotFound { .. } => "TRADE_NOT_FOUND",
             Self::TradeAccountMismatch { .. } => "TRADE_ACCOUNT_MISMATCH",
             Self::TradeRiskNotFound { .. } => "TRADE_RISK_NOT_FOUND",
+            Self::ImportMappingNotFound { .. } => "IMPORT_MAPPING_NOT_FOUND",
+            Self::BuiltinImportMappingImmutable { .. } => "BUILTIN_IMPORT_MAPPING_IMMUTABLE",
+            Self::Import(err) => err.code(),
             Self::ForeignKeyViolation { .. } => "FOREIGN_KEY_VIOLATION",
             Self::Calculation(_) => "CALCULATION_ERROR",
             Self::CorruptData { .. } => "CORRUPT_DATA",
@@ -259,6 +270,16 @@ impl fmt::Display for StorageError {
             Self::TradeRiskNotFound { trade_id } => {
                 write!(f, "trade risk for trade '{trade_id}' was not found")
             }
+            Self::ImportMappingNotFound { mapping_id } => {
+                write!(f, "import mapping '{mapping_id}' was not found")
+            }
+            Self::BuiltinImportMappingImmutable { mapping_id } => {
+                write!(
+                    f,
+                    "built-in import mapping '{mapping_id}' cannot be overwritten or deleted; save a copy under a new mappingId"
+                )
+            }
+            Self::Import(err) => write!(f, "{err}"),
             Self::ForeignKeyViolation { detail } => {
                 write!(f, "foreign key constraint violated: {detail}")
             }
@@ -278,6 +299,7 @@ impl std::error::Error for StorageError {
             Self::MigrationFailed { source, .. } => Some(source),
             Self::DecimalParse { source, .. } => Some(source),
             Self::TimestampParse { source, .. } => Some(source),
+            Self::Import(err) => Some(err),
             Self::Calculation(err) => Some(err),
             _ => None,
         }
@@ -299,5 +321,11 @@ impl From<rusqlite::Error> for StorageError {
 impl From<LedgerError> for StorageError {
     fn from(value: LedgerError) -> Self {
         Self::Calculation(value)
+    }
+}
+
+impl From<ImportError> for StorageError {
+    fn from(value: ImportError) -> Self {
+        Self::Import(value)
     }
 }

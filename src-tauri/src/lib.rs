@@ -5,15 +5,20 @@ use std::path::{Path, PathBuf};
 use filljournal_calc::{
     engine_status, summarize_fill, CalculationOutput, FillInput, FillSummary, Position, Trade,
 };
+use filljournal_import::ImportPreviewResult;
 use filljournal_storage::{
     AccountRecord, CreateAccountInput, CreateInstrumentInput, InstrumentRecord, JournalInfo,
-    NewFillInput, StoredFill, StoredTradeRisk, TradeRiskAnchor, TradeRiskInput, UpdateAccountInput,
-    UpdateInstrumentInput, CURRENT_SCHEMA_VERSION,
+    NewFillInput, SaveImportMappingInput, StoredFill, StoredImportMapping, StoredTradeRisk,
+    TradeRiskAnchor, TradeRiskInput, UpdateAccountInput, UpdateInstrumentInput,
+    CURRENT_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
-pub use ipc::{DeleteResult, IpcError, IpcResponse, JournalState, IPC_API_VERSION};
+pub use ipc::{
+    CsvImportPreviewRequest, CsvPreviewMapping, CsvPreviewSource, DeleteResult, IpcError,
+    IpcResponse, JournalState, IPC_API_VERSION,
+};
 
 /// Dedicated filename for FillJournal's local SQLite database inside the
 /// operating system's application data directory.
@@ -224,6 +229,37 @@ fn v1_list_positions(
     ipc::handle_v1_list_positions(&state, account_id)
 }
 
+#[tauri::command]
+fn v1_list_import_mappings(
+    state: State<'_, JournalState>,
+) -> Result<IpcResponse<Vec<StoredImportMapping>>, IpcError> {
+    ipc::handle_v1_list_import_mappings(&state)
+}
+
+#[tauri::command]
+fn v1_save_import_mapping(
+    state: State<'_, JournalState>,
+    input: SaveImportMappingInput,
+) -> Result<IpcResponse<StoredImportMapping>, IpcError> {
+    ipc::handle_v1_save_import_mapping(&state, input)
+}
+
+#[tauri::command]
+fn v1_delete_import_mapping(
+    state: State<'_, JournalState>,
+    mapping_id: String,
+) -> Result<IpcResponse<DeleteResult>, IpcError> {
+    ipc::handle_v1_delete_import_mapping(&state, mapping_id)
+}
+
+#[tauri::command]
+fn v1_preview_csv_import(
+    state: State<'_, JournalState>,
+    request: CsvImportPreviewRequest,
+) -> Result<IpcResponse<ImportPreviewResult>, IpcError> {
+    ipc::handle_v1_preview_csv_import(&state, request)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -264,6 +300,10 @@ pub fn run() {
             v1_recalculate_trades,
             v1_list_trades,
             v1_list_positions,
+            v1_list_import_mappings,
+            v1_save_import_mapping,
+            v1_delete_import_mapping,
+            v1_preview_csv_import,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FillJournal desktop application");
@@ -522,30 +562,272 @@ mod tests {
         let temp_dir = TempDir::new().expect("create temp dir");
         let db_path = resolve_app_journal_path(temp_dir.path());
 
-        // Write a temporary v2 database using the storage crate's migration hook.
+        // Write a temporary future-version database using the storage crate's migration hook.
         {
-            let v2 = filljournal_storage::Migration {
-                version: 2,
-                name: "future_schema_v2",
+            let future_version = CURRENT_SCHEMA_VERSION + 1;
+            let future = filljournal_storage::Migration {
+                version: future_version,
+                name: "future_schema_next",
                 sql: "CREATE TABLE future_table (id INTEGER PRIMARY KEY NOT NULL) STRICT;",
             };
-            let _store = filljournal_storage::JournalStore::open_with_migrations(
-                &db_path,
-                &[filljournal_storage::BUILTIN_MIGRATIONS[0], v2],
-            )
-            .expect("create temporary v2 database");
+            let mut migrations = filljournal_storage::BUILTIN_MIGRATIONS.to_vec();
+            migrations.push(future);
+            let _store =
+                filljournal_storage::JournalStore::open_with_migrations(&db_path, &migrations)
+                    .expect("create temporary future database");
         }
 
-        let before = std::fs::read(&db_path).expect("read v2 bytes");
+        let before = std::fs::read(&db_path).expect("read future bytes");
         let err = JournalState::open(&db_path)
             .err()
-            .expect("v1 state must reject v2 db");
+            .expect("current state must reject future db");
         let ipc_err = IpcError::from(err);
         assert_eq!(ipc_err.api_version, IPC_API_VERSION);
         assert_eq!(ipc_err.code, "UNSUPPORTED_NEWER_SCHEMA_VERSION");
         assert_eq!(
-            std::fs::read(&db_path).expect("read v2 bytes after"),
+            std::fs::read(&db_path).expect("read future bytes after"),
             before
+        );
+    }
+
+    #[test]
+    fn v1_ipc_manages_declarative_mappings_and_runs_readonly_csv_preview() {
+        let temp = temp_state();
+        let state = &temp.state;
+
+        ipc::handle_v1_create_account(
+            state,
+            CreateAccountInput {
+                account_id: "DEMO-A".to_string(),
+                display_name: "Demo Primary".to_string(),
+                account_kind: AccountKind::Demo,
+                base_currency: "USD".to_string(),
+                broker: None,
+                notes: None,
+            },
+        )
+        .expect("create DEMO-A");
+        ipc::handle_v1_create_account(
+            state,
+            CreateAccountInput {
+                account_id: "DEMO-B".to_string(),
+                display_name: "Demo Secondary".to_string(),
+                account_kind: AccountKind::Paper,
+                base_currency: "USD".to_string(),
+                broker: None,
+                notes: None,
+            },
+        )
+        .expect("create DEMO-B");
+        ipc::handle_v1_create_instrument(
+            state,
+            CreateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: Some("SYN-IDX".to_string()),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("create SYN-IDX");
+
+        // Record one existing fill on DEMO-A to verify per-account duplicate detection.
+        ipc::handle_v1_record_fill(
+            state,
+            NewFillInput {
+                fill_id: "EXEC-1".to_string(),
+                order_id: None,
+                sequence: Some(1),
+                timestamp_utc: "2026-01-05T14:30:00Z".to_string(),
+                account_id: "DEMO-A".to_string(),
+                contract: "SYN-IDX".to_string(),
+                side: Side::Buy,
+                quantity: "1".to_string(),
+                price: "4200".to_string(),
+                commission: Some("0.65".to_string()),
+                fee: Some("0.28".to_string()),
+            },
+        )
+        .expect("record existing fill");
+
+        let builtin_list = ipc::handle_v1_list_import_mappings(state).expect("list mappings");
+        assert_eq!(builtin_list.api_version, IPC_API_VERSION);
+        assert_eq!(builtin_list.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(builtin_list.data.len(), 3);
+        assert!(builtin_list.data.iter().all(|m| m.is_built_in));
+
+        // Save a custom declarative JSON mapping.
+        let mut custom_profile =
+            filljournal_import::get_builtin_csv_mapping("generic-executions-iso")
+                .expect("iso preset");
+        custom_profile.mapping_id = "custom-synthetic-exec".to_string();
+        custom_profile.name = "Custom Synthetic Executions".to_string();
+        let custom_json = custom_profile.to_json_pretty().expect("serialize");
+
+        let saved = ipc::handle_v1_save_import_mapping(
+            state,
+            SaveImportMappingInput {
+                mapping_json: custom_json,
+            },
+        )
+        .expect("save custom mapping");
+        assert!(!saved.data.is_built_in);
+        assert_eq!(saved.data.mapping_id, "custom-synthetic-exec");
+        assert_eq!(
+            ipc::handle_v1_list_import_mappings(state)
+                .expect("list after save")
+                .data
+                .len(),
+            4
+        );
+
+        let before_info = ipc::handle_v1_get_journal_info(state)
+            .expect("info before preview")
+            .data;
+
+        let synthetic_csv = concat!(
+            "fill_id,timestamp,account_id,contract,side,quantity,price,commission,fee\n",
+            "EXEC-1,2026-01-05T14:30:00Z,DEMO-A,SYN-IDX,buy,1,4200,0.65,0.28\n",
+            "EXEC-1,2026-01-05T14:30:00Z,DEMO-B,SYN-IDX,buy,1,4200,0.65,0.28\n",
+            "EXEC-2,2026-01-05T14:35:00Z,DEMO-A,SYN-IDX,sell,1,4204,0.65,0.28\n",
+            "EXEC-BAD,2026-01-05T14:36:00Z,DEMO-A,SYN-IDX,buy,-2,4205,0.65,0.28\n",
+        );
+
+        let preview = ipc::handle_v1_preview_csv_import(
+            state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "synthetic.csv".to_string(),
+                    content: synthetic_csv.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "custom-synthetic-exec".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions::default(),
+            },
+        )
+        .expect("preview synthetic csv");
+
+        assert_eq!(preview.data.summary.total_data_rows, 4);
+        assert_eq!(preview.data.summary.duplicate_in_database_executions, 1);
+        assert_eq!(preview.data.summary.new_executions, 2);
+        assert_eq!(preview.data.summary.invalid_rows, 1);
+        assert_eq!(preview.data.rows[3].line_number, 5);
+        assert_eq!(
+            preview.data.rows[3].status,
+            filljournal_import::PreviewRowStatus::Invalid
+        );
+
+        // Preview MUST NOT write to the database.
+        let after_info = ipc::handle_v1_get_journal_info(state)
+            .expect("info after preview")
+            .data;
+        assert_eq!(after_info, before_info);
+
+        // Oversized input returns structured FILE_TOO_LARGE IPC error.
+        let too_large = ipc::handle_v1_preview_csv_import(
+            state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "oversized.csv".to_string(),
+                    content: synthetic_csv.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions {
+                    max_file_bytes: Some(32),
+                    ..Default::default()
+                },
+            },
+        )
+        .expect_err("oversized input must fail with FILE_TOO_LARGE");
+        assert_eq!(too_large.api_version, IPC_API_VERSION);
+        assert_eq!(too_large.code, "FILE_TOO_LARGE");
+
+        // Preview via InlineText + InlineJson also stays strictly read-only.
+        let inline_json = filljournal_import::get_builtin_csv_mapping("generic-executions-iso")
+            .expect("iso preset")
+            .to_json_pretty()
+            .expect("serialize");
+        let inline_preview = ipc::handle_v1_preview_csv_import(
+            state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "synthetic_inline.csv".to_string(),
+                    content: synthetic_csv.to_string(),
+                },
+                mapping: CsvPreviewMapping::InlineJson {
+                    mapping_json: inline_json,
+                },
+                options: filljournal_import::ImportPreviewOptions::default(),
+            },
+        )
+        .expect("inlineText + inlineJson preview succeeds");
+        assert_eq!(inline_preview.data.summary.new_executions, 2);
+        assert_eq!(
+            ipc::handle_v1_get_journal_info(state)
+                .expect("info after inline preview")
+                .data,
+            before_info
+        );
+
+        // Deleting custom mapping succeeds; deleting built-in mapping fails.
+        let deleted =
+            ipc::handle_v1_delete_import_mapping(state, "custom-synthetic-exec".to_string())
+                .expect("delete custom mapping");
+        assert!(deleted.data.deleted);
+
+        let builtin_del_err =
+            ipc::handle_v1_delete_import_mapping(state, "generic-executions-iso".to_string())
+                .expect_err("built-in mapping must not be deletable");
+        assert_eq!(builtin_del_err.code, "BUILTIN_IMPORT_MAPPING_IMMUTABLE");
+    }
+
+    #[test]
+    fn v1_ipc_preview_rejects_arbitrary_file_path_source_and_never_echoes_file_contents() {
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let private_file = temp_dir.path().join("synthetic-private.txt");
+        std::fs::write(&private_file, "synthetic-secret\n").expect("write synthetic private file");
+
+        let hostile_payload = serde_json::json!({
+            "source": {
+                "kind": "filePath",
+                "path": private_file.to_string_lossy(),
+            },
+            "mapping": {
+                "kind": "inlineJson",
+                "mappingJson": r#"{
+                    "schemaVersion": 1,
+                    "mappingId": "probe",
+                    "name": "Probe",
+                    "rowMode": "execution",
+                    "csv": { "hasHeader": false },
+                    "timestamp": { "formats": ["rfc3339"], "timezone": { "mode": "requireExplicit" } },
+                    "defaults": { "accountId": "DEMO-A", "contract": "SYN-IDX" },
+                    "columns": {
+                        "timestamp": { "index": 0 },
+                        "side": { "index": 1 },
+                        "quantity": { "index": 2 },
+                        "price": { "index": 3 }
+                    }
+                }"#,
+            },
+            "options": {}
+        });
+
+        let err = serde_json::from_value::<CsvImportPreviewRequest>(hostile_payload)
+            .expect_err("renderer IPC must reject arbitrary filePath source");
+        let err_text = err.to_string();
+        assert!(
+            err_text.contains("filePath") || err_text.contains("unknown variant"),
+            "unexpected deserialization error: {err_text}"
+        );
+        assert!(
+            !err_text.contains("synthetic-secret"),
+            "error must never contain local file contents"
         );
     }
 
@@ -762,5 +1044,110 @@ mod tests {
         let remaining = ipc::handle_v1_list_trade_risks(state, Some("ACC-A".to_string()))
             .expect("list remaining risks");
         assert!(remaining.data.is_empty());
+    }
+
+    fn encode_test_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn v1_ipc_preview_inline_bytes_reports_invalid_utf8_line_numbers_without_replacement_or_writes()
+    {
+        let dir = TempDir::new().expect("create temp dir");
+        let db_path = dir.path().join("filljournal.sqlite3");
+        let state = JournalState::open(&db_path).expect("open temp journal state");
+        let info_before = ipc::handle_v1_get_journal_info(&state).expect("info before");
+
+        let mut raw_csv = Vec::new();
+        raw_csv.extend_from_slice(b"fill_id,timestamp,account_id,contract,side,quantity,price\n");
+        raw_csv.extend_from_slice(&[0x41, 0xFF]);
+        raw_csv.extend_from_slice(b",2026-01-05T12:00:00Z,DEMO-A,SYN-IDX,buy,1,100\n");
+        raw_csv.extend_from_slice(&[0x41, 0xFE]);
+        raw_csv.extend_from_slice(b",2026-01-05T12:00:00Z,DEMO-A,SYN-IDX,buy,1,100\n");
+
+        let res = ipc::handle_v1_preview_csv_import(
+            &state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineBytes {
+                    label: "invalid_utf8.csv".to_string(),
+                    bytes_base64: encode_test_base64(&raw_csv),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions::default(),
+            },
+        )
+        .expect("inlineBytes preview should return invalid row report");
+
+        assert!(!res.data.ready_to_import);
+        assert_eq!(res.data.summary.invalid_rows, 2);
+        assert_eq!(res.data.summary.new_executions, 0);
+        assert_eq!(res.data.summary.duplicate_in_file_executions, 0);
+        assert_eq!(res.data.rows[0].line_number, 2);
+        assert!(res.data.rows[0].issues[0].message.contains("invalid UTF-8"));
+        assert_eq!(res.data.rows[1].line_number, 3);
+        assert!(res.data.rows[1].issues[0].message.contains("invalid UTF-8"));
+
+        // Oversized inlineBytes payload is rejected before allocating full decoded output.
+        let too_large = ipc::handle_v1_preview_csv_import(
+            &state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineBytes {
+                    label: "oversized.csv".to_string(),
+                    bytes_base64: encode_test_base64(&raw_csv),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions {
+                    max_file_bytes: Some(16),
+                    ..Default::default()
+                },
+            },
+        )
+        .expect_err("oversized inlineBytes must fail with FILE_TOO_LARGE");
+        assert_eq!(too_large.code, "FILE_TOO_LARGE");
+
+        // Malformed base64 returns structured INVALID_BASE64.
+        let bad_b64 = ipc::handle_v1_preview_csv_import(
+            &state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineBytes {
+                    label: "bad_b64.csv".to_string(),
+                    bytes_base64: "!!!".to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions::default(),
+            },
+        )
+        .expect_err("invalid base64 must fail cleanly");
+        assert_eq!(bad_b64.code, "INVALID_BASE64");
+
+        // Preview wrote nothing to SQLite.
+        let info_after = ipc::handle_v1_get_journal_info(&state).expect("info after");
+        assert_eq!(info_after.data, info_before.data);
     }
 }

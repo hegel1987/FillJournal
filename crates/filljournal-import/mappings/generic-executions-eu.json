@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "mappingId": "generic-executions-eu",
+  "name": "Generic Executions (European Semicolon / Comma Decimal)",
+  "description": "Semicolon-delimited execution fills with comma decimal separator, optional dot thousands grouping, and DD.MM.YYYY HH:MM:SS timestamps.",
+  "rowMode": "execution",
+  "csv": {
+    "delimiter": ";",
+    "quoteChar": "\"",
+    "hasHeader": true,
+    "skipRows": 0,
+    "trimFields": true,
+    "ignoreEmptyRows": true,
+    "commentPrefix": null
+  },
+  "numberFormat": {
+    "decimalSeparator": ",",
+    "thousandsSeparator": ".",
+    "currencySymbols": ["€", "EUR"],
+    "allowParenthesesNegative": false,
+    "costSignConvention": "nonNegative"
+  },
+  "timestamp": {
+    "formats": [
+      "%d.%m.%Y %H:%M:%S%.f",
+      "%d.%m.%Y %H:%M:%S",
+      "%d.%m.%Y %H:%M"
+    ],
+    "timezone": {
+      "mode": "requireExplicit"
+    }
+  },
+  "defaults": {
+    "accountId": null,
+    "contract": null
+  },
+  "sideValues": {
+    "buy": ["buy", "b", "long"],
+    "sell": ["sell", "s", "short"]
+  },
+  "columns": {
+    "fillId": { "header": "execution_id" },
+    "orderId": { "header": "order_id" },
+    "sequence": { "header": "sequence" },
+    "timestamp": { "header": "timestamp" },
+    "date": null,
+    "time": null,
+    "timezone": { "header": "timezone" },
+    "accountId": { "header": "account" },
+    "contract": { "header": "instrument" },
+    "side": { "header": "side" },
+    "quantity": { "header": "quantity" },
+    "price": { "header": "price" },
+    "commission": { "header": "commission" },
+    "fee": { "header": "fee" }
+  }
+}

@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 filljournal-calc = { path = "../filljournal-calc" }
+filljournal-import = { path = "../filljournal-import" }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 

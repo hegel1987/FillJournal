@@ -28,7 +28,8 @@ pub use migrations::{
 };
 pub use models::{
     AccountKind, AccountRecord, AssetClass, CreateAccountInput, CreateInstrumentInput,
-    InstrumentRecord, JournalInfo, NewFillInput, StoredFill, StoredTradeRisk, TradeRiskAnchor,
-    TradeRiskInput, UpdateAccountInput, UpdateInstrumentInput, MAX_SAFE_SEQUENCE,
+    InstrumentRecord, JournalInfo, NewFillInput, SaveImportMappingInput, StoredFill,
+    StoredImportMapping, StoredTradeRisk, TradeRiskAnchor, TradeRiskInput, UpdateAccountInput,
+    UpdateInstrumentInput, MAX_SAFE_SEQUENCE,
 };
 pub use store::JournalStore;

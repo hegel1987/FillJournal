@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 export const IPC_API_VERSION = 1 as const;
 export const MAX_SAFE_SEQUENCE = Number.MAX_SAFE_INTEGER;
+export const DEFAULT_MAX_CSV_BYTES = 10 * 1024 * 1024;
 
 export interface FillSummary {
   grossPnlCents: number;
@@ -302,6 +303,227 @@ export interface CalculationOutput {
   accountCurrencySummaries: AccountCurrencySummary[];
 }
 
+export type RowMode = "execution" | "completedTrade";
+
+export interface StoredImportMapping {
+  mappingId: string;
+  name: string;
+  description: string | null;
+  sourceFormat: string;
+  rowMode: RowMode;
+  mappingSchemaVersion: number;
+  mappingJson: string;
+  isBuiltIn: boolean;
+  createdAtUtc: string | null;
+  updatedAtUtc: string | null;
+}
+
+export interface SaveImportMappingInput {
+  mappingJson: string;
+}
+
+export type DstResolutionChoice =
+  | "earlier"
+  | "later"
+  | "preTransitionOffset"
+  | "postTransitionOffset"
+  | "rejectRow";
+
+export type DstFoldChoice = "earlier" | "later";
+
+export interface TimezoneCandidate {
+  value: string;
+  label: string;
+}
+
+export interface DstTransitionOption {
+  choice: DstResolutionChoice;
+  label: string;
+  offset: string;
+  abbreviation: string;
+  timestampUtc: string | null;
+}
+
+export interface ImportPreviewOptions {
+  defaultAccountId?: string | null;
+  defaultContract?: string | null;
+  timezoneOverride?: string | null;
+  abbreviationResolutions?: Record<string, string>;
+  dstResolutions?: Record<string, DstResolutionChoice>;
+  defaultDstFoldChoice?: DstFoldChoice | null;
+  maxFileBytes?: number | null;
+  includeCalcSimulation?: boolean;
+}
+
+export type CsvPreviewSource =
+  | {
+      kind: "inlineText";
+      label: string;
+      content: string;
+    }
+  | {
+      kind: "inlineBytes";
+      label: string;
+      bytesBase64: string;
+    };
+
+export type CsvPreviewMapping =
+  | { kind: "byId"; mappingId: string }
+  | { kind: "inlineJson"; mappingJson: string };
+
+export interface CsvImportPreviewRequest {
+  source: CsvPreviewSource;
+  mapping: CsvPreviewMapping;
+  options?: ImportPreviewOptions;
+}
+
+export type DuplicateStatus =
+  | { state: "new" }
+  | { state: "existingInDatabase" }
+  | { state: "duplicateInFile"; firstLineNumber: number };
+
+export type ExecutionOrigin = "execution" | "tradeEntry" | "tradeExit";
+
+export interface PreviewExecution {
+  sourceLineNumber: number;
+  origin: ExecutionOrigin;
+  fillId: string;
+  orderId: string | null;
+  sequence: number | null;
+  timestampUtc: string;
+  accountId: string;
+  contract: string;
+  side: Side;
+  quantity: string;
+  price: string;
+  commission: string | null;
+  fee: string | null;
+  duplicateStatus: DuplicateStatus;
+}
+
+export interface RowIssue {
+  lineNumber: number;
+  field: string;
+  rawValue: string | null;
+  message: string;
+}
+
+export type PreviewRowStatus =
+  | "new"
+  | "duplicate"
+  | "partialDuplicate"
+  | "invalid"
+  | "needsUserInput";
+
+export interface PreviewRow {
+  lineNumber: number;
+  status: PreviewRowStatus;
+  executions: PreviewExecution[];
+  issues: RowIssue[];
+  questionIds: string[];
+}
+
+export type ImportQuestion =
+  | {
+      kind: "missingTimezone";
+      questionId: string;
+      affectedLineNumbers: number[];
+      sampleValues: string[];
+      prompt: string;
+      suggestedTimezones: TimezoneCandidate[];
+    }
+  | {
+      kind: "ambiguousTimezoneAbbreviation";
+      questionId: string;
+      abbreviation: string;
+      affectedLineNumbers: number[];
+      sampleValues: string[];
+      prompt: string;
+      candidates: TimezoneCandidate[];
+    }
+  | {
+      kind: "ambiguousDstTransition";
+      questionId: string;
+      lineNumber: number;
+      field: string;
+      timezone: string;
+      rawValue: string;
+      prompt: string;
+      options: DstTransitionOption[];
+    }
+  | {
+      kind: "nonExistentDstTransition";
+      questionId: string;
+      lineNumber: number;
+      field: string;
+      timezone: string;
+      rawValue: string;
+      prompt: string;
+      options: DstTransitionOption[];
+    };
+
+export interface AccountPreviewSummary {
+  accountId: string;
+  existsInDatabase: boolean;
+  newExecutions: number;
+  duplicateInDatabaseExecutions: number;
+  duplicateInFileExecutions: number;
+  contracts: string[];
+}
+
+export interface ImportPreviewSummary {
+  totalDataRows: number;
+  newRows: number;
+  duplicateRows: number;
+  partialDuplicateRows: number;
+  invalidRows: number;
+  needsUserInputRows: number;
+  totalGeneratedExecutions: number;
+  newExecutions: number;
+  duplicateInDatabaseExecutions: number;
+  duplicateInFileExecutions: number;
+  pendingQuestionCount: number;
+  missingAccounts: string[];
+  missingInstruments: string[];
+}
+
+export type PreviewSimulation =
+  | {
+      state: "calculated";
+      affectedAccounts: string[];
+      existingFillCount: number;
+      newFillCount: number;
+      output: CalculationOutput;
+    }
+  | {
+      state: "skipped";
+      reason: string;
+      missingInstruments: string[];
+    }
+  | {
+      state: "failed";
+      error: string;
+    };
+
+export interface ImportPreviewResult {
+  importerId: string;
+  mappingId: string;
+  mappingName: string;
+  rowMode: RowMode;
+  sourceLabel: string;
+  fileSizeBytes: number;
+  maxFileBytes: number;
+  headers: string[];
+  warnings: string[];
+  readyToImport: boolean;
+  summary: ImportPreviewSummary;
+  accountSummaries: AccountPreviewSummary[];
+  questions: ImportQuestion[];
+  rows: PreviewRow[];
+  candidateFills: PreviewExecution[];
+  simulation: PreviewSimulation;
+}
+
 export async function fetchAppStatus(): Promise<AppStatus> {
   return invoke<AppStatus>("get_app_status");
 }
@@ -460,6 +682,56 @@ export async function listPositions(
   accountId: string | null = null,
 ): Promise<IpcResponse<Position[]>> {
   return invoke<IpcResponse<Position[]>>("v1_list_positions", { accountId });
+}
+
+export async function listImportMappings(): Promise<
+  IpcResponse<StoredImportMapping[]>
+> {
+  return invoke<IpcResponse<StoredImportMapping[]>>("v1_list_import_mappings");
+}
+
+export async function saveImportMapping(
+  input: SaveImportMappingInput,
+): Promise<IpcResponse<StoredImportMapping>> {
+  return invoke<IpcResponse<StoredImportMapping>>("v1_save_import_mapping", {
+    input,
+  });
+}
+
+export async function deleteImportMapping(
+  mappingId: string,
+): Promise<IpcResponse<DeleteResult>> {
+  return invoke<IpcResponse<DeleteResult>>("v1_delete_import_mapping", {
+    mappingId,
+  });
+}
+
+export async function previewCsvImport(
+  request: CsvImportPreviewRequest,
+): Promise<IpcResponse<ImportPreviewResult>> {
+  return invoke<IpcResponse<ImportPreviewResult>>("v1_preview_csv_import", {
+    request,
+  });
+}
+
+export function formatDuplicateStatus(status: DuplicateStatus): string {
+  if (status.state === "new") {
+    return "New";
+  }
+  if (status.state === "existingInDatabase") {
+    return "Duplicate (in database)";
+  }
+  return `Duplicate (line ${status.firstLineNumber})`;
+}
+
+export function formatExecutionOrigin(origin: ExecutionOrigin): string {
+  if (origin === "tradeEntry") {
+    return "Trade entry";
+  }
+  if (origin === "tradeExit") {
+    return "Trade exit";
+  }
+  return "Execution";
 }
 
 export function formatCents(cents: number): string {

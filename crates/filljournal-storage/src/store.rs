@@ -8,6 +8,11 @@ use filljournal_calc::{
     parse_initial_risk, CalculationOutput, ContractSpec, Decimal, Fill, LegRole, MonetaryAmount,
     Position, PositionSide, RMultiple, Side, Trade, TradeLeg, TradeRisk, TradeStatus, UtcTimestamp,
 };
+use filljournal_import::{
+    builtin_csv_mappings, get_builtin_csv_mapping, is_builtin_mapping_id, CsvImporter,
+    CsvMappingProfile, ImportError, ImportInput, ImportPreviewOptions, ImportPreviewResult,
+    Importer, JournalLookup, RowMode,
+};
 use rusqlite::config::DbConfig;
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
@@ -15,17 +20,18 @@ use rusqlite::{
 
 use crate::error::StorageError;
 use crate::migrations::{
-    apply_pending_migrations, configure_and_verify_pragmas, current_utc_timestamp_string,
-    inspect_database_state, probe_active_wal_readonly_if_present,
-    probe_existing_database_immutable, validate_migration_list, AppliedMigration, Migration,
-    BUILTIN_MIGRATIONS,
+    apply_pending_migrations, build_readonly_immutable_uri, configure_and_verify_pragmas,
+    current_utc_timestamp_string, inspect_database_state, probe_active_wal_readonly_if_present,
+    probe_existing_database_immutable, sidecar_path, validate_migration_list, AppliedMigration,
+    Migration, BUILTIN_MIGRATIONS,
 };
 use crate::models::{
     canonical_decimal_string, normalize_optional_text, parse_tick_size, parse_trade_id_parts,
     validate_currency, validate_identifier, validate_non_empty_text, validate_sequence,
     AccountKind, AccountRecord, AssetClass, CreateAccountInput, CreateInstrumentInput,
-    InstrumentRecord, JournalInfo, NewFillInput, StoredFill, StoredTradeRisk, TradeRiskAnchor,
-    TradeRiskInput, UpdateAccountInput, UpdateInstrumentInput, MAX_SAFE_SEQUENCE,
+    InstrumentRecord, JournalInfo, NewFillInput, SaveImportMappingInput, StoredFill,
+    StoredImportMapping, StoredTradeRisk, TradeRiskAnchor, TradeRiskInput, UpdateAccountInput,
+    UpdateInstrumentInput, MAX_SAFE_SEQUENCE,
 };
 
 /// Local SQLite journal store backed by WAL mode, foreign keys, versioned
@@ -35,6 +41,38 @@ use crate::models::{
 pub struct JournalStore {
     conn: Connection,
     schema_version: u32,
+    read_only: bool,
+}
+
+struct QueryOnlyGuard<'a> {
+    conn: &'a Connection,
+    restore_writable_on_drop: bool,
+}
+
+impl<'a> QueryOnlyGuard<'a> {
+    fn enter(conn: &'a Connection, permanently_read_only: bool) -> Result<Self, StorageError> {
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        let active: i64 = conn.query_row("PRAGMA query_only;", [], |row| row.get(0))?;
+        if active != 1 {
+            return Err(StorageError::PragmaVerificationFailed {
+                pragma: "query_only",
+                expected: "1".to_string(),
+                actual: active.to_string(),
+            });
+        }
+        Ok(Self {
+            conn,
+            restore_writable_on_drop: !permanently_read_only,
+        })
+    }
+}
+
+impl Drop for QueryOnlyGuard<'_> {
+    fn drop(&mut self) {
+        if self.restore_writable_on_drop {
+            let _ = self.conn.execute_batch("PRAGMA query_only = OFF;");
+        }
+    }
 }
 
 impl JournalStore {
@@ -98,6 +136,7 @@ impl JournalStore {
             return Ok(Self {
                 conn,
                 schema_version,
+                read_only: false,
             });
         }
 
@@ -123,7 +162,89 @@ impl JournalStore {
         Ok(Self {
             conn,
             schema_version,
+            read_only: false,
         })
+    }
+
+    /// Opens an existing FillJournal database strictly in read-only mode
+    /// (`PRAGMA query_only = ON`) after verifying FillJournal's
+    /// `PRAGMA application_id`, schema version, and migration checksums via
+    /// the Phase 7 immutable read-only URI probe.
+    ///
+    /// Never creates files, runs migrations, switches journal modes, or
+    /// modifies any database bytes.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let max_supported = validate_migration_list(BUILTIN_MIGRATIONS)?;
+        let path = path.as_ref();
+
+        let meta = std::fs::metadata(path)?;
+        if meta.is_dir() {
+            return Err(StorageError::Validation {
+                field: "database_path",
+                detail: "database path points to a directory".to_string(),
+            });
+        }
+        if meta.len() == 0 {
+            return Err(StorageError::UnrecognizedDatabase {
+                reason: "database file is empty (0 bytes)".to_string(),
+            });
+        }
+
+        // Phase 7 identification gate BEFORE any non-immutable open.
+        let immutable_probe = probe_existing_database_immutable(path, BUILTIN_MIGRATIONS)?;
+
+        let wal_path = sidecar_path(path, "-wal");
+        let has_wal = std::fs::metadata(&wal_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+
+        let (conn, schema_version) = if has_wal {
+            let conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.execute_batch("PRAGMA query_only = ON;")?;
+            let live_probe =
+                inspect_database_state(&conn, BUILTIN_MIGRATIONS, max_supported, false)?;
+            (conn, live_probe.detected_version)
+        } else {
+            let uri = build_readonly_immutable_uri(path)?;
+            let conn = Connection::open_with_flags(
+                &uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.execute_batch("PRAGMA query_only = ON;")?;
+            (conn, immutable_probe.detected_version)
+        };
+
+        let query_only: i64 = conn.query_row("PRAGMA query_only;", [], |row| row.get(0))?;
+        if query_only != 1 {
+            return Err(StorageError::PragmaVerificationFailed {
+                pragma: "query_only",
+                expected: "1".to_string(),
+                actual: query_only.to_string(),
+            });
+        }
+
+        Ok(Self {
+            conn,
+            schema_version,
+            read_only: true,
+        })
+    }
+
+    /// Returns true if this handle was opened strictly read-only.
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Returns SQLite's cumulative connection row-change counter
+    /// (`sqlite3_total_changes`), useful for verifying that read-only preview
+    /// operations perform zero database writes.
+    pub fn total_changes(&self) -> u64 {
+        self.conn.total_changes()
     }
 
     /// Returns the active schema version of this database.
@@ -1206,6 +1327,324 @@ impl JournalStore {
         }
         Ok(positions)
     }
+
+    /// Saves (creates or updates) a user-defined declarative JSON column
+    /// mapping after validating it with `filljournal-import`.
+    ///
+    /// Built-in preset mapping IDs are immutable and cannot be overwritten.
+    pub fn save_import_mapping(
+        &mut self,
+        input: &SaveImportMappingInput,
+    ) -> Result<StoredImportMapping, StorageError> {
+        let profile = CsvMappingProfile::from_json_str(&input.mapping_json)?;
+        if is_builtin_mapping_id(&profile.mapping_id) {
+            return Err(StorageError::BuiltinImportMappingImmutable {
+                mapping_id: profile.mapping_id,
+            });
+        }
+
+        let canonical_json = profile.to_json_pretty()?;
+        let row_mode_str = row_mode_as_str(profile.row_mode());
+        let description = normalize_optional_text(profile.description.as_deref());
+        let now = current_utc_timestamp_string();
+
+        self.conn
+            .execute(
+                "INSERT INTO import_mappings (
+                    mapping_id, name, description, source_format, row_mode,
+                    mapping_schema_version, mapping_json, created_at_utc, updated_at_utc
+                 ) VALUES (?1, ?2, ?3, 'csv', ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(mapping_id) DO UPDATE SET
+                     name = excluded.name,
+                     description = excluded.description,
+                     source_format = excluded.source_format,
+                     row_mode = excluded.row_mode,
+                     mapping_schema_version = excluded.mapping_schema_version,
+                     mapping_json = excluded.mapping_json,
+                     updated_at_utc = excluded.updated_at_utc;",
+                params![
+                    profile.mapping_id,
+                    profile.name.trim(),
+                    description,
+                    row_mode_str,
+                    i64::from(profile.schema_version),
+                    canonical_json,
+                    now,
+                    now,
+                ],
+            )
+            .map_err(map_sqlite_error)?;
+
+        self.get_import_mapping(&profile.mapping_id)?
+            .ok_or_else(|| StorageError::ImportMappingNotFound {
+                mapping_id: profile.mapping_id,
+            })
+    }
+
+    /// Deletes a user-defined declarative JSON column mapping by `mapping_id`.
+    ///
+    /// Built-in preset mappings cannot be deleted.
+    pub fn delete_import_mapping(&mut self, mapping_id: &str) -> Result<bool, StorageError> {
+        validate_identifier("mapping_id", mapping_id)?;
+        if is_builtin_mapping_id(mapping_id) {
+            return Err(StorageError::BuiltinImportMappingImmutable {
+                mapping_id: mapping_id.to_string(),
+            });
+        }
+        let affected = self.conn.execute(
+            "DELETE FROM import_mappings WHERE mapping_id = ?1;",
+            params![mapping_id],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::ImportMappingNotFound {
+                mapping_id: mapping_id.to_string(),
+            });
+        }
+        Ok(true)
+    }
+
+    /// Fetches a built-in or user-stored declarative JSON column mapping by
+    /// `mapping_id`.
+    pub fn get_import_mapping(
+        &self,
+        mapping_id: &str,
+    ) -> Result<Option<StoredImportMapping>, StorageError> {
+        if let Some(builtin) = get_builtin_csv_mapping(mapping_id) {
+            return Ok(Some(builtin_profile_to_stored(&builtin)?));
+        }
+
+        if self.schema_version < 2 {
+            return Ok(None);
+        }
+
+        let row = self
+            .conn
+            .query_row(
+                "SELECT mapping_id, name, description, source_format, row_mode,
+                        mapping_schema_version, mapping_json, created_at_utc, updated_at_utc
+                 FROM import_mappings
+                 WHERE mapping_id = ?1;",
+                params![mapping_id],
+                read_import_mapping_row,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    /// Lists all available declarative JSON column mappings (built-in presets
+    /// followed by user-stored SQLite mappings, each ordered deterministically
+    /// by `mapping_id` ascending).
+    pub fn list_import_mappings(&self) -> Result<Vec<StoredImportMapping>, StorageError> {
+        let mut results: Vec<StoredImportMapping> = builtin_csv_mappings()
+            .iter()
+            .map(builtin_profile_to_stored)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if self.schema_version >= 2 {
+            let mut stmt = self.conn.prepare(
+                "SELECT mapping_id, name, description, source_format, row_mode,
+                        mapping_schema_version, mapping_json, created_at_utc, updated_at_utc
+                 FROM import_mappings
+                 ORDER BY mapping_id ASC;",
+            )?;
+            let rows = stmt.query_map([], read_import_mapping_row)?;
+            for row in rows {
+                results.push(row??);
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Resolves a declarative [`CsvMappingProfile`] by `mapping_id` from
+    /// built-in presets or stored SQLite mappings in read-only mode.
+    pub fn resolve_csv_mapping(&self, mapping_id: &str) -> Result<CsvMappingProfile, StorageError> {
+        let record = self.get_import_mapping(mapping_id)?.ok_or_else(|| {
+            StorageError::ImportMappingNotFound {
+                mapping_id: mapping_id.to_string(),
+            }
+        })?;
+        let profile = CsvMappingProfile::from_json_str(&record.mapping_json)?;
+        Ok(profile)
+    }
+
+    /// Runs a strictly read-only CSV import preview using the supplied
+    /// declarative [`CsvMappingProfile`] without writing to SQLite.
+    ///
+    /// Enforces `PRAGMA query_only = ON` at the SQLite engine level for the
+    /// full duration of the preview.
+    pub fn preview_csv_import(
+        &self,
+        input: ImportInput<'_>,
+        profile: &CsvMappingProfile,
+        options: &ImportPreviewOptions,
+    ) -> Result<ImportPreviewResult, StorageError> {
+        let _query_only_guard = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
+        let importer = CsvImporter::new();
+        let preview = importer.preview(input, profile, options, self)?;
+        Ok(preview)
+    }
+
+    /// Runs a strictly read-only CSV import preview by looking up a built-in or
+    /// stored declarative JSON column mapping by `mapping_id`.
+    ///
+    /// Enforces `PRAGMA query_only = ON` at the SQLite engine level for the
+    /// full duration of the preview.
+    pub fn preview_csv_import_by_mapping_id(
+        &self,
+        input: ImportInput<'_>,
+        mapping_id: &str,
+        options: &ImportPreviewOptions,
+    ) -> Result<ImportPreviewResult, StorageError> {
+        let _query_only_guard = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
+        let profile = self.resolve_csv_mapping(mapping_id)?;
+        let importer = CsvImporter::new();
+        let preview = importer.preview(input, &profile, options, self)?;
+        Ok(preview)
+    }
+}
+
+impl JournalLookup for JournalStore {
+    fn fill_exists(
+        &self,
+        account_id: &str,
+        contract: &str,
+        fill_id: &str,
+    ) -> Result<bool, ImportError> {
+        let exists: i64 = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM fills
+                    WHERE account_id = ?1 AND contract = ?2 AND fill_id = ?3
+                 );",
+                params![account_id, contract, fill_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| ImportError::LookupError {
+                detail: err.to_string(),
+            })?;
+        Ok(exists != 0)
+    }
+
+    fn account_exists(&self, account_id: &str) -> Result<bool, ImportError> {
+        let exists: i64 = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE account_id = ?1);",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| ImportError::LookupError {
+                detail: err.to_string(),
+            })?;
+        Ok(exists != 0)
+    }
+
+    fn contract_spec(&self, symbol: &str) -> Result<Option<ContractSpec>, ImportError> {
+        let record = self
+            .get_instrument(symbol)
+            .map_err(|err| ImportError::LookupError {
+                detail: err.to_string(),
+            })?;
+        match record {
+            None => Ok(None),
+            Some(inst) => {
+                inst.to_contract_spec()
+                    .map(Some)
+                    .map_err(|err| ImportError::LookupError {
+                        detail: err.to_string(),
+                    })
+            }
+        }
+    }
+
+    fn existing_fills_for_account(&self, account_id: &str) -> Result<Vec<Fill>, ImportError> {
+        let stored =
+            self.list_fills(Some(account_id), None)
+                .map_err(|err| ImportError::LookupError {
+                    detail: err.to_string(),
+                })?;
+        stored
+            .iter()
+            .map(|fill| {
+                fill.to_calc_fill().map_err(|err| ImportError::LookupError {
+                    detail: err.to_string(),
+                })
+            })
+            .collect()
+    }
+}
+
+fn builtin_profile_to_stored(
+    profile: &CsvMappingProfile,
+) -> Result<StoredImportMapping, StorageError> {
+    let mapping_json = profile.to_json_pretty()?;
+    Ok(StoredImportMapping {
+        mapping_id: profile.mapping_id.clone(),
+        name: profile.name.clone(),
+        description: profile.description.clone(),
+        source_format: "csv".to_string(),
+        row_mode: profile.row_mode(),
+        mapping_schema_version: profile.schema_version,
+        mapping_json,
+        is_built_in: true,
+        created_at_utc: None,
+        updated_at_utc: None,
+    })
+}
+
+fn row_mode_as_str(mode: RowMode) -> &'static str {
+    match mode {
+        RowMode::Execution => "execution",
+        RowMode::CompletedTrade => "completedTrade",
+    }
+}
+
+fn parse_row_mode(raw: &str) -> Result<RowMode, StorageError> {
+    match raw {
+        "execution" => Ok(RowMode::Execution),
+        "completedTrade" => Ok(RowMode::CompletedTrade),
+        other => Err(StorageError::CorruptData {
+            context: "import_mappings.row_mode",
+            detail: format!("invalid row_mode '{other}'"),
+        }),
+    }
+}
+
+fn read_import_mapping_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<Result<StoredImportMapping, StorageError>> {
+    let mapping_id: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let description: Option<String> = row.get(2)?;
+    let source_format: String = row.get(3)?;
+    let row_mode_raw: String = row.get(4)?;
+    let schema_ver_raw: i64 = row.get(5)?;
+    let mapping_json: String = row.get(6)?;
+    let created_at_utc: String = row.get(7)?;
+    let updated_at_utc: String = row.get(8)?;
+
+    Ok((|| {
+        let row_mode = parse_row_mode(&row_mode_raw)?;
+        let mapping_schema_version =
+            u32::try_from(schema_ver_raw).map_err(|_| StorageError::CorruptData {
+                context: "import_mappings.mapping_schema_version",
+                detail: format!("invalid mapping schema version {schema_ver_raw}"),
+            })?;
+        Ok(StoredImportMapping {
+            mapping_id,
+            name,
+            description,
+            source_format,
+            row_mode,
+            mapping_schema_version,
+            mapping_json,
+            is_built_in: false,
+            created_at_utc: Some(created_at_utc),
+            updated_at_utc: Some(updated_at_utc),
+        })
+    })())
 }
 
 struct ValidatedFill {

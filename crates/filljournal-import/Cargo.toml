@@ -1,0 +1,17 @@
+[package]
+name = "filljournal-import"
+description = "Common importer interface, declarative JSON column mappings, and CSV import preview for FillJournal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
+csv = "1"
+filljournal-calc = { path = "../filljournal-calc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

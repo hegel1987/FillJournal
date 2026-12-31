@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "mappingId": "generic-completed-trades",
+  "name": "Generic Completed Trades (Converted to Executions)",
+  "description": "Comma-delimited completed round-trip trade rows converted into deterministic opening and closing execution fills.",
+  "rowMode": "completedTrade",
+  "csv": {
+    "delimiter": ",",
+    "quoteChar": "\"",
+    "hasHeader": true,
+    "skipRows": 0,
+    "trimFields": true,
+    "ignoreEmptyRows": true,
+    "commentPrefix": null
+  },
+  "numberFormat": {
+    "decimalSeparator": ".",
+    "thousandsSeparator": null,
+    "currencySymbols": [],
+    "allowParenthesesNegative": false,
+    "costSignConvention": "nonNegative"
+  },
+  "timestamp": {
+    "formats": [
+      "rfc3339",
+      "%Y-%m-%dT%H:%M:%S%.f",
+      "%Y-%m-%d %H:%M:%S%.f",
+      "%Y-%m-%d %H:%M:%S"
+    ],
+    "timezone": {
+      "mode": "requireExplicit"
+    }
+  },
+  "defaults": {
+    "accountId": null,
+    "contract": null
+  },
+  "directionValues": {
+    "long": ["long", "buy", "b", "l"],
+    "short": ["short", "sell", "s"]
+  },
+  "costAllocation": "splitEvenly",
+  "columns": {
+    "tradeId": { "header": "trade_id" },
+    "entryFillId": null,
+    "exitFillId": null,
+    "entryOrderId": null,
+    "exitOrderId": null,
+    "accountId": { "header": "account_id" },
+    "contract": { "header": "contract" },
+    "direction": { "header": "direction" },
+    "quantity": { "header": "quantity" },
+    "entryTimestamp": { "header": "entry_time" },
+    "entryDate": null,
+    "entryTime": null,
+    "exitTimestamp": { "header": "exit_time" },
+    "exitDate": null,
+    "exitTime": null,
+    "timezone": { "header": "timezone" },
+    "entryPrice": { "header": "entry_price" },
+    "exitPrice": { "header": "exit_price" },
+    "commission": { "header": "commission" },
+    "entryCommission": null,
+    "exitCommission": null,
+    "fee": { "header": "fee" },
+    "entryFee": null,
+    "exitFee": null
+  }
+}

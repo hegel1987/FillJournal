@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/filljournal-calc",
     "crates/filljournal-demo",
+    "crates/filljournal-import",
     "crates/filljournal-storage",
     "src-tauri",
 ]

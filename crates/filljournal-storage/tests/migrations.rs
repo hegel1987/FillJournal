@@ -14,6 +14,12 @@ fn temp_db_path(dir: &TempDir) -> std::path::PathBuf {
     dir.path().join("filljournal.sqlite3")
 }
 
+fn with_extra_migrations(extra: &[Migration]) -> Vec<Migration> {
+    let mut list = BUILTIN_MIGRATIONS.to_vec();
+    list.extend_from_slice(extra);
+    list
+}
+
 fn wal_sidecars_exist(db_path: &Path) -> bool {
     let wal = format!("{}-wal", db_path.display());
     let shm = format!("{}-shm", db_path.display());
@@ -125,11 +131,13 @@ fn first_launch_creates_empty_journal_with_wal_and_foreign_keys() {
     assert_eq!(info.open_position_count, 0);
 
     let applied = store.applied_migrations().expect("applied migrations");
-    assert_eq!(applied.len(), 1);
-    assert_eq!(applied[0].version, 1);
-    assert_eq!(applied[0].name, BUILTIN_MIGRATIONS[0].name);
-    assert_eq!(applied[0].checksum, BUILTIN_MIGRATIONS[0].checksum());
-    assert_eq!(applied[0].checksum.len(), 64);
+    assert_eq!(applied.len(), BUILTIN_MIGRATIONS.len());
+    for (idx, expected) in BUILTIN_MIGRATIONS.iter().enumerate() {
+        assert_eq!(applied[idx].version, expected.version);
+        assert_eq!(applied[idx].name, expected.name);
+        assert_eq!(applied[idx].checksum, expected.checksum());
+        assert_eq!(applied[idx].checksum.len(), 64);
+    }
 
     store.integrity_check().expect("integrity check passes");
     drop(store);
@@ -206,15 +214,15 @@ fn failed_migration_rolls_back_without_corrupting_database() {
         store.list_trades(None).expect("baseline trades")
     };
 
-    let failing_v2 = Migration {
-        version: 2,
+    let failing_v3 = Migration {
+        version: CURRENT_SCHEMA_VERSION + 1,
         name: "failing_migration_midway",
         sql: "
-            CREATE TABLE v2_partial_table (
+            CREATE TABLE v3_partial_table (
                 id INTEGER PRIMARY KEY NOT NULL,
                 note TEXT NOT NULL
             ) STRICT;
-            INSERT INTO v2_partial_table (id, note) VALUES (1, 'must_roll_back');
+            INSERT INTO v3_partial_table (id, note) VALUES (1, 'must_roll_back');
             UPDATE accounts SET display_name = 'CORRUPTED_NAME' WHERE account_id = 'DEMO-A';
             INSERT INTO accounts (
                 account_id, display_name, account_kind, base_currency,
@@ -223,17 +231,17 @@ fn failed_migration_rolls_back_without_corrupting_database() {
         ",
     };
 
-    let migrations = [BUILTIN_MIGRATIONS[0], failing_v2];
+    let migrations = with_extra_migrations(&[failing_v3]);
     let err = JournalStore::open_with_migrations(&db_path, &migrations)
-        .expect_err("failing v2 migration must error");
+        .expect_err("failing v3 migration must error");
     assert!(
         matches!(
             err,
             StorageError::MigrationFailed {
-                version: 2,
+                version,
                 ref name,
                 ..
-            } if name == "failing_migration_midway"
+            } if version == CURRENT_SCHEMA_VERSION + 1 && name == "failing_migration_midway"
         ),
         "unexpected error variant: {err}"
     );
@@ -245,11 +253,11 @@ fn failed_migration_rolls_back_without_corrupting_database() {
         let user_version: i64 = raw
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(user_version, 1);
+        assert_eq!(user_version, i64::from(CURRENT_SCHEMA_VERSION));
 
         let partial_table_exists: i64 = raw
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'v2_partial_table');",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'v3_partial_table');",
                 [],
                 |row| row.get(0),
             )
@@ -265,10 +273,13 @@ fn failed_migration_rolls_back_without_corrupting_database() {
         assert_eq!(integrity, "ok");
     }
 
-    // Re-open with normal v1 migrations and confirm all existing data survived intact.
+    // Re-open with normal built-in migrations and confirm all existing data survived intact.
     let mut reopened = JournalStore::open(&db_path).expect("reopen after rolled-back migration");
-    assert_eq!(reopened.schema_version(), 1);
-    assert_eq!(reopened.applied_migrations().expect("migrations").len(), 1);
+    assert_eq!(reopened.schema_version(), CURRENT_SCHEMA_VERSION);
+    assert_eq!(
+        reopened.applied_migrations().expect("migrations").len(),
+        BUILTIN_MIGRATIONS.len()
+    );
     let account = reopened
         .get_account("DEMO-A")
         .expect("get account")
@@ -347,13 +358,42 @@ fn forward_upgrade_v1_to_v2_is_transactional_and_idempotent() {
     let temp_dir = TempDir::new().expect("create temp dir");
     let db_path = temp_db_path(&temp_dir);
 
+    // Initialize an authentic Phase 7 v1 database first.
     {
-        let mut store = JournalStore::open(&db_path).expect("open v1");
+        let mut store = JournalStore::open_with_migrations(&db_path, &[BUILTIN_MIGRATIONS[0]])
+            .expect("open v1");
+        assert_eq!(store.schema_version(), 1);
         seed_minimal_synthetic_journal(&mut store);
     }
 
-    let v2 = Migration {
-        version: 2,
+    // Upgrade to Phase 8 v2 (adding import_mappings) via normal JournalStore::open.
+    let upgraded = JournalStore::open(&db_path).expect("upgrade v1 -> v2");
+    assert_eq!(upgraded.schema_version(), CURRENT_SCHEMA_VERSION);
+    let applied = upgraded.applied_migrations().expect("applied");
+    assert_eq!(applied.len(), BUILTIN_MIGRATIONS.len());
+    assert_eq!(applied[1].version, 2);
+    assert_eq!(applied[1].name, "add_import_mappings");
+    assert_eq!(upgraded.list_accounts(true).expect("accounts").len(), 1);
+    assert_eq!(upgraded.list_fills(None, None).expect("fills").len(), 2);
+    assert_eq!(upgraded.list_trades(None).expect("trades").len(), 1);
+    assert!(
+        !upgraded
+            .list_import_mappings()
+            .expect("list mappings")
+            .is_empty(),
+        "built-in mappings should be available after v1 -> v2 upgrade"
+    );
+    upgraded.integrity_check().expect("integrity check");
+    drop(upgraded);
+
+    // Reopening at v2 is idempotent.
+    let reopened = JournalStore::open(&db_path).expect("reopen v2");
+    assert_eq!(reopened.schema_version(), CURRENT_SCHEMA_VERSION);
+    assert_eq!(reopened.applied_migrations().expect("applied"), applied);
+
+    // Also verify forward upgrade beyond current built-in migrations (v2 -> v3).
+    let v3 = Migration {
+        version: CURRENT_SCHEMA_VERSION + 1,
         name: "add_synthetic_tags_table",
         sql: "
             CREATE TABLE synthetic_tags (
@@ -361,23 +401,16 @@ fn forward_upgrade_v1_to_v2_is_transactional_and_idempotent() {
             ) STRICT;
         ",
     };
-    let migrations = [BUILTIN_MIGRATIONS[0], v2];
+    let migrations = with_extra_migrations(&[v3]);
 
-    let upgraded =
-        JournalStore::open_with_migrations(&db_path, &migrations).expect("upgrade to v2");
-    assert_eq!(upgraded.schema_version(), 2);
-    let applied = upgraded.applied_migrations().expect("applied");
-    assert_eq!(applied.len(), 2);
-    assert_eq!(applied[1].version, 2);
-    assert_eq!(applied[1].name, "add_synthetic_tags_table");
-    assert_eq!(upgraded.list_accounts(true).expect("accounts").len(), 1);
-    upgraded.integrity_check().expect("integrity check");
-    drop(upgraded);
-
-    // Reopening at v2 is idempotent.
-    let reopened = JournalStore::open_with_migrations(&db_path, &migrations).expect("reopen v2");
-    assert_eq!(reopened.schema_version(), 2);
-    assert_eq!(reopened.applied_migrations().expect("applied"), applied);
+    let upgraded_v3 =
+        JournalStore::open_with_migrations(&db_path, &migrations).expect("upgrade to v3");
+    assert_eq!(upgraded_v3.schema_version(), CURRENT_SCHEMA_VERSION + 1);
+    assert_eq!(
+        upgraded_v3.applied_migrations().expect("applied").len(),
+        BUILTIN_MIGRATIONS.len() + 1
+    );
+    upgraded_v3.integrity_check().expect("integrity check");
 }
 
 #[test]
@@ -431,27 +464,29 @@ fn newer_schema_version_from_upgraded_db_or_migrations_table_is_not_overwritten(
     let temp_dir = TempDir::new().expect("create temp dir");
     let db_path = temp_db_path(&temp_dir);
 
-    let v2 = Migration {
-        version: 2,
-        name: "future_v2_release",
-        sql: "CREATE TABLE future_v2_notes (id INTEGER PRIMARY KEY NOT NULL, body TEXT NOT NULL) STRICT;",
+    let next_version = CURRENT_SCHEMA_VERSION + 1;
+    let future_v = Migration {
+        version: next_version,
+        name: "future_v_next_release",
+        sql: "CREATE TABLE future_next_notes (id INTEGER PRIMARY KEY NOT NULL, body TEXT NOT NULL) STRICT;",
     };
     {
-        let mut store = JournalStore::open_with_migrations(&db_path, &[BUILTIN_MIGRATIONS[0], v2])
-            .expect("create v2 db");
+        let mut store =
+            JournalStore::open_with_migrations(&db_path, &with_extra_migrations(&[future_v]))
+                .expect("create future db");
         seed_minimal_synthetic_journal(&mut store);
     }
 
-    let bytes_before = fs::read(&db_path).expect("read v2 bytes before");
+    let bytes_before = fs::read(&db_path).expect("read future bytes before");
     let hash_before = sha256_hex(&bytes_before);
     assert!(!wal_sidecars_exist(&db_path));
-    let err = JournalStore::open(&db_path).expect_err("v1 binary must reject v2 database");
+    let err = JournalStore::open(&db_path).expect_err("current binary must reject future database");
     assert!(matches!(
         err,
         StorageError::UnsupportedNewerSchemaVersion {
-            found: 2,
+            found,
             max_supported: CURRENT_SCHEMA_VERSION,
-        }
+        } if found == u64::from(next_version)
     ));
     let bytes_after = fs::read(&db_path).expect("read v2 bytes after");
     assert_eq!(sha256_hex(&bytes_after), hash_before);
@@ -912,41 +947,52 @@ fn crlf_migration_sql_opens_database_created_with_lf_sql() {
     let temp_dir = TempDir::new().expect("create temp dir");
     let lf_db_path = temp_db_path(&temp_dir);
 
-    let lf_sql: &'static str = Box::leak(
-        BUILTIN_MIGRATIONS[0]
-            .sql
-            .replace("\r\n", "\n")
-            .into_boxed_str(),
-    );
-    assert!(lf_sql.contains('\n') && !lf_sql.contains('\r'));
-    let lf_builtin = Migration {
-        version: BUILTIN_MIGRATIONS[0].version,
-        name: BUILTIN_MIGRATIONS[0].name,
-        sql: lf_sql,
-    };
+    let lf_migrations: Vec<Migration> = BUILTIN_MIGRATIONS
+        .iter()
+        .map(|m| {
+            let lf_sql: &'static str = Box::leak(m.sql.replace("\r\n", "\n").into_boxed_str());
+            assert!(lf_sql.contains('\n') && !lf_sql.contains('\r'));
+            Migration {
+                version: m.version,
+                name: m.name,
+                sql: lf_sql,
+            }
+        })
+        .collect();
 
-    let expected_checksum = {
-        let mut store = JournalStore::open_with_migrations(&lf_db_path, &[lf_builtin])
+    let expected_checksums: Vec<String> = {
+        let mut store = JournalStore::open_with_migrations(&lf_db_path, &lf_migrations)
             .expect("create db with LF schema");
         seed_minimal_synthetic_journal(&mut store);
-        store.applied_migrations().expect("applied migrations")[0]
-            .checksum
-            .clone()
+        store
+            .applied_migrations()
+            .expect("applied migrations")
+            .into_iter()
+            .map(|m| m.checksum)
+            .collect()
     };
 
-    // Reopen the LF-created database using an identical migration whose SQL has
+    // Reopen the LF-created database using identical migrations whose SQL has
     // Windows CRLF (`\r\n`) line endings.
-    let crlf_sql: &'static str = Box::leak(lf_sql.replace('\n', "\r\n").into_boxed_str());
-    assert!(crlf_sql.contains("\r\n"));
-    let crlf_builtin = Migration {
-        version: BUILTIN_MIGRATIONS[0].version,
-        name: BUILTIN_MIGRATIONS[0].name,
-        sql: crlf_sql,
-    };
-    assert_eq!(BUILTIN_MIGRATIONS[0].checksum(), expected_checksum);
-    assert_eq!(crlf_builtin.checksum(), expected_checksum);
+    let crlf_migrations: Vec<Migration> = lf_migrations
+        .iter()
+        .map(|m| {
+            let crlf_sql: &'static str = Box::leak(m.sql.replace('\n', "\r\n").into_boxed_str());
+            assert!(crlf_sql.contains("\r\n"));
+            Migration {
+                version: m.version,
+                name: m.name,
+                sql: crlf_sql,
+            }
+        })
+        .collect();
 
-    let reopened = JournalStore::open_with_migrations(&lf_db_path, &[crlf_builtin])
+    for (idx, expected) in expected_checksums.iter().enumerate() {
+        assert_eq!(&BUILTIN_MIGRATIONS[idx].checksum(), expected);
+        assert_eq!(&crlf_migrations[idx].checksum(), expected);
+    }
+
+    let reopened = JournalStore::open_with_migrations(&lf_db_path, &crlf_migrations)
         .expect("CRLF migration SQL must open LF-created database cleanly");
     assert_eq!(reopened.schema_version(), CURRENT_SCHEMA_VERSION);
     assert_eq!(reopened.list_accounts(true).expect("accounts").len(), 1);
@@ -959,7 +1005,7 @@ fn crlf_migration_sql_opens_database_created_with_lf_sql() {
     // reopens cleanly with the built-in schema and LF SQL.
     let crlf_db_path = temp_dir.path().join("created_with_crlf.sqlite3");
     {
-        let mut store = JournalStore::open_with_migrations(&crlf_db_path, &[crlf_builtin])
+        let mut store = JournalStore::open_with_migrations(&crlf_db_path, &crlf_migrations)
             .expect("create db with CRLF schema");
         seed_minimal_synthetic_journal(&mut store);
     }
@@ -976,7 +1022,7 @@ fn changed_migration_sql_content_is_rejected_with_checksum_mismatch() {
     let db_path = temp_db_path(&temp_dir);
 
     {
-        let mut store = JournalStore::open(&db_path).expect("initialize v1 db");
+        let mut store = JournalStore::open(&db_path).expect("initialize current db");
         seed_minimal_synthetic_journal(&mut store);
     }
 
@@ -993,13 +1039,14 @@ fn changed_migration_sql_content_is_rejected_with_checksum_mismatch() {
         )
         .into_boxed_str(),
     );
-    let modified_v1 = Migration {
+    let mut modified_migrations = BUILTIN_MIGRATIONS.to_vec();
+    modified_migrations[0] = Migration {
         version: BUILTIN_MIGRATIONS[0].version,
         name: BUILTIN_MIGRATIONS[0].name,
         sql: modified_v1_sql,
     };
 
-    let err = JournalStore::open_with_migrations(&db_path, &[modified_v1])
+    let err = JournalStore::open_with_migrations(&db_path, &modified_migrations)
         .expect_err("changed migration SQL content must be rejected");
     assert!(
         matches!(
@@ -1013,36 +1060,38 @@ fn changed_migration_sql_content_is_rejected_with_checksum_mismatch() {
     assert_eq!(after_bytes, before_bytes);
     assert!(!wal_sidecars_exist(&db_path));
 
-    // Also verify a modified v2 migration body is rejected even when line endings match.
-    let v2_original = Migration {
-        version: 2,
+    // Also verify a modified v3 migration body is rejected even when line endings match.
+    let next_version = CURRENT_SCHEMA_VERSION + 1;
+    let v_next_original = Migration {
+        version: next_version,
         name: "synthetic_notes_table",
         sql: "CREATE TABLE synthetic_notes (\n    id INTEGER PRIMARY KEY NOT NULL,\n    note TEXT NOT NULL\n) STRICT;\n",
     };
-    let v2_modified = Migration {
-        version: 2,
+    let v_next_modified = Migration {
+        version: next_version,
         name: "synthetic_notes_table",
         sql: "CREATE TABLE synthetic_notes (\n    id INTEGER PRIMARY KEY NOT NULL,\n    note TEXT NOT NULL,\n    extra TEXT\n) STRICT;\n",
     };
 
     let upgraded =
-        JournalStore::open_with_migrations(&db_path, &[BUILTIN_MIGRATIONS[0], v2_original])
-            .expect("upgrade to original v2");
-    assert_eq!(upgraded.schema_version(), 2);
+        JournalStore::open_with_migrations(&db_path, &with_extra_migrations(&[v_next_original]))
+            .expect("upgrade to original v3");
+    assert_eq!(upgraded.schema_version(), next_version);
     drop(upgraded);
 
-    let v2_before_hash = file_sha256(&db_path);
+    let v_next_before_hash = file_sha256(&db_path);
     assert!(!wal_sidecars_exist(&db_path));
-    let err = JournalStore::open_with_migrations(&db_path, &[BUILTIN_MIGRATIONS[0], v2_modified])
-        .expect_err("modified v2 migration content must be rejected");
+    let err =
+        JournalStore::open_with_migrations(&db_path, &with_extra_migrations(&[v_next_modified]))
+            .expect_err("modified v3 migration content must be rejected");
     assert!(
         matches!(
             err,
-            StorageError::MigrationChecksumMismatch { version: 2, .. }
+            StorageError::MigrationChecksumMismatch { version, .. } if version == next_version
         ),
-        "expected MigrationChecksumMismatch for v2, got: {err}"
+        "expected MigrationChecksumMismatch for v{next_version}, got: {err}"
     );
-    assert_eq!(file_sha256(&db_path), v2_before_hash);
+    assert_eq!(file_sha256(&db_path), v_next_before_hash);
     assert!(!wal_sidecars_exist(&db_path));
 }
 
@@ -1051,79 +1100,86 @@ fn active_wal_newer_schema_database_is_rejected_without_corrupting_open_writer()
     let temp_dir = TempDir::new().expect("create temp dir");
     let db_path = temp_db_path(&temp_dir);
 
-    let v2 = Migration {
-        version: 2,
-        name: "active_wal_future_v2",
-        sql: "CREATE TABLE active_v2_notes (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL) STRICT;",
+    let next_version = CURRENT_SCHEMA_VERSION + 1;
+    let future_v = Migration {
+        version: next_version,
+        name: "active_wal_future_v_next",
+        sql: "CREATE TABLE active_future_notes (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL) STRICT;",
     };
-    let mut store_v2 = JournalStore::open_with_migrations(&db_path, &[BUILTIN_MIGRATIONS[0], v2])
-        .expect("open v2 writer");
-    seed_minimal_synthetic_journal(&mut store_v2);
+    let mut store_future =
+        JournalStore::open_with_migrations(&db_path, &with_extra_migrations(&[future_v]))
+            .expect("open future writer");
+    seed_minimal_synthetic_journal(&mut store_future);
 
-    // While the v2 WAL writer is actively open, v1 open must reject cleanly.
-    let err = JournalStore::open(&db_path).expect_err("v1 must reject open v2 WAL db");
+    // While the future WAL writer is actively open, current binary open must reject cleanly.
+    let err = JournalStore::open(&db_path).expect_err("current must reject open future WAL db");
     assert!(matches!(
         err,
         StorageError::UnsupportedNewerSchemaVersion {
-            found: 2,
+            found,
             max_supported: CURRENT_SCHEMA_VERSION,
-        }
+        } if found == u64::from(next_version)
     ));
 
-    // Active v2 writer remains completely intact and uncorrupted.
-    store_v2.integrity_check().expect("v2 integrity check");
-    assert_eq!(store_v2.list_accounts(true).expect("accounts").len(), 1);
-    drop(store_v2);
+    // Active future writer remains completely intact and uncorrupted.
+    store_future
+        .integrity_check()
+        .expect("future integrity check");
+    assert_eq!(store_future.list_accounts(true).expect("accounts").len(), 1);
+    drop(store_future);
 
-    // Also cover the case where a v1 database is upgraded to v2 while a read
+    // Also cover the case where a current DB is upgraded to next_version while a read
     // snapshot blocks checkpointing page 1, so the main file still reports
-    // user_version = 1 while the active WAL has user_version = 2.
-    let uncheckpointed_v2_path = temp_dir.path().join("uncheckpointed_v2_wal.sqlite3");
+    // CURRENT_SCHEMA_VERSION while the active WAL has next_version.
+    let uncheckpointed_path = temp_dir.path().join("uncheckpointed_future_wal.sqlite3");
     {
-        let mut store_v1 = JournalStore::open(&uncheckpointed_v2_path).expect("initialize v1 db");
-        seed_minimal_synthetic_journal(&mut store_v1);
+        let mut store_cur =
+            JournalStore::open(&uncheckpointed_path).expect("initialize current db");
+        seed_minimal_synthetic_journal(&mut store_cur);
     }
     let reader_blocker =
-        Connection::open_with_flags(&uncheckpointed_v2_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .expect("open v1 reader blocker");
+        Connection::open_with_flags(&uncheckpointed_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open current reader blocker");
     reader_blocker
         .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM accounts;")
-        .expect("hold v1 read snapshot");
+        .expect("hold current read snapshot");
 
-    let active_upgraded_v2 =
-        JournalStore::open_with_migrations(&uncheckpointed_v2_path, &[BUILTIN_MIGRATIONS[0], v2])
-            .expect("upgrade to v2 while reader holds v1 snapshot");
-    assert_eq!(active_upgraded_v2.schema_version(), 2);
+    let active_upgraded = JournalStore::open_with_migrations(
+        &uncheckpointed_path,
+        &with_extra_migrations(&[future_v]),
+    )
+    .expect("upgrade to future while reader holds current snapshot");
+    assert_eq!(active_upgraded.schema_version(), next_version);
 
-    // Confirm main file page 1 still reports user_version = 1 (upgrade is only in -wal).
+    // Confirm main file page 1 still reports CURRENT_SCHEMA_VERSION (upgrade is only in -wal).
     {
         let imm = Connection::open_with_flags(
-            readonly_immutable_test_uri(&uncheckpointed_v2_path),
+            readonly_immutable_test_uri(&uncheckpointed_path),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )
         .expect("open main file immutably");
         let main_version: i64 = imm
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .expect("read main user_version");
-        assert_eq!(main_version, 1);
+        assert_eq!(main_version, i64::from(CURRENT_SCHEMA_VERSION));
     }
 
-    // v1 binary must still detect v2 in the active WAL and reject without opening RW.
-    let err = JournalStore::open(&uncheckpointed_v2_path)
-        .expect_err("v1 must reject uncheckpointed active v2 WAL db");
+    // Current binary must still detect future version in the active WAL and reject without opening RW.
+    let err = JournalStore::open(&uncheckpointed_path)
+        .expect_err("current must reject uncheckpointed active future WAL db");
     assert!(matches!(
         err,
         StorageError::UnsupportedNewerSchemaVersion {
-            found: 2,
+            found,
             max_supported: CURRENT_SCHEMA_VERSION,
-        }
+        } if found == u64::from(next_version)
     ));
 
     let _ = reader_blocker.execute_batch("COMMIT;");
     drop(reader_blocker);
-    active_upgraded_v2
+    active_upgraded
         .integrity_check()
-        .expect("upgraded v2 writer intact");
+        .expect("upgraded future writer intact");
 }
 
 #[test]
@@ -1132,7 +1188,7 @@ fn migration_attempting_transaction_control_or_pragma_cannot_commit_destructive_
     let db_path = temp_db_path(&temp_dir);
 
     let baseline_risks = {
-        let mut store = JournalStore::open(&db_path).expect("open v1");
+        let mut store = JournalStore::open(&db_path).expect("open current");
         seed_minimal_synthetic_journal(&mut store);
         store
             .upsert_trade_risk(&TradeRiskInput {
@@ -1164,22 +1220,24 @@ fn migration_attempting_transaction_control_or_pragma_cannot_commit_destructive_
         ),
     ];
 
+    let next_version = CURRENT_SCHEMA_VERSION + 1;
     for (name, sql) in malicious_sqls {
-        let malicious_v2 = Migration {
-            version: 2,
+        let malicious_next = Migration {
+            version: next_version,
             name,
             sql,
         };
         let err =
-            JournalStore::open_with_migrations(&db_path, &[BUILTIN_MIGRATIONS[0], malicious_v2])
+            JournalStore::open_with_migrations(&db_path, &with_extra_migrations(&[malicious_next]))
                 .expect_err("migration using transaction control or PRAGMA must fail");
         assert!(
-            matches!(err, StorageError::MigrationFailed { version: 2, .. }),
+            matches!(err, StorageError::MigrationFailed { version, .. } if version == next_version),
             "case '{name}' returned unexpected error: {err}"
         );
 
-        let reopened = JournalStore::open(&db_path).expect("reopen v1 after blocked migration");
-        assert_eq!(reopened.schema_version(), 1);
+        let reopened =
+            JournalStore::open(&db_path).expect("reopen current after blocked migration");
+        assert_eq!(reopened.schema_version(), CURRENT_SCHEMA_VERSION);
         assert_eq!(
             reopened
                 .list_trade_risks(None)
@@ -1196,8 +1254,8 @@ fn migration_attempting_transaction_control_or_pragma_cannot_commit_destructive_
     }
 
     // Legitimate migrations containing CREATE TRIGGER ... BEGIN ... END still succeed.
-    let valid_trigger_v2 = Migration {
-        version: 2,
+    let valid_trigger_next = Migration {
+        version: next_version,
         name: "add_audit_trigger",
         sql: "
             CREATE TABLE synthetic_audit (
@@ -1211,9 +1269,9 @@ fn migration_attempting_transaction_control_or_pragma_cannot_commit_destructive_
         ",
     };
     let upgraded =
-        JournalStore::open_with_migrations(&db_path, &[BUILTIN_MIGRATIONS[0], valid_trigger_v2])
+        JournalStore::open_with_migrations(&db_path, &with_extra_migrations(&[valid_trigger_next]))
             .expect("legitimate trigger migration should succeed");
-    assert_eq!(upgraded.schema_version(), 2);
+    assert_eq!(upgraded.schema_version(), next_version);
     assert_eq!(
         upgraded.list_trade_risks(None).expect("risks preserved"),
         baseline_risks
@@ -1227,13 +1285,14 @@ fn migration_authorizer_allows_valid_alter_table_add_column_with_check_constrain
     let db_path = temp_db_path(&temp_dir);
 
     {
-        let mut store = JournalStore::open(&db_path).expect("open v1");
+        let mut store = JournalStore::open(&db_path).expect("open current");
         seed_minimal_synthetic_journal(&mut store);
     }
 
+    let next_version = CURRENT_SCHEMA_VERSION + 1;
     // Valid ALTER TABLE ADD COLUMN with CHECK invokes SQLite's internal quick_check PRAGMA.
-    let alter_v2 = Migration {
-        version: 2,
+    let alter_next = Migration {
+        version: next_version,
         name: "add_accounts_flag_with_check",
         sql: "
             ALTER TABLE accounts
@@ -1241,9 +1300,10 @@ fn migration_authorizer_allows_valid_alter_table_add_column_with_check_constrain
         ",
     };
 
-    let upgraded = JournalStore::open_with_migrations(&db_path, &[BUILTIN_MIGRATIONS[0], alter_v2])
-        .expect("ALTER TABLE ADD COLUMN with CHECK must succeed");
-    assert_eq!(upgraded.schema_version(), 2);
+    let upgraded =
+        JournalStore::open_with_migrations(&db_path, &with_extra_migrations(&[alter_next]))
+            .expect("ALTER TABLE ADD COLUMN with CHECK must succeed");
+    assert_eq!(upgraded.schema_version(), next_version);
     let accounts = upgraded.list_accounts(true).expect("accounts preserved");
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].account_id, "DEMO-A");
@@ -1252,8 +1312,8 @@ fn migration_authorizer_allows_valid_alter_table_add_column_with_check_constrain
     drop(upgraded);
 
     // Verify a failing ALTER TABLE CHECK violation still rolls back cleanly without corrupting the DB.
-    let failing_v3 = Migration {
-        version: 3,
+    let failing_after = Migration {
+        version: next_version + 1,
         name: "failing_alter_table_check",
         sql: "
             ALTER TABLE accounts
@@ -1262,17 +1322,80 @@ fn migration_authorizer_allows_valid_alter_table_add_column_with_check_constrain
     };
     let err = JournalStore::open_with_migrations(
         &db_path,
-        &[BUILTIN_MIGRATIONS[0], alter_v2, failing_v3],
+        &with_extra_migrations(&[alter_next, failing_after]),
     )
     .expect_err("CHECK-violating ALTER TABLE must fail");
     assert!(matches!(
         err,
-        StorageError::MigrationFailed { version: 3, .. }
+        StorageError::MigrationFailed { version, .. } if version == next_version + 1
     ));
 
-    let reopened = JournalStore::open_with_migrations(&db_path, &[BUILTIN_MIGRATIONS[0], alter_v2])
-        .expect("reopen v2 after rolled-back v3");
-    assert_eq!(reopened.schema_version(), 2);
+    let reopened =
+        JournalStore::open_with_migrations(&db_path, &with_extra_migrations(&[alter_next]))
+            .expect("reopen after rolled-back alter");
+    assert_eq!(reopened.schema_version(), next_version);
     assert_eq!(reopened.list_accounts(true).expect("accounts").len(), 1);
     reopened.integrity_check().expect("integrity check");
+}
+
+#[test]
+fn open_readonly_preserves_phase_7_application_id_identification_and_never_modifies_disk() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+
+    // 1. Unrelated SQLite database is rejected without modifying bytes or creating sidecars.
+    let foreign_db = temp_dir.path().join("foreign_ro.sqlite3");
+    {
+        let conn = Connection::open(&foreign_db).expect("create foreign db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE unrelated(v INTEGER NOT NULL);
+             INSERT INTO unrelated VALUES (1);",
+        )
+        .expect("seed foreign db");
+    }
+    let foreign_hash = file_sha256(&foreign_db);
+    let err = JournalStore::open_readonly(&foreign_db)
+        .expect_err("open_readonly must reject unrelated db without FillJournal application_id");
+    assert!(matches!(err, StorageError::UnrecognizedDatabase { .. }));
+    assert_eq!(file_sha256(&foreign_db), foreign_hash);
+    assert!(!wal_sidecars_exist(&foreign_db));
+
+    // 2. Valid FillJournal database opens strictly read-only without changing bytes or sidecars.
+    let valid_db = temp_dir.path().join("valid_ro.sqlite3");
+    {
+        let mut store = JournalStore::open(&valid_db).expect("create valid db");
+        seed_minimal_synthetic_journal(&mut store);
+    }
+    assert!(!wal_sidecars_exist(&valid_db));
+    let valid_hash = file_sha256(&valid_db);
+
+    let mut ro = JournalStore::open_readonly(&valid_db).expect("open valid db read-only");
+    assert!(ro.is_read_only());
+    assert_eq!(ro.schema_version(), CURRENT_SCHEMA_VERSION);
+    assert_eq!(ro.list_accounts(true).expect("accounts").len(), 1);
+    assert_eq!(ro.list_fills(None, None).expect("fills").len(), 2);
+
+    // Any write attempt through a read-only handle is rejected by SQLite itself.
+    let write_err = ro
+        .create_account(&CreateAccountInput {
+            account_id: "SHOULD-FAIL".to_string(),
+            display_name: "Should Fail".to_string(),
+            account_kind: AccountKind::Demo,
+            base_currency: "USD".to_string(),
+            broker: None,
+            notes: None,
+        })
+        .expect_err("writes must fail on read-only handle");
+    assert!(matches!(write_err, StorageError::Sqlite(_)));
+    drop(ro);
+
+    assert_eq!(
+        file_sha256(&valid_db),
+        valid_hash,
+        "read-only open and inspection must not alter a single byte on disk"
+    );
+    assert!(
+        !wal_sidecars_exist(&valid_db),
+        "read-only open of cleanly closed DB must not create -wal or -shm sidecars"
+    );
 }

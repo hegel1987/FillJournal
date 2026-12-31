@@ -6,6 +6,7 @@ use filljournal_calc::{
     parse_fill_quantity, parse_initial_risk, ContractSpec, Decimal, DecimalParseError, Fill, Side,
     TradeRisk, UtcTimestamp, MAX_FILL_PRICE,
 };
+use filljournal_import::RowMode;
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
@@ -410,6 +411,30 @@ pub struct JournalInfo {
     pub fill_count: u64,
     pub trade_count: u64,
     pub open_position_count: u64,
+}
+
+/// Stored or built-in declarative JSON column mapping record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredImportMapping {
+    pub mapping_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub source_format: String,
+    pub row_mode: RowMode,
+    pub mapping_schema_version: u32,
+    pub mapping_json: String,
+    pub is_built_in: bool,
+    pub created_at_utc: Option<String>,
+    pub updated_at_utc: Option<String>,
+}
+
+/// Input payload for saving (creating or updating) a user-defined declarative
+/// JSON column mapping in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveImportMappingInput {
+    pub mapping_json: String,
 }
 
 pub(crate) fn validate_identifier(field: &'static str, value: &str) -> Result<(), StorageError> {

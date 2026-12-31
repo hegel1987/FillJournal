@@ -7,6 +7,8 @@ import {
   MAX_SAFE_SEQUENCE,
   deleteTradeRisk,
   formatCents,
+  formatDuplicateStatus,
+  formatExecutionOrigin,
   formatIpcError,
   formatMonetaryAmount,
   formatRMultiple,
@@ -592,5 +594,1584 @@ describe("IPC formatting helpers", () => {
         message: "account already exists",
       }),
     ).toBe("[DUPLICATE_ACCOUNT] account already exists");
+
+    expect(formatDuplicateStatus({ state: "new" })).toBe("New");
+    expect(formatDuplicateStatus({ state: "existingInDatabase" })).toBe(
+      "Duplicate (in database)",
+    );
+    expect(
+      formatDuplicateStatus({ state: "duplicateInFile", firstLineNumber: 2 }),
+    ).toBe("Duplicate (line 2)");
+
+    expect(formatExecutionOrigin("execution")).toBe("Execution");
+    expect(formatExecutionOrigin("tradeEntry")).toBe("Trade entry");
+    expect(formatExecutionOrigin("tradeExit")).toBe("Trade exit");
+  });
+});
+
+describe("CSV Import Preview UI", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+  });
+
+  it("renders invalid line numbers, prompts for ambiguous DST transition, and re-runs read-only preview verbatim from Rust", async () => {
+    let previewCalls = 0;
+
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "v1_list_import_mappings") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 2,
+            data: [
+              {
+                mappingId: "generic-executions-iso",
+                name: "Generic Executions (ISO / Comma)",
+                description: "Synthetic ISO mapping",
+                sourceFormat: "csv",
+                rowMode: "execution",
+                mappingSchemaVersion: 1,
+                mappingJson: '{"mappingId":"generic-executions-iso"}',
+                isBuiltIn: true,
+                createdAtUtc: null,
+                updatedAtUtc: null,
+              },
+            ],
+          });
+        }
+        if (cmd === "v1_preview_csv_import") {
+          previewCalls += 1;
+          const request = args?.request as {
+            options?: { dstResolutions?: Record<string, string> };
+          };
+          if (previewCalls === 1) {
+            return Promise.resolve({
+              apiVersion: IPC_API_VERSION,
+              schemaVersion: 2,
+              data: {
+                importerId: "csv",
+                mappingId: "generic-executions-iso",
+                mappingName: "Generic Executions (ISO / Comma)",
+                rowMode: "execution",
+                sourceLabel: "synthetic.csv",
+                fileSizeBytes: 180,
+                maxFileBytes: 10485760,
+                headers: [
+                  "fill_id",
+                  "timestamp",
+                  "account_id",
+                  "contract",
+                  "side",
+                  "quantity",
+                  "price",
+                ],
+                warnings: [],
+                readyToImport: false,
+                summary: {
+                  totalDataRows: 2,
+                  newRows: 0,
+                  duplicateRows: 0,
+                  partialDuplicateRows: 0,
+                  invalidRows: 1,
+                  needsUserInputRows: 1,
+                  totalGeneratedExecutions: 0,
+                  newExecutions: 0,
+                  duplicateInDatabaseExecutions: 0,
+                  duplicateInFileExecutions: 0,
+                  pendingQuestionCount: 1,
+                  missingAccounts: [],
+                  missingInstruments: [],
+                },
+                accountSummaries: [],
+                questions: [
+                  {
+                    kind: "ambiguousDstTransition",
+                    questionId: "dst-fold:line-2:timestamp",
+                    lineNumber: 2,
+                    field: "timestamp",
+                    timezone: "America/New_York",
+                    rawValue: "2026-11-01 01:30:00",
+                    prompt:
+                      "Line 2 (timestamp): local time '2026-11-01 01:30:00' in 'America/New_York' occurred twice during a daylight-saving fall-back transition.",
+                    options: [
+                      {
+                        choice: "earlier",
+                        label:
+                          "Earlier occurrence (EDT -04:00 -> 2026-11-01T05:30:00Z)",
+                        offset: "-04:00",
+                        abbreviation: "EDT",
+                        timestampUtc: "2026-11-01T05:30:00Z",
+                      },
+                      {
+                        choice: "later",
+                        label:
+                          "Later occurrence (EST -05:00 -> 2026-11-01T06:30:00Z)",
+                        offset: "-05:00",
+                        abbreviation: "EST",
+                        timestampUtc: "2026-11-01T06:30:00Z",
+                      },
+                    ],
+                  },
+                ],
+                rows: [
+                  {
+                    lineNumber: 2,
+                    status: "needsUserInput",
+                    executions: [],
+                    issues: [],
+                    questionIds: ["dst-fold:line-2:timestamp"],
+                  },
+                  {
+                    lineNumber: 3,
+                    status: "invalid",
+                    executions: [],
+                    issues: [
+                      {
+                        lineNumber: 3,
+                        field: "price",
+                        rawValue: "not-a-number",
+                        message: "invalid decimal 'not-a-number'",
+                      },
+                    ],
+                    questionIds: [],
+                  },
+                ],
+                candidateFills: [],
+                simulation: {
+                  state: "skipped",
+                  reason: "no new candidate executions to simulate",
+                  missingInstruments: [],
+                },
+              },
+            });
+          }
+
+          expect(request.options?.dstResolutions).toEqual({
+            "dst-fold:line-2:timestamp": "later",
+          });
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 2,
+            data: {
+              importerId: "csv",
+              mappingId: "generic-executions-iso",
+              mappingName: "Generic Executions (ISO / Comma)",
+              rowMode: "execution",
+              sourceLabel: "synthetic.csv",
+              fileSizeBytes: 180,
+              maxFileBytes: 10485760,
+              headers: [
+                "fill_id",
+                "timestamp",
+                "account_id",
+                "contract",
+                "side",
+                "quantity",
+                "price",
+              ],
+              warnings: [],
+              readyToImport: false,
+              summary: {
+                totalDataRows: 2,
+                newRows: 1,
+                duplicateRows: 0,
+                partialDuplicateRows: 0,
+                invalidRows: 1,
+                needsUserInputRows: 0,
+                totalGeneratedExecutions: 1,
+                newExecutions: 1,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                pendingQuestionCount: 0,
+                missingAccounts: [],
+                missingInstruments: [],
+              },
+              accountSummaries: [
+                {
+                  accountId: "DEMO-A",
+                  existsInDatabase: true,
+                  newExecutions: 1,
+                  duplicateInDatabaseExecutions: 0,
+                  duplicateInFileExecutions: 0,
+                  contracts: ["SYN-IDX"],
+                },
+              ],
+              questions: [],
+              rows: [
+                {
+                  lineNumber: 2,
+                  status: "new",
+                  executions: [
+                    {
+                      sourceLineNumber: 2,
+                      origin: "execution",
+                      fillId: "F-DST-1",
+                      orderId: null,
+                      sequence: null,
+                      timestampUtc: "2026-11-01T06:30:00Z",
+                      accountId: "DEMO-A",
+                      contract: "SYN-IDX",
+                      side: "buy",
+                      quantity: "2",
+                      price: "4200.25",
+                      commission: "1.30",
+                      fee: null,
+                      duplicateStatus: { state: "new" },
+                    },
+                  ],
+                  issues: [],
+                  questionIds: [],
+                },
+                {
+                  lineNumber: 3,
+                  status: "invalid",
+                  executions: [],
+                  issues: [
+                    {
+                      lineNumber: 3,
+                      field: "price",
+                      rawValue: "not-a-number",
+                      message: "invalid decimal 'not-a-number'",
+                    },
+                  ],
+                  questionIds: [],
+                },
+              ],
+              candidateFills: [],
+              simulation: {
+                state: "skipped",
+                reason: "no new candidate executions to simulate",
+                missingInstruments: [],
+              },
+            },
+          });
+        }
+        return Promise.reject(new Error(`unexpected command ${cmd}`));
+      },
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Load Mappings" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("v1_list_import_mappings");
+    });
+
+    await user.type(
+      screen.getByLabelText("CSV Content"),
+      "fill_id,timestamp,account_id,contract,side,quantity,price",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+
+    expect(
+      await screen.findByText("User Confirmation Required (Timezone / DST)"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Line 3")).toBeInTheDocument();
+    expect(
+      screen.getByText("invalid decimal 'not-a-number'"),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(
+      screen.getByLabelText("Resolve DST line 2"),
+      "later",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Apply Answers & Re-Preview" }),
+    );
+
+    expect(
+      await screen.findByText("2026-11-01T06:30:00Z"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("F-DST-1")).toBeInTheDocument();
+    expect(screen.getByText("Unknown")).toBeInTheDocument();
+    expect(previewCalls).toBe(2);
+    // Ensure preview never invokes any write commands on fills.
+    expect(invokeMock).not.toHaveBeenCalledWith(
+      "v1_record_fill",
+      expect.anything(),
+    );
+    expect(invokeMock).not.toHaveBeenCalledWith(
+      "v1_record_fills",
+      expect.anything(),
+    );
+  });
+
+  it("clears previous timezone answers when CSV content changes so subsequent naive CSV re-prompts", async () => {
+    const receivedTimezones: (string | null | undefined)[] = [];
+
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "v1_preview_csv_import") {
+          const request = args?.request as {
+            options?: { timezoneOverride?: string | null };
+          };
+          const tz = request.options?.timezoneOverride ?? null;
+          receivedTimezones.push(tz);
+
+          if (!tz) {
+            return Promise.resolve({
+              apiVersion: IPC_API_VERSION,
+              schemaVersion: 2,
+              data: {
+                importerId: "csv",
+                mappingId: "generic-executions-iso",
+                mappingName: "Generic Executions (ISO / Comma)",
+                rowMode: "execution",
+                sourceLabel: "synthetic.csv",
+                fileSizeBytes: 90,
+                maxFileBytes: 10485760,
+                headers: [
+                  "timestamp",
+                  "account_id",
+                  "contract",
+                  "side",
+                  "quantity",
+                  "price",
+                ],
+                warnings: [],
+                readyToImport: false,
+                summary: {
+                  totalDataRows: 1,
+                  newRows: 0,
+                  duplicateRows: 0,
+                  partialDuplicateRows: 0,
+                  invalidRows: 0,
+                  needsUserInputRows: 1,
+                  totalGeneratedExecutions: 0,
+                  newExecutions: 0,
+                  duplicateInDatabaseExecutions: 0,
+                  duplicateInFileExecutions: 0,
+                  pendingQuestionCount: 1,
+                  missingAccounts: [],
+                  missingInstruments: [],
+                },
+                accountSummaries: [],
+                questions: [
+                  {
+                    kind: "missingTimezone",
+                    questionId: "timezone:missing",
+                    affectedLineNumbers: [2],
+                    sampleValues: ["2026-01-05 12:00:00"],
+                    prompt: "CSV contains naive timestamps without a timezone offset.",
+                    suggestedTimezones: [
+                      { value: "UTC", label: "UTC (+00:00)" },
+                      {
+                        value: "America/New_York",
+                        label: "America/New_York (US Eastern)",
+                      },
+                      {
+                        value: "Europe/Helsinki",
+                        label: "Europe/Helsinki (Eastern European)",
+                      },
+                    ],
+                  },
+                ],
+                rows: [
+                  {
+                    lineNumber: 2,
+                    status: "needsUserInput",
+                    executions: [],
+                    issues: [],
+                    questionIds: ["timezone:missing"],
+                  },
+                ],
+                candidateFills: [],
+                simulation: {
+                  state: "skipped",
+                  reason: "no new candidate executions to simulate",
+                  missingInstruments: [],
+                },
+              },
+            });
+          }
+
+          const resolvedUtc =
+            tz === "America/New_York"
+              ? "2026-01-05T17:00:00Z"
+              : "2026-01-05T10:00:00Z";
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 2,
+            data: {
+              importerId: "csv",
+              mappingId: "generic-executions-iso",
+              mappingName: "Generic Executions (ISO / Comma)",
+              rowMode: "execution",
+              sourceLabel: "synthetic.csv",
+              fileSizeBytes: 90,
+              maxFileBytes: 10485760,
+              headers: [
+                "timestamp",
+                "account_id",
+                "contract",
+                "side",
+                "quantity",
+                "price",
+              ],
+              warnings: [],
+              readyToImport: true,
+              summary: {
+                totalDataRows: 1,
+                newRows: 1,
+                duplicateRows: 0,
+                partialDuplicateRows: 0,
+                invalidRows: 0,
+                needsUserInputRows: 0,
+                totalGeneratedExecutions: 1,
+                newExecutions: 1,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                pendingQuestionCount: 0,
+                missingAccounts: [],
+                missingInstruments: [],
+              },
+              accountSummaries: [],
+              questions: [],
+              rows: [
+                {
+                  lineNumber: 2,
+                  status: "new",
+                  executions: [
+                    {
+                      sourceLineNumber: 2,
+                      origin: "execution",
+                      fillId: "F-TZ",
+                      orderId: null,
+                      sequence: null,
+                      timestampUtc: resolvedUtc,
+                      accountId: "DEMO-A",
+                      contract: "SYN-IDX",
+                      side: "buy",
+                      quantity: "1",
+                      price: "100",
+                      commission: null,
+                      fee: null,
+                      duplicateStatus: { state: "new" },
+                    },
+                  ],
+                  issues: [],
+                  questionIds: [],
+                },
+              ],
+              candidateFills: [],
+              simulation: {
+                state: "skipped",
+                reason: "disabled",
+                missingInstruments: [],
+              },
+            },
+          });
+        }
+        return Promise.reject(new Error(`unexpected command ${cmd}`));
+      },
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const csvTextarea = screen.getByLabelText("CSV Content");
+    await user.type(
+      csvTextarea,
+      "timestamp,account_id,contract,side,quantity,price\n2026-01-05 12:00:00,DEMO-A,SYN-IDX,buy,1,100",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+
+    await screen.findByLabelText("Missing timezone selection");
+    await user.selectOptions(
+      screen.getByLabelText("Missing timezone selection"),
+      "America/New_York",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Apply Answers & Re-Preview" }),
+    );
+    expect(await screen.findByText("2026-01-05T17:00:00Z")).toBeInTheDocument();
+
+    // Replace CSV content -> previous timezone answer MUST be cleared so the new CSV prompts again!
+    await user.clear(csvTextarea);
+    await user.type(
+      csvTextarea,
+      "timestamp,account_id,contract,side,quantity,price\n2026-01-05 12:00:00,DEMO-B,SYN-IDX,sell,1,101",
+    );
+    expect(screen.queryByText("2026-01-05T17:00:00Z")).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+    await screen.findByLabelText("Missing timezone selection");
+    await user.selectOptions(
+      screen.getByLabelText("Missing timezone selection"),
+      "Europe/Helsinki",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Apply Answers & Re-Preview" }),
+    );
+
+    expect(await screen.findByText("2026-01-05T10:00:00Z")).toBeInTheDocument();
+    expect(receivedTimezones).toEqual([
+      null,
+      "America/New_York",
+      null,
+      "Europe/Helsinki",
+    ]);
+  });
+
+  it("allows custom IANA timezone or numeric UTC offset entry such as Asia/Kolkata or +05:30", async () => {
+    const receivedTimezones: (string | null)[] = [];
+
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "v1_preview_csv_import") {
+          const request = args?.request as {
+            options?: { timezoneOverride?: string | null };
+          };
+          const tz = request.options?.timezoneOverride ?? null;
+          receivedTimezones.push(tz);
+
+          if (!tz) {
+            return Promise.resolve({
+              apiVersion: IPC_API_VERSION,
+              schemaVersion: 2,
+              data: {
+                importerId: "csv",
+                mappingId: "generic-executions-iso",
+                mappingName: "Generic Executions (ISO / Comma)",
+                rowMode: "execution",
+                sourceLabel: "synthetic.csv",
+                fileSizeBytes: 85,
+                maxFileBytes: 10485760,
+                headers: [
+                  "timestamp",
+                  "account_id",
+                  "contract",
+                  "side",
+                  "quantity",
+                  "price",
+                ],
+                warnings: [],
+                readyToImport: false,
+                summary: {
+                  totalDataRows: 1,
+                  newRows: 0,
+                  duplicateRows: 0,
+                  partialDuplicateRows: 0,
+                  invalidRows: 0,
+                  needsUserInputRows: 1,
+                  totalGeneratedExecutions: 0,
+                  newExecutions: 0,
+                  duplicateInDatabaseExecutions: 0,
+                  duplicateInFileExecutions: 0,
+                  pendingQuestionCount: 1,
+                  missingAccounts: [],
+                  missingInstruments: [],
+                },
+                accountSummaries: [],
+                questions: [
+                  {
+                    kind: "missingTimezone",
+                    questionId: "timezone:missing",
+                    affectedLineNumbers: [2],
+                    sampleValues: ["2026-01-05 09:30:00"],
+                    prompt: "Enter any IANA timezone or UTC offset.",
+                    suggestedTimezones: [
+                      { value: "UTC", label: "UTC (+00:00)" },
+                    ],
+                  },
+                ],
+                rows: [
+                  {
+                    lineNumber: 2,
+                    status: "needsUserInput",
+                    executions: [],
+                    issues: [],
+                    questionIds: ["timezone:missing"],
+                  },
+                ],
+                candidateFills: [],
+                simulation: {
+                  state: "skipped",
+                  reason: "no fills",
+                  missingInstruments: [],
+                },
+              },
+            });
+          }
+
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 2,
+            data: {
+              importerId: "csv",
+              mappingId: "generic-executions-iso",
+              mappingName: "Generic Executions (ISO / Comma)",
+              rowMode: "execution",
+              sourceLabel: "synthetic.csv",
+              fileSizeBytes: 85,
+              maxFileBytes: 10485760,
+              headers: [
+                "timestamp",
+                "account_id",
+                "contract",
+                "side",
+                "quantity",
+                "price",
+              ],
+              warnings: [],
+              readyToImport: true,
+              summary: {
+                totalDataRows: 1,
+                newRows: 1,
+                duplicateRows: 0,
+                partialDuplicateRows: 0,
+                invalidRows: 0,
+                needsUserInputRows: 0,
+                totalGeneratedExecutions: 1,
+                newExecutions: 1,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                pendingQuestionCount: 0,
+                missingAccounts: [],
+                missingInstruments: [],
+              },
+              accountSummaries: [],
+              questions: [],
+              rows: [
+                {
+                  lineNumber: 2,
+                  status: "new",
+                  executions: [
+                    {
+                      sourceLineNumber: 2,
+                      origin: "execution",
+                      fillId: "F-IST",
+                      orderId: null,
+                      sequence: null,
+                      timestampUtc: "2026-01-05T04:00:00Z",
+                      accountId: "DEMO-A",
+                      contract: "SYN-IDX",
+                      side: "buy",
+                      quantity: "1",
+                      price: "100",
+                      commission: null,
+                      fee: null,
+                      duplicateStatus: { state: "new" },
+                    },
+                  ],
+                  issues: [],
+                  questionIds: [],
+                },
+              ],
+              candidateFills: [],
+              simulation: {
+                state: "skipped",
+                reason: "disabled",
+                missingInstruments: [],
+              },
+            },
+          });
+        }
+        return Promise.reject(new Error(`unexpected command ${cmd}`));
+      },
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.type(
+      screen.getByLabelText("CSV Content"),
+      "timestamp,account_id,contract,side,quantity,price\n2026-01-05 09:30:00,DEMO-A,SYN-IDX,buy,1,100",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+
+    const customTzInput = await screen.findByLabelText(
+      "Custom timezone or UTC offset",
+    );
+    await user.type(customTzInput, "Asia/Kolkata");
+    await user.click(
+      screen.getByRole("button", { name: "Apply Answers & Re-Preview" }),
+    );
+
+    expect(await screen.findByText("2026-01-05T04:00:00Z")).toBeInTheDocument();
+
+    // Also verify entering a numeric UTC offset (+05:30) directly.
+    const csvTextarea = screen.getByLabelText("CSV Content");
+    await user.clear(csvTextarea);
+    await user.type(
+      csvTextarea,
+      "timestamp,account_id,contract,side,quantity,price\n2026-01-05 09:30:00,DEMO-A,SYN-IDX,buy,1,100",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+    const customOffsetInput = await screen.findByLabelText(
+      "Custom timezone or UTC offset",
+    );
+    await user.type(customOffsetInput, "+05:30");
+    await user.click(
+      screen.getByRole("button", { name: "Apply Answers & Re-Preview" }),
+    );
+    expect(await screen.findByText("2026-01-05T04:00:00Z")).toBeInTheDocument();
+    expect(receivedTimezones).toEqual([null, "Asia/Kolkata", null, "+05:30"]);
+  });
+
+  it("invalidates stale preview results when default account or mapping selection changes", async () => {
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "get_app_status") {
+          return Promise.resolve({
+            appName: "FillJournal",
+            appVersion: "0.1.0",
+            ipcTransport: "tauri-ipc",
+            ipcApiVersion: IPC_API_VERSION,
+            schemaVersion: 2,
+            calcStatus: "filljournal-calc placeholder ready",
+            sampleSummary: {
+              grossPnlCents: 12500,
+              totalCostsCents: 575,
+              netPnlCents: 11925,
+            },
+          });
+        }
+        if (cmd === "v1_get_journal_info") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 2,
+            data: {
+              schemaVersion: 2,
+              journalMode: "wal",
+              foreignKeysEnabled: true,
+              accountCount: 2,
+              instrumentCount: 1,
+              fillCount: 0,
+              tradeCount: 0,
+              openPositionCount: 0,
+            },
+          });
+        }
+        if (cmd === "v1_list_accounts") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 2,
+            data: [
+              {
+                accountId: "DEMO-A",
+                displayName: "Demo Primary",
+                accountKind: "demo",
+                baseCurrency: "USD",
+                broker: null,
+                isArchived: false,
+                notes: null,
+                createdAtUtc: "2026-01-05T14:30:00Z",
+                updatedAtUtc: "2026-01-05T14:30:00Z",
+              },
+              {
+                accountId: "DEMO-B",
+                displayName: "Demo Secondary",
+                accountKind: "paper",
+                baseCurrency: "USD",
+                broker: null,
+                isArchived: false,
+                notes: null,
+                createdAtUtc: "2026-01-05T14:30:00Z",
+                updatedAtUtc: "2026-01-05T14:30:00Z",
+              },
+            ],
+          });
+        }
+        if (cmd === "v1_preview_csv_import") {
+          const request = args?.request as {
+            options?: { defaultAccountId?: string | null };
+          };
+          const acc = request.options?.defaultAccountId ?? "DEMO-A";
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 2,
+            data: {
+              importerId: "csv",
+              mappingId: "generic-executions-iso",
+              mappingName: "Generic Executions (ISO / Comma)",
+              rowMode: "execution",
+              sourceLabel: "synthetic.csv",
+              fileSizeBytes: 80,
+              maxFileBytes: 10485760,
+              headers: ["timestamp", "contract", "side", "quantity", "price"],
+              warnings: [],
+              readyToImport: true,
+              summary: {
+                totalDataRows: 1,
+                newRows: 1,
+                duplicateRows: 0,
+                partialDuplicateRows: 0,
+                invalidRows: 0,
+                needsUserInputRows: 0,
+                totalGeneratedExecutions: 1,
+                newExecutions: 1,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                pendingQuestionCount: 0,
+                missingAccounts: [],
+                missingInstruments: [],
+              },
+              accountSummaries: [
+                {
+                  accountId: acc,
+                  existsInDatabase: true,
+                  newExecutions: 1,
+                  duplicateInDatabaseExecutions: 0,
+                  duplicateInFileExecutions: 0,
+                  contracts: ["SYN-IDX"],
+                },
+              ],
+              questions: [],
+              rows: [
+                {
+                  lineNumber: 2,
+                  status: "new",
+                  executions: [
+                    {
+                      sourceLineNumber: 2,
+                      origin: "execution",
+                      fillId: `F-${acc}`,
+                      orderId: null,
+                      sequence: null,
+                      timestampUtc: "2026-01-05T12:00:00Z",
+                      accountId: acc,
+                      contract: "SYN-IDX",
+                      side: "buy",
+                      quantity: "1",
+                      price: "100",
+                      commission: null,
+                      fee: null,
+                      duplicateStatus: { state: "new" },
+                    },
+                  ],
+                  issues: [],
+                  questionIds: [],
+                },
+              ],
+              candidateFills: [],
+              simulation: {
+                state: "skipped",
+                reason: "disabled",
+                missingInstruments: [],
+              },
+            },
+          });
+        }
+        return Promise.reject(new Error(`unexpected command ${cmd}`));
+      },
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(
+      screen.getByRole("button", { name: "Check Rust Backend" }),
+    );
+    await screen.findByText("Demo Secondary", { exact: false });
+
+    await user.selectOptions(
+      screen.getByLabelText("Preview Default Account"),
+      "DEMO-A",
+    );
+    await user.type(
+      screen.getByLabelText("CSV Content"),
+      "timestamp,contract,side,quantity,price\n2026-01-05T12:00:00Z,SYN-IDX,buy,1,100",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+    expect(await screen.findByText("F-DEMO-A")).toBeInTheDocument();
+
+    // Switching default account to DEMO-B immediately clears stale DEMO-A preview results.
+    await user.selectOptions(
+      screen.getByLabelText("Preview Default Account"),
+      "DEMO-B",
+    );
+    expect(screen.queryByText("F-DEMO-A")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Ready (read-only preview)"),
+    ).not.toBeInTheDocument();
+
+    // Re-previewing for DEMO-B displays DEMO-B; changing mapping clears it again.
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+    expect(await screen.findByText("F-DEMO-B")).toBeInTheDocument();
+
+    await user.selectOptions(
+      screen.getByLabelText("Import Mapping"),
+      "generic-executions-eu",
+    );
+    expect(screen.queryByText("F-DEMO-B")).not.toBeInTheDocument();
+  });
+
+  it("discards obsolete in-flight preview response when default account or input changes before completion", async () => {
+    let resolveDelayedPreview: ((value: unknown) => void) | null = null;
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "get_app_status") {
+        return Promise.resolve({
+          appName: "FillJournal",
+          appVersion: "0.1.0",
+          ipcTransport: "tauri-ipc",
+          ipcApiVersion: IPC_API_VERSION,
+          schemaVersion: 2,
+          calcStatus: "filljournal-calc placeholder ready",
+          sampleSummary: {
+            grossPnlCents: 12500,
+            totalCostsCents: 575,
+            netPnlCents: 11925,
+          },
+        });
+      }
+      if (cmd === "v1_get_journal_info") {
+        return Promise.resolve({
+          apiVersion: IPC_API_VERSION,
+          schemaVersion: 2,
+          data: {
+            schemaVersion: 2,
+            journalMode: "wal",
+            foreignKeysEnabled: true,
+            accountCount: 2,
+            instrumentCount: 1,
+            fillCount: 0,
+            tradeCount: 0,
+            openPositionCount: 0,
+          },
+        });
+      }
+      if (cmd === "v1_list_accounts") {
+        return Promise.resolve({
+          apiVersion: IPC_API_VERSION,
+          schemaVersion: 2,
+          data: [
+            {
+              accountId: "DEMO-A",
+              displayName: "Demo Primary",
+              accountKind: "demo",
+              baseCurrency: "USD",
+              broker: null,
+              isArchived: false,
+              notes: null,
+              createdAtUtc: "2026-01-05T14:30:00Z",
+              updatedAtUtc: "2026-01-05T14:30:00Z",
+            },
+            {
+              accountId: "DEMO-B",
+              displayName: "Demo Secondary",
+              accountKind: "paper",
+              baseCurrency: "USD",
+              broker: null,
+              isArchived: false,
+              notes: null,
+              createdAtUtc: "2026-01-05T14:30:00Z",
+              updatedAtUtc: "2026-01-05T14:30:00Z",
+            },
+          ],
+        });
+      }
+      if (cmd === "v1_preview_csv_import") {
+        return new Promise((resolve) => {
+          resolveDelayedPreview = resolve;
+        });
+      }
+      return Promise.reject(new Error(`unexpected command ${cmd}`));
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(
+      screen.getByRole("button", { name: "Check Rust Backend" }),
+    );
+    await screen.findByText("Demo Secondary", { exact: false });
+
+    const defaultAccountSelect = screen.getByLabelText(
+      "Preview Default Account",
+    ) as HTMLSelectElement;
+    await user.selectOptions(defaultAccountSelect, "DEMO-A");
+    await user.type(
+      screen.getByLabelText("CSV Content"),
+      "timestamp,contract,side,quantity,price\n2026-01-05T12:00:00Z,SYN-IDX,buy,1,100",
+    );
+
+    // Start preview for DEMO-A (stays in flight until manually resolved).
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+    expect(resolveDelayedPreview).not.toBeNull();
+
+    // Before DEMO-A's preview resolves, switch to DEMO-B.
+    await user.selectOptions(defaultAccountSelect, "DEMO-B");
+    expect(defaultAccountSelect.value).toBe("DEMO-B");
+
+    // Now resolve the obsolete DEMO-A preview response.
+    resolveDelayedPreview!({
+      apiVersion: IPC_API_VERSION,
+      schemaVersion: 2,
+      data: {
+        importerId: "csv",
+        mappingId: "generic-executions-iso",
+        mappingName: "Generic Executions (ISO / Comma)",
+        rowMode: "execution",
+        sourceLabel: "synthetic.csv",
+        fileSizeBytes: 80,
+        maxFileBytes: 10485760,
+        headers: ["timestamp", "contract", "side", "quantity", "price"],
+        warnings: [],
+        readyToImport: true,
+        summary: {
+          totalDataRows: 1,
+          newRows: 1,
+          duplicateRows: 0,
+          partialDuplicateRows: 0,
+          invalidRows: 0,
+          needsUserInputRows: 0,
+          totalGeneratedExecutions: 1,
+          newExecutions: 1,
+          duplicateInDatabaseExecutions: 0,
+          duplicateInFileExecutions: 0,
+          pendingQuestionCount: 0,
+          missingAccounts: [],
+          missingInstruments: [],
+        },
+        accountSummaries: [
+          {
+            accountId: "DEMO-A",
+            existsInDatabase: true,
+            newExecutions: 1,
+            duplicateInDatabaseExecutions: 0,
+            duplicateInFileExecutions: 0,
+            contracts: ["SYN-IDX"],
+          },
+        ],
+        questions: [],
+        rows: [
+          {
+            lineNumber: 2,
+            status: "new",
+            executions: [
+              {
+                sourceLineNumber: 2,
+                origin: "execution",
+                fillId: "F-STALE-DEMO-A",
+                orderId: null,
+                sequence: null,
+                timestampUtc: "2026-01-05T12:00:00Z",
+                accountId: "DEMO-A",
+                contract: "SYN-IDX",
+                side: "buy",
+                quantity: "1",
+                price: "100",
+                commission: null,
+                fee: null,
+                duplicateStatus: { state: "new" },
+              },
+            ],
+            issues: [],
+            questionIds: [],
+          },
+        ],
+        candidateFills: [],
+        simulation: {
+          state: "skipped",
+          reason: "disabled",
+          missingInstruments: [],
+        },
+      },
+    });
+
+    // Flush microtasks and confirm the obsolete DEMO-A response was discarded.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(defaultAccountSelect.value).toBe("DEMO-B");
+    expect(screen.queryByText("F-STALE-DEMO-A")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Ready (read-only preview)"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("loads newly selected CSV under the new mapping when mapping changes before file loading resolves", async () => {
+    const previewRequests: Array<{
+      kind: string;
+      decodedContent: string;
+      label: string;
+      mappingId?: string;
+    }> = [];
+
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "v1_preview_csv_import") {
+          const req = args?.request as {
+            source:
+              | { kind: "inlineText"; label: string; content: string }
+              | { kind: "inlineBytes"; label: string; bytesBase64: string };
+            mapping: { kind: string; mappingId?: string };
+          };
+          const decodedContent =
+            req.source.kind === "inlineBytes"
+              ? new TextDecoder("utf-8", { fatal: true }).decode(
+                  Uint8Array.from(atob(req.source.bytesBase64), (c) =>
+                    c.charCodeAt(0),
+                  ),
+                )
+              : req.source.content;
+          previewRequests.push({
+            kind: req.source.kind,
+            decodedContent,
+            label: req.source.label,
+            mappingId: req.mapping.mappingId,
+          });
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 2,
+            data: {
+              importerId: "csv",
+              mappingId: req.mapping.mappingId ?? "generic-executions-eu",
+              mappingName: "Generic Executions (EU / Semicolon)",
+              rowMode: "execution",
+              sourceLabel: req.source.label,
+              fileSizeBytes: decodedContent.length,
+              maxFileBytes: 10485760,
+              headers: [
+                "fill_id",
+                "timestamp",
+                "account_id",
+                "contract",
+                "side",
+                "quantity",
+                "price",
+              ],
+              warnings: [],
+              readyToImport: true,
+              summary: {
+                totalDataRows: 1,
+                newRows: 1,
+                duplicateRows: 0,
+                partialDuplicateRows: 0,
+                invalidRows: 0,
+                needsUserInputRows: 0,
+                totalGeneratedExecutions: 1,
+                newExecutions: 1,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                pendingQuestionCount: 0,
+                missingAccounts: [],
+                missingInstruments: [],
+              },
+              accountSummaries: [],
+              questions: [],
+              rows: [
+                {
+                  lineNumber: 2,
+                  status: "new",
+                  executions: [
+                    {
+                      sourceLineNumber: 2,
+                      origin: "execution",
+                      fillId: "EU-SECOND-FILE",
+                      orderId: null,
+                      sequence: null,
+                      timestampUtc: "2026-01-05T14:30:00Z",
+                      accountId: "DEMO-A",
+                      contract: "SYN-IDX",
+                      side: "buy",
+                      quantity: "2.5",
+                      price: "4200.25",
+                      commission: null,
+                      fee: null,
+                      duplicateStatus: { state: "new" },
+                    },
+                  ],
+                  issues: [],
+                  questionIds: [],
+                },
+              ],
+              candidateFills: [],
+              simulation: {
+                state: "skipped",
+                reason: "disabled",
+                missingInstruments: [],
+              },
+            },
+          });
+        }
+        return Promise.reject(new Error(`unexpected command ${cmd}`));
+      },
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Seed existing CSV #1 content in the textarea.
+    const csvTextarea = screen.getByLabelText(
+      "CSV Content",
+    ) as HTMLTextAreaElement;
+    await user.type(
+      csvTextarea,
+      "fill_id,timestamp,account_id,contract,side,quantity,price\nFIRST-CSV,2026-01-01T10:00:00Z,DEMO-A,SYN-IDX,buy,1,100",
+    );
+
+    // Prepare a second CSV file whose arrayBuffer() promise resolves asynchronously.
+    let resolveSecondFileBuffer: ((value: ArrayBuffer) => void) | null = null;
+    const secondCsvContent =
+      "fill_id;timestamp;account_id;contract;side;quantity;price\nEU-SECOND-FILE;05.01.2026 16:30:00;DEMO-A;SYN-IDX;buy;2,5;4200,25";
+    const secondFileBytes = new TextEncoder().encode(secondCsvContent);
+    const secondFile = new File([secondFileBytes], "second-eu.csv", {
+      type: "text/csv",
+    });
+    Object.defineProperty(secondFile, "arrayBuffer", {
+      value: () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          resolveSecondFileBuffer = resolve;
+        }),
+    });
+
+    // Select the second CSV file; arrayBuffer() stays pending.
+    const fileInput = screen.getByLabelText("CSV File") as HTMLInputElement;
+    await user.upload(fileInput, secondFile);
+    expect(resolveSecondFileBuffer).not.toBeNull();
+    // Previous CSV must not remain available for preview while the new file loads.
+    expect(csvTextarea.value).toBe("");
+    expect(
+      screen.getByRole("button", { name: "Loading CSV..." }),
+    ).toBeDisabled();
+
+    // Change mapping while second-eu.csv is still reading.
+    const mappingSelect = screen.getByLabelText(
+      "Import Mapping",
+    ) as HTMLSelectElement;
+    await user.selectOptions(mappingSelect, "generic-executions-eu");
+    expect(mappingSelect.value).toBe("generic-executions-eu");
+
+    // Now resolve arrayBuffer() for second-eu.csv.
+    resolveSecondFileBuffer!(
+      secondFileBytes.buffer.slice(
+        secondFileBytes.byteOffset,
+        secondFileBytes.byteOffset + secondFileBytes.byteLength,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(csvTextarea.value).toBe(secondCsvContent);
+    });
+    expect(mappingSelect.value).toBe("generic-executions-eu");
+
+    const previewButton = screen.getByRole("button", {
+      name: "Preview CSV Import",
+    });
+    expect(previewButton).toBeEnabled();
+    await user.click(previewButton);
+
+    expect(await screen.findByText("EU-SECOND-FILE")).toBeInTheDocument();
+    expect(previewRequests).toHaveLength(1);
+    expect(previewRequests[0]).toEqual({
+      kind: "inlineBytes",
+      decodedContent: secondCsvContent,
+      label: "second-eu.csv",
+      mappingId: "generic-executions-eu",
+    });
+  });
+
+  it("preserves raw invalid UTF-8 bytes without U+FFFD replacement so Rust reports affected line numbers", async () => {
+    let capturedBytes: Uint8Array | null = null;
+
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "v1_preview_csv_import") {
+          const req = args?.request as {
+            source:
+              | { kind: "inlineText"; label: string; content: string }
+              | { kind: "inlineBytes"; label: string; bytesBase64: string };
+          };
+          expect(req.source.kind).toBe("inlineBytes");
+          if (req.source.kind === "inlineBytes") {
+            capturedBytes = Uint8Array.from(atob(req.source.bytesBase64), (c) =>
+              c.charCodeAt(0),
+            );
+          }
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 2,
+            data: {
+              importerId: "csv",
+              mappingId: "generic-executions-iso",
+              mappingName: "Generic Executions (ISO / Comma)",
+              rowMode: "execution",
+              sourceLabel: req.source.label,
+              fileSizeBytes: capturedBytes?.length ?? 0,
+              maxFileBytes: 10485760,
+              headers: [
+                "fill_id",
+                "timestamp",
+                "account_id",
+                "contract",
+                "side",
+                "quantity",
+                "price",
+              ],
+              warnings: [],
+              readyToImport: false,
+              summary: {
+                totalDataRows: 2,
+                newRows: 0,
+                duplicateRows: 0,
+                partialDuplicateRows: 0,
+                invalidRows: 2,
+                needsUserInputRows: 0,
+                totalGeneratedExecutions: 0,
+                newExecutions: 0,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                pendingQuestionCount: 0,
+                missingAccounts: [],
+                missingInstruments: [],
+              },
+              accountSummaries: [],
+              questions: [],
+              rows: [
+                {
+                  lineNumber: 2,
+                  status: "invalid",
+                  executions: [],
+                  issues: [
+                    {
+                      lineNumber: 2,
+                      field: "row",
+                      rawValue: null,
+                      message: "column 1 contains invalid UTF-8",
+                    },
+                  ],
+                  questionIds: [],
+                },
+                {
+                  lineNumber: 3,
+                  status: "invalid",
+                  executions: [],
+                  issues: [
+                    {
+                      lineNumber: 3,
+                      field: "row",
+                      rawValue: null,
+                      message: "column 1 contains invalid UTF-8",
+                    },
+                  ],
+                  questionIds: [],
+                },
+              ],
+              candidateFills: [],
+              simulation: {
+                state: "skipped",
+                reason: "no new candidate executions to simulate",
+                missingInstruments: [],
+              },
+            },
+          });
+        }
+        return Promise.reject(new Error(`unexpected command ${cmd}`));
+      },
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const encoder = new TextEncoder();
+    const header = encoder.encode(
+      "fill_id,timestamp,account_id,contract,side,quantity,price\n",
+    );
+    const tail = encoder.encode(
+      ",2026-01-05T12:00:00Z,DEMO-A,SYN-IDX,buy,1,100\n",
+    );
+    const rawBytes = new Uint8Array(
+      header.length + 2 + tail.length + 2 + tail.length,
+    );
+    let offset = 0;
+    rawBytes.set(header, offset);
+    offset += header.length;
+    rawBytes.set([0x41, 0xff], offset);
+    offset += 2;
+    rawBytes.set(tail, offset);
+    offset += tail.length;
+    rawBytes.set([0x41, 0xfe], offset);
+    offset += 2;
+    rawBytes.set(tail, offset);
+
+    const badUtf8File = new File([rawBytes], "bad-utf8.csv", {
+      type: "text/csv",
+    });
+    Object.defineProperty(badUtf8File, "arrayBuffer", {
+      value: () => Promise.resolve(rawBytes.buffer.slice(0)),
+    });
+
+    const fileInput = screen.getByLabelText("CSV File") as HTMLInputElement;
+    await user.upload(fileInput, badUtf8File);
+
+    // Must not silently replace invalid bytes with U+FFFD in the textarea.
+    const csvTextarea = screen.getByLabelText(
+      "CSV Content",
+    ) as HTMLTextAreaElement;
+    expect(
+      await screen.findByText(/Selected file contains invalid UTF-8 bytes/i),
+    ).toBeInTheDocument();
+    expect(csvTextarea.value).not.toContain("\uFFFD");
+
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+
+    expect(await screen.findByText("Line 2")).toBeInTheDocument();
+    expect(screen.getByText("Line 3")).toBeInTheDocument();
+    // Confirm the exact distinct invalid bytes 0x41 0xFF and 0x41 0xFE were preserved to Rust.
+    expect(capturedBytes).not.toBeNull();
+    expect(Array.from(capturedBytes!)).toEqual(Array.from(rawBytes));
+  });
+
+  it("treats clearing a DST selection back to the placeholder as unanswered instead of sending an empty choice", async () => {
+    const receivedDstMaps: Record<string, string>[] = [];
+
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "v1_preview_csv_import") {
+          const request = args?.request as {
+            options?: { dstResolutions?: Record<string, string> };
+          };
+          const dst = { ...(request.options?.dstResolutions ?? {}) };
+          receivedDstMaps.push(dst);
+
+          // Simulate Rust serde rejection if any empty string DST choice were ever sent.
+          for (const val of Object.values(dst)) {
+            if (val === "") {
+              return Promise.reject(
+                new Error("invalid DstResolutionChoice: empty string"),
+              );
+            }
+          }
+
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 2,
+            data: {
+              importerId: "csv",
+              mappingId: "generic-executions-iso",
+              mappingName: "Generic Executions (ISO / Comma)",
+              rowMode: "execution",
+              sourceLabel: "dst-clear.csv",
+              fileSizeBytes: 95,
+              maxFileBytes: 10485760,
+              headers: [
+                "timestamp",
+                "timezone",
+                "account_id",
+                "contract",
+                "side",
+                "quantity",
+                "price",
+              ],
+              warnings: [],
+              readyToImport: false,
+              summary: {
+                totalDataRows: 1,
+                newRows: 0,
+                duplicateRows: 0,
+                partialDuplicateRows: 0,
+                invalidRows: 0,
+                needsUserInputRows: 1,
+                totalGeneratedExecutions: 0,
+                newExecutions: 0,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                pendingQuestionCount: 1,
+                missingAccounts: [],
+                missingInstruments: [],
+              },
+              accountSummaries: [],
+              questions: [
+                {
+                  kind: "ambiguousDstTransition",
+                  questionId: "dst-fold:line-2:timestamp",
+                  lineNumber: 2,
+                  field: "timestamp",
+                  rawValue: "2026-11-01 01:30:00",
+                  timezone: "America/Chicago",
+                  prompt:
+                    "Line 2 timestamp '2026-11-01 01:30:00' occurs twice during fall-back DST transition in America/Chicago.",
+                  options: [
+                    {
+                      choice: "earlier",
+                      label: "Earlier occurrence (CDT -05:00 -> 2026-11-01T06:30:00Z)",
+                      offset: "-05:00",
+                      abbreviation: "CDT",
+                      timestampUtc: "2026-11-01T06:30:00Z",
+                    },
+                    {
+                      choice: "later",
+                      label: "Later occurrence (CST -06:00 -> 2026-11-01T07:30:00Z)",
+                      offset: "-06:00",
+                      abbreviation: "CST",
+                      timestampUtc: "2026-11-01T07:30:00Z",
+                    },
+                  ],
+                },
+              ],
+              rows: [
+                {
+                  lineNumber: 2,
+                  status: "needsUserInput",
+                  executions: [],
+                  issues: [],
+                  questionIds: ["dst-fold:line-2:timestamp"],
+                },
+              ],
+              candidateFills: [],
+              simulation: {
+                state: "skipped",
+                reason: "no new candidate executions to simulate",
+                missingInstruments: [],
+              },
+            },
+          });
+        }
+        return Promise.reject(new Error(`unexpected command ${cmd}`));
+      },
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const csvTextarea = screen.getByLabelText("CSV Content");
+    await user.type(
+      csvTextarea,
+      "timestamp,timezone,account_id,contract,side,quantity,price\n2026-11-01 01:30:00,America/Chicago,DEMO-A,SYN-IDX,buy,1,4200",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+
+    const dstSelect = (await screen.findByLabelText(
+      "Resolve DST line 2",
+    )) as HTMLSelectElement;
+    // Choose a DST answer, then return back to the empty placeholder and re-preview.
+    await user.selectOptions(dstSelect, "later");
+    expect(dstSelect.value).toBe("later");
+    await user.selectOptions(dstSelect, "");
+    expect(dstSelect.value).toBe("");
+
+    await user.click(
+      screen.getByRole("button", { name: "Apply Answers & Re-Preview" }),
+    );
+
+    expect(
+      await screen.findByLabelText("Resolve DST line 2"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/invalid DstResolutionChoice/i),
+    ).not.toBeInTheDocument();
+    expect(receivedDstMaps).toEqual([{}, {}]);
   });
 });

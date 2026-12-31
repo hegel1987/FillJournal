@@ -2,10 +2,15 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use filljournal_calc::{CalculationOutput, Position, Trade};
+use filljournal_import::{
+    CsvMappingProfile, ImportError, ImportInput, ImportPreviewOptions, ImportPreviewResult,
+    DEFAULT_MAX_CSV_BYTES,
+};
 use filljournal_storage::{
     AccountRecord, CreateAccountInput, CreateInstrumentInput, InstrumentRecord, JournalInfo,
-    JournalStore, NewFillInput, StorageError, StoredFill, StoredTradeRisk, TradeRiskAnchor,
-    TradeRiskInput, UpdateAccountInput, UpdateInstrumentInput,
+    JournalStore, NewFillInput, SaveImportMappingInput, StorageError, StoredFill,
+    StoredImportMapping, StoredTradeRisk, TradeRiskAnchor, TradeRiskInput, UpdateAccountInput,
+    UpdateInstrumentInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +52,40 @@ pub struct DeleteResult {
     pub deleted: bool,
 }
 
+/// CSV input source provided to `v1_preview_csv_import`.
+///
+/// The renderer must supply CSV content directly (for example from pasted text
+/// or a user-selected file in the UI) and is never permitted to pass arbitrary
+/// local filesystem paths to the backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CsvPreviewSource {
+    #[serde(rename_all = "camelCase")]
+    InlineText { label: String, content: String },
+    #[serde(rename_all = "camelCase")]
+    InlineBytes { label: String, bytes_base64: String },
+}
+
+/// Declarative JSON column mapping reference provided to `v1_preview_csv_import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum CsvPreviewMapping {
+    #[serde(rename_all = "camelCase")]
+    ById { mapping_id: String },
+    #[serde(rename_all = "camelCase")]
+    InlineJson { mapping_json: String },
+}
+
+/// Request payload for `v1_preview_csv_import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CsvImportPreviewRequest {
+    pub source: CsvPreviewSource,
+    pub mapping: CsvPreviewMapping,
+    #[serde(default)]
+    pub options: ImportPreviewOptions,
+}
+
 /// Thread-safe Tauri-managed state holding the local SQLite [`JournalStore`].
 pub struct JournalState {
     store: Mutex<JournalStore>,
@@ -74,6 +113,26 @@ impl JournalState {
         })?;
         let schema_version = guard.schema_version();
         let data = op(&mut guard).map_err(IpcError::from)?;
+        Ok(IpcResponse {
+            api_version: IPC_API_VERSION,
+            schema_version,
+            data,
+        })
+    }
+
+    /// Executes a read-only operation against an immutable [`JournalStore`]
+    /// reference and wraps the result in a versioned [`IpcResponse`].
+    pub fn with_store_readonly<T, F>(&self, op: F) -> Result<IpcResponse<T>, IpcError>
+    where
+        F: FnOnce(&JournalStore) -> Result<T, StorageError>,
+    {
+        let guard = self.store.lock().map_err(|_| IpcError {
+            api_version: IPC_API_VERSION,
+            code: "STORAGE_LOCK_POISONED".to_string(),
+            message: "internal storage lock was poisoned".to_string(),
+        })?;
+        let schema_version = guard.schema_version();
+        let data = op(&guard).map_err(IpcError::from)?;
         Ok(IpcResponse {
             api_version: IPC_API_VERSION,
             schema_version,
@@ -235,4 +294,157 @@ pub fn handle_v1_list_positions(
     account_id: Option<String>,
 ) -> Result<IpcResponse<Vec<Position>>, IpcError> {
     state.with_store(|store| store.list_positions(account_id.as_deref()))
+}
+
+pub fn handle_v1_list_import_mappings(
+    state: &JournalState,
+) -> Result<IpcResponse<Vec<StoredImportMapping>>, IpcError> {
+    state.with_store_readonly(|store| store.list_import_mappings())
+}
+
+pub fn handle_v1_save_import_mapping(
+    state: &JournalState,
+    input: SaveImportMappingInput,
+) -> Result<IpcResponse<StoredImportMapping>, IpcError> {
+    state.with_store(|store| store.save_import_mapping(&input))
+}
+
+pub fn handle_v1_delete_import_mapping(
+    state: &JournalState,
+    mapping_id: String,
+) -> Result<IpcResponse<DeleteResult>, IpcError> {
+    state.with_store(|store| {
+        let deleted = store.delete_import_mapping(&mapping_id)?;
+        Ok(DeleteResult { deleted })
+    })
+}
+
+pub fn handle_v1_preview_csv_import(
+    state: &JournalState,
+    request: CsvImportPreviewRequest,
+) -> Result<IpcResponse<ImportPreviewResult>, IpcError> {
+    let max_bytes = request
+        .options
+        .max_file_bytes
+        .unwrap_or(DEFAULT_MAX_CSV_BYTES);
+    let owned_bytes: Option<Vec<u8>> = match &request.source {
+        CsvPreviewSource::InlineText { .. } => None,
+        CsvPreviewSource::InlineBytes { bytes_base64, .. } => {
+            Some(decode_base64_bounded(bytes_base64, max_bytes)?)
+        }
+    };
+
+    state.with_store_readonly(|store| {
+        let input = match &request.source {
+            CsvPreviewSource::InlineText { label, content } => ImportInput::Bytes {
+                label: label.as_str(),
+                bytes: content.as_bytes(),
+            },
+            CsvPreviewSource::InlineBytes { label, .. } => ImportInput::Bytes {
+                label: label.as_str(),
+                bytes: owned_bytes.as_deref().unwrap_or(&[]),
+            },
+        };
+
+        match &request.mapping {
+            CsvPreviewMapping::ById { mapping_id } => {
+                store.preview_csv_import_by_mapping_id(input, mapping_id, &request.options)
+            }
+            CsvPreviewMapping::InlineJson { mapping_json } => {
+                let profile = CsvMappingProfile::from_json_str(mapping_json)?;
+                store.preview_csv_import(input, &profile, &request.options)
+            }
+        }
+    })
+}
+
+fn decode_base64_bounded(input: &str, max_bytes: u64) -> Result<Vec<u8>, IpcError> {
+    if max_bytes == 0 {
+        return Err(IpcError::from(StorageError::Import(
+            ImportError::InvalidOption {
+                field: "maxFileBytes",
+                detail: "maxFileBytes must be greater than zero".to_string(),
+            },
+        )));
+    }
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return Err(IpcError {
+            api_version: IPC_API_VERSION,
+            code: "INVALID_BASE64".to_string(),
+            message: "inlineBytes payload has invalid base64 length".to_string(),
+        });
+    }
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let decoded_len = (bytes.len() / 4) * 3 - pad;
+    if (decoded_len as u64) > max_bytes {
+        return Err(IpcError::from(StorageError::Import(
+            ImportError::FileTooLarge {
+                actual_bytes: decoded_len as u64,
+                max_bytes,
+            },
+        )));
+    }
+
+    let mut out = Vec::with_capacity(decoded_len);
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_last = i + 4 == bytes.len();
+        let a = decode_b64_char(bytes[i])?;
+        let b = decode_b64_char(bytes[i + 1])?;
+        let c_byte = bytes[i + 2];
+        let d_byte = bytes[i + 3];
+        if c_byte == b'=' {
+            if !is_last || d_byte != b'=' || (b & 0x0f) != 0 {
+                return Err(invalid_base64_error());
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if d_byte == b'=' {
+            if !is_last {
+                return Err(invalid_base64_error());
+            }
+            let c = decode_b64_char(c_byte)?;
+            if (c & 0x03) != 0 {
+                return Err(invalid_base64_error());
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = decode_b64_char(c_byte)?;
+            let d = decode_b64_char(d_byte)?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+fn decode_b64_char(b: u8) -> Result<u8, IpcError> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(invalid_base64_error()),
+    }
+}
+
+fn invalid_base64_error() -> IpcError {
+    IpcError {
+        api_version: IPC_API_VERSION,
+        code: "INVALID_BASE64".to_string(),
+        message: "inlineBytes payload is not valid base64".to_string(),
+    }
 }
