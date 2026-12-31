@@ -3,8 +3,9 @@ use std::sync::Mutex;
 
 use filljournal_calc::{CalculationOutput, Position, Trade};
 use filljournal_import::{
-    CsvMappingProfile, ImportError, ImportInput, ImportPreviewOptions, ImportPreviewResult,
-    DEFAULT_MAX_CSV_BYTES, MAX_CONFIGURABLE_CSV_BYTES,
+    inspect_csv_source, CsvInspectOptions, CsvInspectResult, CsvMappingProfile, ImportError,
+    ImportInput, ImportPreviewOptions, ImportPreviewResult, DEFAULT_MAX_CSV_BYTES,
+    MAX_CONFIGURABLE_CSV_BYTES,
 };
 use filljournal_storage::{
     AccountRecord, CreateAccountInput, CreateInstrumentInput, ImportBatchRecord,
@@ -77,9 +78,22 @@ pub enum CsvPreviewMapping {
     InlineJson { mapping_json: String },
 }
 
+/// Request payload for `v1_inspect_csv_source`.
+///
+/// Uses the same renderer-supplied [`CsvPreviewSource`] (rejecting arbitrary
+/// local filesystem paths) to inspect CSV headers and sample rows strictly in
+/// memory before mapping or previewing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CsvInspectRequest {
+    pub source: CsvPreviewSource,
+    #[serde(default)]
+    pub options: CsvInspectOptions,
+}
+
 /// Request payload for `v1_preview_csv_import`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CsvImportPreviewRequest {
     pub source: CsvPreviewSource,
     pub mapping: CsvPreviewMapping,
@@ -423,6 +437,28 @@ fn decode_source_bytes(
             Ok(Some(decode_base64_bounded(bytes_base64, max_bytes)?))
         }
     }
+}
+
+pub fn handle_v1_inspect_csv_source(
+    state: &JournalState,
+    request: CsvInspectRequest,
+) -> Result<IpcResponse<CsvInspectResult>, IpcError> {
+    let owned_bytes = decode_source_bytes(&request.source, request.options.max_file_bytes)?;
+
+    state.with_store_readonly(|_store| {
+        let input = match &request.source {
+            CsvPreviewSource::InlineText { label, content } => ImportInput::Bytes {
+                label: label.as_str(),
+                bytes: content.as_bytes(),
+            },
+            CsvPreviewSource::InlineBytes { label, .. } => ImportInput::Bytes {
+                label: label.as_str(),
+                bytes: owned_bytes.as_deref().unwrap_or(&[]),
+            },
+        };
+
+        inspect_csv_source(input, &request.options).map_err(StorageError::from)
+    })
 }
 
 pub fn handle_v1_preview_csv_import(

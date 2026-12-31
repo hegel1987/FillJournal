@@ -396,6 +396,168 @@ export interface TradeLogPage {
 
 export type RowMode = "execution" | "completedTrade";
 
+export type ColumnRef = { header: string } | { index: number };
+
+export type DecimalSeparator = "." | ",";
+
+export type ThousandsSeparator =
+  | ","
+  | "."
+  | " "
+  | "\u00a0"
+  | "\u202f"
+  | "'"
+  | "_";
+
+export type CostSignConvention = "nonNegative" | "negativeAsCost" | "absolute";
+
+export type CompletedTradeCostAllocation =
+  | "splitEvenly"
+  | "entryOnly"
+  | "exitOnly";
+
+export interface CsvFormatConfig {
+  delimiter: string;
+  quoteChar: string;
+  hasHeader: boolean;
+  skipRows: number;
+  trimFields: boolean;
+  ignoreEmptyRows: boolean;
+  commentPrefix: string | null;
+}
+
+export interface NumberFormatConfig {
+  decimalSeparator: DecimalSeparator;
+  thousandsSeparator: ThousandsSeparator | null;
+  currencySymbols: string[];
+  allowParenthesesNegative: boolean;
+  costSignConvention: CostSignConvention;
+}
+
+export type TimezoneConfig =
+  | { mode: "requireExplicit" }
+  | { mode: "iana"; timezone: string }
+  | { mode: "fixedOffset"; offset: string };
+
+export interface TimestampConfig {
+  formats: string[];
+  timezone: TimezoneConfig;
+}
+
+export interface MappingDefaults {
+  accountId: string | null;
+  contract: string | null;
+}
+
+export interface SideValuesConfig {
+  buy: string[];
+  sell: string[];
+}
+
+export interface DirectionValuesConfig {
+  long: string[];
+  short: string[];
+}
+
+export interface ExecutionColumns {
+  fillId: ColumnRef | null;
+  orderId: ColumnRef | null;
+  sequence: ColumnRef | null;
+  timestamp: ColumnRef | null;
+  date: ColumnRef | null;
+  time: ColumnRef | null;
+  timezone: ColumnRef | null;
+  accountId: ColumnRef | null;
+  contract: ColumnRef | null;
+  side: ColumnRef;
+  quantity: ColumnRef;
+  price: ColumnRef;
+  commission: ColumnRef | null;
+  fee: ColumnRef | null;
+}
+
+export interface CompletedTradeColumns {
+  tradeId: ColumnRef | null;
+  entryFillId: ColumnRef | null;
+  exitFillId: ColumnRef | null;
+  entryOrderId: ColumnRef | null;
+  exitOrderId: ColumnRef | null;
+  accountId: ColumnRef | null;
+  contract: ColumnRef | null;
+  direction: ColumnRef;
+  quantity: ColumnRef;
+  entryTimestamp: ColumnRef | null;
+  entryDate: ColumnRef | null;
+  entryTime: ColumnRef | null;
+  exitTimestamp: ColumnRef | null;
+  exitDate: ColumnRef | null;
+  exitTime: ColumnRef | null;
+  timezone: ColumnRef | null;
+  entryPrice: ColumnRef;
+  exitPrice: ColumnRef;
+  commission: ColumnRef | null;
+  entryCommission: ColumnRef | null;
+  exitCommission: ColumnRef | null;
+  fee: ColumnRef | null;
+  entryFee: ColumnRef | null;
+  exitFee: ColumnRef | null;
+}
+
+interface CsvMappingProfileBase {
+  schemaVersion: number;
+  mappingId: string;
+  name: string;
+  description: string | null;
+  csv: CsvFormatConfig;
+  numberFormat: NumberFormatConfig;
+  timestamp: TimestampConfig;
+  defaults: MappingDefaults;
+}
+
+export type CsvMappingProfile =
+  | (CsvMappingProfileBase & {
+      rowMode: "execution";
+      sideValues: SideValuesConfig;
+      columns: ExecutionColumns;
+    })
+  | (CsvMappingProfileBase & {
+      rowMode: "completedTrade";
+      directionValues: DirectionValuesConfig;
+      costAllocation: CompletedTradeCostAllocation;
+      columns: CompletedTradeColumns;
+    });
+
+export interface CsvInspectOptions {
+  csv?: Partial<CsvFormatConfig>;
+  maxSampleRows?: number | null;
+  maxFileBytes?: number | null;
+}
+
+export interface CsvSampleRow {
+  lineNumber: number;
+  values: string[];
+}
+
+export interface CsvInspectResult {
+  sourceLabel: string;
+  fileSizeBytes: number;
+  maxFileBytes: number;
+  delimiter: string;
+  hasHeader: boolean;
+  headerLineNumber: number | null;
+  headers: string[];
+  duplicateHeaders: string[];
+  columnCount: number;
+  sampleRows: CsvSampleRow[];
+  sampleIssues: RowIssue[];
+  detectedDelimiterHint: string | null;
+}
+
+export interface CsvInspectRequest {
+  source: CsvPreviewSource;
+  options?: CsvInspectOptions;
+}
+
 export interface StoredImportMapping {
   mappingId: string;
   name: string;
@@ -973,6 +1135,14 @@ export async function deleteImportMapping(
   });
 }
 
+export async function inspectCsvSource(
+  request: CsvInspectRequest,
+): Promise<IpcResponse<CsvInspectResult>> {
+  return invoke<IpcResponse<CsvInspectResult>>("v1_inspect_csv_source", {
+    request,
+  });
+}
+
 export async function previewCsvImport(
   request: CsvImportPreviewRequest,
 ): Promise<IpcResponse<ImportPreviewResult>> {
@@ -1023,6 +1193,16 @@ export function formatExecutionOrigin(origin: ExecutionOrigin): string {
     return "Trade exit";
   }
   return "Execution";
+}
+
+export function formatByteSize(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export function formatCents(cents: number): string {

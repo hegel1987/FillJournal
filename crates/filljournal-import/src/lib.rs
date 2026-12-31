@@ -27,7 +27,7 @@ use std::path::Path;
 
 use filljournal_calc::{ContractSpec, Fill};
 
-pub use csv_importer::CsvImporter;
+pub use csv_importer::{inspect_csv_source, CsvImporter};
 pub use datetime::{
     common_timezone_candidates, lookup_ambiguous_abbreviation, parse_fixed_utc_offset,
     parse_unambiguous_timezone, DstFoldChoice, DstResolutionChoice, DstTransitionOption,
@@ -47,9 +47,10 @@ pub use mapping::{
     TimestampConfig, TimezoneConfig, MAPPING_SCHEMA_VERSION, MAX_MAPPING_ID_LEN,
 };
 pub use preview::{
-    AccountPreviewSummary, DuplicateStatus, ExecutionOrigin, ImportPreviewOptions,
-    ImportPreviewResult, ImportPreviewSummary, ImportQuestion, PreviewExecution, PreviewRow,
-    PreviewRowStatus, PreviewSimulation, RowIssue,
+    AccountPreviewSummary, CsvInspectOptions, CsvInspectResult, CsvSampleRow, DuplicateStatus,
+    ExecutionOrigin, ImportPreviewOptions, ImportPreviewResult, ImportPreviewSummary,
+    ImportQuestion, PreviewExecution, PreviewRow, PreviewRowStatus, PreviewSimulation, RowIssue,
+    DEFAULT_INSPECT_SAMPLE_ROWS, MAX_INSPECT_SAMPLE_ROWS,
 };
 
 /// Default CSV file size limit (`10 MiB`).

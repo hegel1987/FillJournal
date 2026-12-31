@@ -4,7 +4,54 @@ use filljournal_calc::{CalculationOutput, Side};
 use serde::{Deserialize, Serialize};
 
 use crate::datetime::{DstFoldChoice, DstResolutionChoice, DstTransitionOption, TimezoneCandidate};
-use crate::mapping::RowMode;
+use crate::mapping::{CsvFormatConfig, RowMode};
+
+/// Default number of sample data rows returned by CSV source inspection.
+pub const DEFAULT_INSPECT_SAMPLE_ROWS: usize = 5;
+
+/// Maximum number of sample data rows that may be requested during CSV source
+/// inspection.
+pub const MAX_INSPECT_SAMPLE_ROWS: usize = 20;
+
+/// Options controlling read-only CSV header and sample row inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CsvInspectOptions {
+    #[serde(default)]
+    pub csv: CsvFormatConfig,
+    #[serde(default)]
+    pub max_sample_rows: Option<usize>,
+    #[serde(default)]
+    pub max_file_bytes: Option<u64>,
+}
+
+/// A single parsed sample data row returned by CSV source inspection together
+/// with its exact 1-based physical CSV line number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CsvSampleRow {
+    pub line_number: u64,
+    pub values: Vec<String>,
+}
+
+/// Read-only inspection summary of CSV columns and sample rows used by the
+/// column-mapping UI before previewing or saving a mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CsvInspectResult {
+    pub source_label: String,
+    pub file_size_bytes: u64,
+    pub max_file_bytes: u64,
+    pub delimiter: String,
+    pub has_header: bool,
+    pub header_line_number: Option<u64>,
+    pub headers: Vec<String>,
+    pub duplicate_headers: Vec<String>,
+    pub column_count: usize,
+    pub sample_rows: Vec<CsvSampleRow>,
+    pub sample_issues: Vec<RowIssue>,
+    pub detected_delimiter_hint: Option<String>,
+}
 
 fn default_true() -> bool {
     true

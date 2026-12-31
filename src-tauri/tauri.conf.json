@@ -15,7 +15,8 @@
         "title": "FillJournal",
         "width": 960,
         "height": 640,
-        "resizable": true
+        "resizable": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {

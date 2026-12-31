@@ -3,11 +3,12 @@ use std::fs;
 
 use filljournal_calc::{ContractSpec, Decimal, MonetaryAmount, Side};
 use filljournal_import::{
-    builtin_csv_mappings, get_builtin_csv_mapping, ColumnRef, CompletedTradeCostAllocation,
-    CostSignConvention, CsvImporter, CsvMappingProfile, DecimalSeparator, DstResolutionChoice,
-    DuplicateStatus, ExecutionOrigin, ImportError, ImportInput, ImportPreviewOptions,
-    ImportQuestion, Importer, InMemoryLookup, PreviewRowStatus, PreviewSimulation, RowMappingSpec,
-    RowMode, ThousandsSeparator, TimestampConfig, TimezoneConfig,
+    builtin_csv_mappings, get_builtin_csv_mapping, inspect_csv_source, ColumnRef,
+    CompletedTradeCostAllocation, CostSignConvention, CsvFormatConfig, CsvImporter,
+    CsvInspectOptions, CsvMappingProfile, DecimalSeparator, DstResolutionChoice, DuplicateStatus,
+    ExecutionOrigin, ImportError, ImportInput, ImportPreviewOptions, ImportQuestion, Importer,
+    InMemoryLookup, PreviewRowStatus, PreviewSimulation, RowMappingSpec, RowMode,
+    ThousandsSeparator, TimestampConfig, TimezoneConfig,
 };
 use tempfile::TempDir;
 
@@ -2425,4 +2426,122 @@ fn contract_compatible_timezones_reconcile_cleanly_across_dst_fold_and_gap_trans
     assert_eq!(genuine_conflict.summary.invalid_rows, 2);
     assert_eq!(genuine_conflict.rows[0].line_number, 2);
     assert_eq!(genuine_conflict.rows[1].line_number, 3);
+}
+
+#[test]
+fn inspect_csv_source_handles_bom_delimiters_duplicates_headerless_and_limits() {
+    // 1. UTF-8 BOM + preamble skip + comment row + duplicate header detection.
+    let mut csv_with_bom = Vec::from([0xEF_u8, 0xBB, 0xBF]);
+    csv_with_bom.extend_from_slice(
+        concat!(
+            "Synthetic Export Report\n",
+            "# comment before header\n",
+            "fill_id,timestamp,Price,price,quantity\n",
+            "\n",
+            "F-1,2026-01-05T14:30:00Z,4200.25,4200.25,2\n",
+            "F-2,2026-01-05T14:35:00Z,4204.50,4204.50,2\n",
+        )
+        .as_bytes(),
+    );
+
+    let inspected = inspect_csv_source(
+        ImportInput::Bytes {
+            label: "bom_dup.csv",
+            bytes: &csv_with_bom,
+        },
+        &CsvInspectOptions {
+            csv: CsvFormatConfig {
+                skip_rows: 1,
+                comment_prefix: Some("#".to_string()),
+                ..Default::default()
+            },
+            max_sample_rows: Some(2),
+            max_file_bytes: None,
+        },
+    )
+    .expect("inspect bom csv");
+    assert_eq!(inspected.header_line_number, Some(3));
+    assert_eq!(inspected.column_count, 5);
+    assert_eq!(inspected.duplicate_headers, vec!["Price"]);
+    assert_eq!(inspected.sample_rows.len(), 2);
+    assert_eq!(inspected.sample_rows[0].line_number, 5);
+    assert_eq!(inspected.sample_rows[1].line_number, 6);
+    assert_eq!(inspected.detected_delimiter_hint, None);
+
+    // 2. Semicolon-delimited CSV inspected with default comma delimiter surfaces ';' hint.
+    let eu_csv =
+        "exec_id;timestamp;contract;side;qty;price\nE1;05.01.2026 14:30:00;SYN-IDX;buy;1;4200,50\n";
+    let hinted = inspect_csv_source(
+        ImportInput::Bytes {
+            label: "eu.csv",
+            bytes: eu_csv.as_bytes(),
+        },
+        &CsvInspectOptions::default(),
+    )
+    .expect("inspect eu csv with comma");
+    assert_eq!(hinted.column_count, 1);
+    assert_eq!(hinted.detected_delimiter_hint.as_deref(), Some(";"));
+
+    // 3. Headerless CSV returns empty headers and line 1 sample rows.
+    let headerless = "2026-01-05T14:30:00Z,SYN-IDX,buy,2,4200.25\n";
+    let no_hdr = inspect_csv_source(
+        ImportInput::Bytes {
+            label: "headerless.csv",
+            bytes: headerless.as_bytes(),
+        },
+        &CsvInspectOptions {
+            csv: CsvFormatConfig {
+                has_header: false,
+                ..Default::default()
+            },
+            max_sample_rows: Some(3),
+            max_file_bytes: None,
+        },
+    )
+    .expect("inspect headerless");
+    assert!(!no_hdr.has_header);
+    assert!(no_hdr.headers.is_empty());
+    assert_eq!(no_hdr.column_count, 5);
+    assert_eq!(no_hdr.sample_rows[0].line_number, 1);
+
+    // 4. Rejects empty input, invalid maxSampleRows, and oversized input.
+    assert!(matches!(
+        inspect_csv_source(
+            ImportInput::Bytes {
+                label: "empty.csv",
+                bytes: b"",
+            },
+            &CsvInspectOptions::default(),
+        ),
+        Err(ImportError::EmptyInput)
+    ));
+    assert!(matches!(
+        inspect_csv_source(
+            ImportInput::Bytes {
+                label: "bad_limit.csv",
+                bytes: headerless.as_bytes(),
+            },
+            &CsvInspectOptions {
+                max_sample_rows: Some(0),
+                ..Default::default()
+            },
+        ),
+        Err(ImportError::InvalidOption {
+            field: "maxSampleRows",
+            ..
+        })
+    ));
+    assert!(matches!(
+        inspect_csv_source(
+            ImportInput::Bytes {
+                label: "too_large.csv",
+                bytes: headerless.as_bytes(),
+            },
+            &CsvInspectOptions {
+                max_file_bytes: Some(8),
+                ..Default::default()
+            },
+        ),
+        Err(ImportError::FileTooLarge { .. })
+    ));
 }

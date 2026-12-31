@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use filljournal_calc::{
     engine_status, summarize_fill, CalculationOutput, FillInput, FillSummary, Position, Trade,
 };
-use filljournal_import::ImportPreviewResult;
+use filljournal_import::{CsvInspectResult, ImportPreviewResult};
 use filljournal_storage::{
     AccountRecord, CreateAccountInput, CreateInstrumentInput, ImportBatchRecord,
     ImportCommitResult, InstrumentRecord, JournalInfo, NewFillInput, SaveImportMappingInput,
@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
 pub use ipc::{
-    CsvImportConfirmRequest, CsvImportPreviewRequest, CsvPreviewMapping, CsvPreviewSource,
-    DeleteResult, IpcError, IpcResponse, JournalState, IPC_API_VERSION,
+    CsvImportConfirmRequest, CsvImportPreviewRequest, CsvInspectRequest, CsvPreviewMapping,
+    CsvPreviewSource, DeleteResult, IpcError, IpcResponse, JournalState, IPC_API_VERSION,
 };
 
 /// Dedicated filename for FillJournal's local SQLite database inside the
@@ -294,6 +294,14 @@ fn v1_delete_import_mapping(
 }
 
 #[tauri::command]
+fn v1_inspect_csv_source(
+    state: State<'_, JournalState>,
+    request: CsvInspectRequest,
+) -> Result<IpcResponse<CsvInspectResult>, IpcError> {
+    ipc::handle_v1_inspect_csv_source(&state, request)
+}
+
+#[tauri::command]
 fn v1_preview_csv_import(
     state: State<'_, JournalState>,
     request: CsvImportPreviewRequest,
@@ -373,6 +381,7 @@ pub fn run() {
             v1_list_import_mappings,
             v1_save_import_mapping,
             v1_delete_import_mapping,
+            v1_inspect_csv_source,
             v1_preview_csv_import,
             v1_confirm_csv_import,
             v1_list_import_batches,
@@ -2312,5 +2321,480 @@ mod tests {
             log_after.data.items[0].realized_gross_pnl,
             filljournal_calc::Decimal::new(100, 0)
         );
+    }
+
+    #[test]
+    fn v1_ipc_inspect_csv_source_rejects_arbitrary_file_path_and_preserves_utf8_and_limits() {
+        let temp = temp_state();
+        let state = &temp.state;
+        let info_before = ipc::handle_v1_get_journal_info(state)
+            .expect("info before")
+            .data;
+
+        let secret_dir = TempDir::new().expect("create secret temp dir");
+        let secret_file = secret_dir.path().join("synthetic-inspect-secret.txt");
+        std::fs::write(&secret_file, "synthetic-inspect-secret-payload\n")
+            .expect("write secret file");
+
+        let hostile_payload = serde_json::json!({
+            "source": {
+                "kind": "filePath",
+                "path": secret_file.to_string_lossy(),
+            },
+            "options": {}
+        });
+        let err = serde_json::from_value::<CsvInspectRequest>(hostile_payload)
+            .expect_err("inspect IPC must reject arbitrary filePath source");
+        let err_text = err.to_string();
+        assert!(
+            err_text.contains("filePath") || err_text.contains("unknown variant"),
+            "unexpected deserialization error: {err_text}"
+        );
+        assert!(
+            !err_text.contains("synthetic-inspect-secret-payload"),
+            "error must never echo local file contents"
+        );
+
+        // Semicolon CSV inspected with default comma delimiter produces a delimiter hint.
+        let semi_csv = concat!(
+            "ExecRef;TradeDate;TradeTime;Sym;Action;Lots;FillPx\n",
+            "EX-1;05.01.2026;14:30:00;SYN-IDX;BUY;2;4200,50\n",
+        );
+        let hinted = ipc::handle_v1_inspect_csv_source(
+            state,
+            CsvInspectRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "synthetic_semi.csv".to_string(),
+                    content: semi_csv.to_string(),
+                },
+                options: filljournal_import::CsvInspectOptions::default(),
+            },
+        )
+        .expect("inspect semicolon csv with default comma");
+        assert_eq!(hinted.api_version, IPC_API_VERSION);
+        assert_eq!(hinted.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(hinted.data.column_count, 1);
+        assert_eq!(hinted.data.detected_delimiter_hint.as_deref(), Some(";"));
+
+        // Invalid UTF-8 bytes in sample rows are reported with exact line numbers.
+        let mut raw_invalid = Vec::new();
+        raw_invalid.extend_from_slice(b"fill_id,timestamp,contract,side,quantity,price\n");
+        raw_invalid.extend_from_slice(&[0x45, 0xFF]);
+        raw_invalid.extend_from_slice(b",2026-01-05T14:30:00Z,SYN-IDX,buy,1,4200\n");
+
+        let inspected_bad_utf8 = ipc::handle_v1_inspect_csv_source(
+            state,
+            CsvInspectRequest {
+                source: CsvPreviewSource::InlineBytes {
+                    label: "invalid_utf8_inspect.csv".to_string(),
+                    bytes_base64: encode_test_base64(&raw_invalid),
+                },
+                options: filljournal_import::CsvInspectOptions::default(),
+            },
+        )
+        .expect("inspect with invalid UTF-8 row reports sample issue");
+        assert_eq!(inspected_bad_utf8.data.headers.len(), 6);
+        assert_eq!(inspected_bad_utf8.data.sample_issues.len(), 1);
+        assert_eq!(inspected_bad_utf8.data.sample_issues[0].line_number, 2);
+        assert!(inspected_bad_utf8.data.sample_issues[0]
+            .message
+            .contains("invalid UTF-8"));
+
+        // Oversized input returns structured FILE_TOO_LARGE error.
+        let too_large = ipc::handle_v1_inspect_csv_source(
+            state,
+            CsvInspectRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "oversized.csv".to_string(),
+                    content: semi_csv.to_string(),
+                },
+                options: filljournal_import::CsvInspectOptions {
+                    max_file_bytes: Some(16),
+                    ..Default::default()
+                },
+            },
+        )
+        .expect_err("oversized inspect must return FILE_TOO_LARGE");
+        assert_eq!(too_large.code, "FILE_TOO_LARGE");
+
+        // Inspection never modifies SQLite.
+        let info_after = ipc::handle_v1_get_journal_info(state)
+            .expect("info after")
+            .data;
+        assert_eq!(info_after, info_before);
+    }
+
+    #[test]
+    fn v1_ipc_phase11_end_to_end_csv_import_custom_mapping_trade_log_and_undo() {
+        let temp = temp_state();
+        let state = &temp.state;
+
+        // 1. Setup synthetic accounts and instruments in a temporary SQLite database.
+        for (id, name, kind) in [
+            ("DEMO-A", "Demo Primary", AccountKind::Demo),
+            ("DEMO-B", "Demo Secondary", AccountKind::Paper),
+        ] {
+            ipc::handle_v1_create_account(
+                state,
+                CreateAccountInput {
+                    account_id: id.to_string(),
+                    display_name: name.to_string(),
+                    account_kind: kind,
+                    base_currency: "USD".to_string(),
+                    broker: Some("Synthetic Broker".to_string()),
+                    notes: None,
+                },
+            )
+            .expect("create synthetic account");
+        }
+        ipc::handle_v1_create_instrument(
+            state,
+            CreateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: Some("SYN-IDX".to_string()),
+                name: "Synthetic Index Micro".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("create SYN-IDX");
+
+        // Record one pre-existing fill on DEMO-B with ExecRef "EU-100" to prove
+        // per-account duplicate isolation when DEMO-A imports "EU-100".
+        ipc::handle_v1_record_fill(
+            state,
+            NewFillInput {
+                fill_id: "EU-100".to_string(),
+                order_id: None,
+                sequence: Some(1),
+                timestamp_utc: "2026-01-05T13:00:00Z".to_string(),
+                account_id: "DEMO-B".to_string(),
+                contract: "SYN-IDX".to_string(),
+                side: Side::Buy,
+                quantity: "1".to_string(),
+                price: "4195".to_string(),
+                commission: Some("0.65".to_string()),
+                fee: Some("0.28".to_string()),
+            },
+        )
+        .expect("seed DEMO-B fill");
+        ipc::handle_v1_recalculate_trades(state, None).expect("initial recalc");
+
+        let info_before_import = ipc::handle_v1_get_journal_info(state)
+            .expect("info before")
+            .data;
+        assert_eq!(info_before_import.fill_count, 1);
+        assert_eq!(info_before_import.trade_count, 1);
+
+        // 2. Inspect a custom semicolon-delimited synthetic CSV without an account column.
+        let unconfirmed_csv_with_error = concat!(
+            "ExecRef;TradeDate;TradeTime;Sym;Action;Lots;FillPx;BrokerComm;ExchFee\n",
+            "EU-100;05.01.2026;14:30:00;SYN-IDX;BUY;2;4200,00;1,30;0,56\n",
+            "EU-100;05.01.2026;14:30:00;SYN-IDX;BUY;2;4200,00;1,30;0,56\n",
+            "EU-101;05.01.2026;14:35:00;SYN-IDX;SELL;2;4204,50;1,30;\n",
+            "EU-BAD;05.01.2026;14:36:00;SYN-IDX;BUY;-1;4205,00;0,65;0,28\n",
+        );
+
+        let inspected = ipc::handle_v1_inspect_csv_source(
+            state,
+            CsvInspectRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "synthetic_eu_broker.csv".to_string(),
+                    content: unconfirmed_csv_with_error.to_string(),
+                },
+                options: filljournal_import::CsvInspectOptions {
+                    csv: filljournal_import::CsvFormatConfig {
+                        delimiter: ";".to_string(),
+                        ..Default::default()
+                    },
+                    max_sample_rows: Some(5),
+                    max_file_bytes: None,
+                },
+            },
+        )
+        .expect("inspect custom semicolon csv");
+        assert_eq!(
+            inspected.data.headers,
+            vec![
+                "ExecRef",
+                "TradeDate",
+                "TradeTime",
+                "Sym",
+                "Action",
+                "Lots",
+                "FillPx",
+                "BrokerComm",
+                "ExchFee",
+            ]
+        );
+        assert_eq!(inspected.data.sample_rows.len(), 4);
+
+        // 3. Save a custom declarative JSON column mapping in SQLite.
+        let custom_mapping_json = serde_json::json!({
+            "schemaVersion": 1,
+            "mappingId": "custom-synth-eu-exec",
+            "name": "Custom Synthetic EU Executions",
+            "description": "Semicolon CSV with separate date/time columns and comma decimals",
+            "rowMode": "execution",
+            "csv": {
+                "delimiter": ";",
+                "quoteChar": "\"",
+                "hasHeader": true,
+                "skipRows": 0,
+                "trimFields": true,
+                "ignoreEmptyRows": true,
+                "commentPrefix": null
+            },
+            "numberFormat": {
+                "decimalSeparator": ",",
+                "thousandsSeparator": ".",
+                "currencySymbols": [],
+                "allowParenthesesNegative": false,
+                "costSignConvention": "nonNegative"
+            },
+            "timestamp": {
+                "formats": ["%d.%m.%Y %H:%M:%S"],
+                "timezone": { "mode": "requireExplicit" }
+            },
+            "defaults": {
+                "accountId": null,
+                "contract": null
+            },
+            "sideValues": {
+                "buy": ["BUY"],
+                "sell": ["SELL"]
+            },
+            "columns": {
+                "fillId": { "header": "ExecRef" },
+                "orderId": null,
+                "sequence": null,
+                "timestamp": null,
+                "date": { "header": "TradeDate" },
+                "time": { "header": "TradeTime" },
+                "timezone": null,
+                "accountId": null,
+                "contract": { "header": "Sym" },
+                "side": { "header": "Action" },
+                "quantity": { "header": "Lots" },
+                "price": { "header": "FillPx" },
+                "commission": { "header": "BrokerComm" },
+                "fee": { "header": "ExchFee" }
+            }
+        })
+        .to_string();
+
+        let saved_mapping = ipc::handle_v1_save_import_mapping(
+            state,
+            SaveImportMappingInput {
+                mapping_json: custom_mapping_json,
+            },
+        )
+        .expect("save custom mapping");
+        assert_eq!(saved_mapping.data.mapping_id, "custom-synth-eu-exec");
+        assert!(!saved_mapping.data.is_built_in);
+
+        // 4. Read-only preview with target account DEMO-A surfaces timezone question + invalid row.
+        let preview_pass1 = ipc::handle_v1_preview_csv_import(
+            state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "synthetic_eu_broker.csv".to_string(),
+                    content: unconfirmed_csv_with_error.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "custom-synth-eu-exec".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions {
+                    default_account_id: Some("DEMO-A".to_string()),
+                    ..Default::default()
+                },
+            },
+        )
+        .expect("preview pass 1");
+        assert!(!preview_pass1.data.ready_to_import);
+        assert_eq!(preview_pass1.data.summary.pending_question_count, 1);
+        assert_eq!(preview_pass1.data.summary.invalid_rows, 1);
+
+        // Resolve naive timezone as UTC and re-preview -> sees in-file duplicate on line 3,
+        // missing fee on line 4, invalid row on line 5, and DEMO-A EU-100 is NOT a DB duplicate
+        // despite DEMO-B already holding EU-100.
+        let preview_pass2 = ipc::handle_v1_preview_csv_import(
+            state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "synthetic_eu_broker.csv".to_string(),
+                    content: unconfirmed_csv_with_error.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "custom-synth-eu-exec".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions {
+                    default_account_id: Some("DEMO-A".to_string()),
+                    timezone_override: Some("UTC".to_string()),
+                    ..Default::default()
+                },
+            },
+        )
+        .expect("preview pass 2");
+        assert!(!preview_pass2.data.ready_to_import);
+        assert_eq!(preview_pass2.data.summary.new_executions, 2);
+        assert_eq!(preview_pass2.data.summary.duplicate_in_file_executions, 1);
+        assert_eq!(
+            preview_pass2.data.summary.duplicate_in_database_executions,
+            0
+        );
+        assert_eq!(preview_pass2.data.summary.invalid_rows, 1);
+        assert_eq!(preview_pass2.data.rows[3].line_number, 5);
+
+        // Unconfirmed previews MUST NOT modify fills, trades, or batches.
+        let info_after_unconfirmed = ipc::handle_v1_get_journal_info(state)
+            .expect("info after unconfirmed preview")
+            .data;
+        assert_eq!(info_after_unconfirmed, info_before_import);
+        assert!(ipc::handle_v1_list_import_batches(state, Some(true))
+            .expect("batches after unconfirmed")
+            .data
+            .is_empty());
+
+        // 5. Preview clean synthetic CSV (removing invalid line 5) and confirm atomically.
+        let clean_csv = concat!(
+            "ExecRef;TradeDate;TradeTime;Sym;Action;Lots;FillPx;BrokerComm;ExchFee\n",
+            "EU-100;05.01.2026;14:30:00;SYN-IDX;BUY;2;4200,00;1,30;0,56\n",
+            "EU-100;05.01.2026;14:30:00;SYN-IDX;BUY;2;4200,00;1,30;0,56\n",
+            "EU-101;05.01.2026;14:35:00;SYN-IDX;SELL;2;4204,50;1,30;\n",
+        );
+        let ready_preview = ipc::handle_v1_preview_csv_import(
+            state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "synthetic_eu_broker_clean.csv".to_string(),
+                    content: clean_csv.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "custom-synth-eu-exec".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions {
+                    default_account_id: Some("DEMO-A".to_string()),
+                    timezone_override: Some("UTC".to_string()),
+                    ..Default::default()
+                },
+            },
+        )
+        .expect("ready preview");
+        assert!(ready_preview.data.ready_to_import);
+        assert_eq!(ready_preview.data.summary.new_executions, 2);
+        assert_eq!(ready_preview.data.summary.duplicate_in_file_executions, 1);
+
+        let expectation =
+            filljournal_storage::ImportConfirmationExpectation::from_preview(&ready_preview.data)
+                .expect("confirmation expectation");
+        let committed = ipc::handle_v1_confirm_csv_import(
+            state,
+            CsvImportConfirmRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "synthetic_eu_broker_clean.csv".to_string(),
+                    content: clean_csv.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "custom-synth-eu-exec".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions {
+                    default_account_id: Some("DEMO-A".to_string()),
+                    timezone_override: Some("UTC".to_string()),
+                    ..Default::default()
+                },
+                expectation,
+            },
+        )
+        .expect("confirm clean import");
+        assert_eq!(
+            committed.data.status,
+            filljournal_storage::ImportCommitStatus::Committed
+        );
+        assert_eq!(committed.data.imported_executions, 2);
+        assert_eq!(committed.data.duplicate_in_file_executions, 1);
+        let batch_id = committed
+            .data
+            .batch
+            .as_ref()
+            .expect("batch record")
+            .batch_id
+            .clone();
+
+        // 6. Verify imported trade appears in Trade Log and Trade Detail with exact TEXT decimals
+        // and missing-fee Unknown preservation, while DEMO-B remains untouched and separate.
+        let trade_log = ipc::handle_v1_query_trades(state, None).expect("query trades");
+        assert_eq!(trade_log.data.total_items, 2);
+        assert_eq!(trade_log.data.account_ids, vec!["DEMO-A", "DEMO-B"]);
+        let imported_entry = trade_log
+            .data
+            .items
+            .iter()
+            .find(|item| item.account_id == "DEMO-A")
+            .expect("DEMO-A imported trade in log");
+        assert_eq!(imported_entry.contract, "SYN-IDX");
+        assert_eq!(
+            imported_entry.realized_gross_pnl,
+            filljournal_calc::Decimal::new(45, 0)
+        );
+        assert_eq!(imported_entry.realized_fee, MonetaryAmount::Unknown);
+        assert_eq!(imported_entry.realized_net_pnl, MonetaryAmount::Unknown);
+
+        let detail =
+            ipc::handle_v1_get_trade_by_identity(state, imported_entry.trade_identity.clone())
+                .expect("trade detail for imported trade");
+        assert_eq!(detail.data.legs.len(), 2);
+        assert_eq!(detail.data.legs[0].fill_id, "EU-100");
+        assert_eq!(detail.data.legs[1].fill_id, "EU-101");
+        assert_eq!(detail.data.legs[1].fee, None);
+
+        // 7. Undo the import batch via Import History and verify DEMO-A trade disappears
+        // while DEMO-B's pre-existing manual trade remains intact.
+        let batches_before_undo =
+            ipc::handle_v1_list_import_batches(state, Some(false)).expect("list batches");
+        assert_eq!(batches_before_undo.data.len(), 1);
+        assert_eq!(batches_before_undo.data[0].batch_id, batch_id);
+
+        let undone =
+            ipc::handle_v1_undo_import_batch(state, batch_id.clone()).expect("undo imported batch");
+        assert_eq!(undone.data.removed_executions, 2);
+        assert_eq!(
+            undone.data.batch.status,
+            filljournal_storage::ImportBatchStatus::Undone
+        );
+        assert!(undone.data.batch.undone_at_utc.is_some());
+
+        let log_after_undo =
+            ipc::handle_v1_query_trades(state, None).expect("query trades after undo");
+        assert_eq!(log_after_undo.data.total_items, 1);
+        assert_eq!(log_after_undo.data.items[0].account_id, "DEMO-B");
+        assert_eq!(log_after_undo.data.items[0].opening_fill_id, "EU-100");
+
+        let info_after_undo = ipc::handle_v1_get_journal_info(state)
+            .expect("info after undo")
+            .data;
+        assert_eq!(info_after_undo, info_before_import);
+    }
+
+    #[test]
+    fn tauri_window_config_disables_native_drag_drop_for_html5_csv_drop() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("parse tauri.conf");
+        let windows = conf["app"]["windows"]
+            .as_array()
+            .expect("app.windows array in tauri.conf.json");
+        assert!(
+            !windows.is_empty(),
+            "tauri.conf.json must configure at least one desktop window"
+        );
+        for window in windows {
+            assert_eq!(
+                window.get("dragDropEnabled").and_then(|v| v.as_bool()),
+                Some(false),
+                "window must set dragDropEnabled=false so WebView2 delivers HTML5 drag-and-drop File objects without backend file-path IPC"
+            );
+        }
     }
 }

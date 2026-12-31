@@ -21,12 +21,14 @@ use crate::decimal::{
 use crate::error::ImportError;
 use crate::mapping::{
     validate_mapping_identifier, ColumnRef, CompletedTradeColumns, CompletedTradeCostAllocation,
-    CsvMappingProfile, DirectionValuesConfig, ExecutionColumns, RowMappingSpec, SideValuesConfig,
+    CsvFormatConfig, CsvMappingProfile, DirectionValuesConfig, ExecutionColumns, RowMappingSpec,
+    SideValuesConfig,
 };
 use crate::preview::{
-    AccountPreviewSummary, DuplicateStatus, ExecutionOrigin, ImportPreviewOptions,
-    ImportPreviewResult, ImportPreviewSummary, ImportQuestion, PreviewExecution, PreviewRow,
-    PreviewRowStatus, PreviewSimulation, RowIssue,
+    AccountPreviewSummary, CsvInspectOptions, CsvInspectResult, CsvSampleRow, DuplicateStatus,
+    ExecutionOrigin, ImportPreviewOptions, ImportPreviewResult, ImportPreviewSummary,
+    ImportQuestion, PreviewExecution, PreviewRow, PreviewRowStatus, PreviewSimulation, RowIssue,
+    DEFAULT_INSPECT_SAMPLE_ROWS, MAX_INSPECT_SAMPLE_ROWS,
 };
 use crate::{
     ImportInput, Importer, JournalLookup, DEFAULT_MAX_CSV_BYTES, MAX_CONFIGURABLE_CSV_BYTES,
@@ -830,11 +832,279 @@ fn decode_utf8_record(record: &ByteRecord, trim_fields: bool) -> Result<Vec<Stri
     Ok(out)
 }
 
+/// Inspects CSV headers and up to `max_sample_rows` data rows strictly in
+/// memory without touching the database.
+///
+/// Uses the exact same bounded size checks, BOM stripping, `LineIndex` line
+/// tracking, RFC 4180 quoting validation, and UTF-8 validation as
+/// [`CsvImporter::preview`].
+pub fn inspect_csv_source(
+    input: ImportInput<'_>,
+    options: &CsvInspectOptions,
+) -> Result<CsvInspectResult, ImportError> {
+    let max_file_bytes = resolve_size_limit(options.max_file_bytes)?;
+    let max_sample_rows = options
+        .max_sample_rows
+        .unwrap_or(DEFAULT_INSPECT_SAMPLE_ROWS);
+    if max_sample_rows == 0 || max_sample_rows > MAX_INSPECT_SAMPLE_ROWS {
+        return Err(ImportError::InvalidOption {
+            field: "maxSampleRows",
+            detail: format!(
+                "maxSampleRows ({max_sample_rows}) must be between 1 and {MAX_INSPECT_SAMPLE_ROWS}"
+            ),
+        });
+    }
+
+    let delim_byte = options.csv.delimiter_byte()?;
+    let quote_byte = options.csv.quote_byte()?;
+    if delim_byte == quote_byte {
+        return Err(ImportError::InvalidMapping {
+            field: "csv.quoteChar",
+            detail: "quoteChar must differ from delimiter".to_string(),
+        });
+    }
+    if let Some(prefix) = &options.csv.comment_prefix {
+        if prefix.is_empty() {
+            return Err(ImportError::InvalidMapping {
+                field: "csv.commentPrefix",
+                detail: "commentPrefix must be null or non-empty".to_string(),
+            });
+        }
+    }
+
+    let (source_label, raw_bytes, file_size_bytes) = read_bounded_input(input, max_file_bytes)?;
+    if file_size_bytes == 0 {
+        return Err(ImportError::EmptyInput);
+    }
+
+    let payload = raw_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(&raw_bytes);
+    let line_index = LineIndex::new(payload);
+
+    let mut reader = ReaderBuilder::new()
+        .delimiter(delim_byte)
+        .quote(quote_byte)
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(payload);
+
+    let mut byte_record = ByteRecord::new();
+    let mut skipped = 0usize;
+    while skipped < options.csv.skip_rows {
+        match reader.read_byte_record(&mut byte_record) {
+            Ok(true) => skipped += 1,
+            Ok(false) => break,
+            Err(err) => {
+                return Err(ImportError::CsvHeaderError {
+                    detail: format!("failed while skipping preamble row {}: {err}", skipped + 1),
+                });
+            }
+        }
+    }
+
+    let mut headers: Vec<String> = Vec::new();
+    let mut header_line_number: Option<u64> = None;
+
+    if options.csv.has_header {
+        loop {
+            match reader.read_byte_record(&mut byte_record) {
+                Ok(true) => {
+                    let line_number = line_index.record_line_number(byte_record.position());
+                    let raw_slice = line_index
+                        .raw_record_slice(byte_record.position(), reader.position().byte());
+                    let fields = decode_utf8_record(&byte_record, options.csv.trim_fields)
+                        .map_err(|detail| ImportError::CsvHeaderError {
+                            detail: format!("line {line_number}: {detail}"),
+                        })?;
+                    if should_skip_csv_record(&fields, &options.csv) {
+                        continue;
+                    }
+                    validate_rfc4180_record_quoting(raw_slice, delim_byte, quote_byte).map_err(
+                        |detail| ImportError::CsvHeaderError {
+                            detail: format!("line {line_number}: {detail}"),
+                        },
+                    )?;
+                    headers = fields;
+                    header_line_number = Some(line_number);
+                    break;
+                }
+                Ok(false) => {
+                    return Err(ImportError::CsvHeaderError {
+                        detail: "CSV file ended before header row was found".to_string(),
+                    });
+                }
+                Err(err) => {
+                    let line = line_index.record_line_number(err.position());
+                    return Err(ImportError::CsvHeaderError {
+                        detail: format!("malformed CSV header on line {line}: {err}"),
+                    });
+                }
+            }
+        }
+    }
+
+    let duplicate_headers = collect_duplicate_headers(&headers);
+
+    let mut sample_rows: Vec<CsvSampleRow> = Vec::new();
+    let mut sample_issues: Vec<RowIssue> = Vec::new();
+
+    while sample_rows.len() + sample_issues.len() < max_sample_rows {
+        match reader.read_byte_record(&mut byte_record) {
+            Ok(true) => {
+                let line_number = line_index.record_line_number(byte_record.position());
+                let raw_slice =
+                    line_index.raw_record_slice(byte_record.position(), reader.position().byte());
+                if let Err(detail) =
+                    validate_rfc4180_record_quoting(raw_slice, delim_byte, quote_byte)
+                {
+                    sample_issues.push(RowIssue {
+                        line_number,
+                        field: "row".to_string(),
+                        raw_value: None,
+                        message: detail,
+                    });
+                    continue;
+                }
+                match decode_utf8_record(&byte_record, options.csv.trim_fields) {
+                    Ok(fields) => {
+                        if should_skip_csv_record(&fields, &options.csv) {
+                            continue;
+                        }
+                        sample_rows.push(CsvSampleRow {
+                            line_number,
+                            values: fields,
+                        });
+                    }
+                    Err(detail) => {
+                        sample_issues.push(RowIssue {
+                            line_number,
+                            field: "row".to_string(),
+                            raw_value: None,
+                            message: detail,
+                        });
+                    }
+                }
+            }
+            Ok(false) => break,
+            Err(err) => {
+                let line_number = line_index.record_line_number(err.position());
+                sample_issues.push(RowIssue {
+                    line_number,
+                    field: "row".to_string(),
+                    raw_value: None,
+                    message: format!("CSV syntax error: {err}"),
+                });
+                break;
+            }
+        }
+    }
+
+    let column_count = if options.csv.has_header {
+        headers.len()
+    } else {
+        sample_rows
+            .iter()
+            .map(|r| r.values.len())
+            .max()
+            .unwrap_or(0)
+    };
+
+    let detected_delimiter_hint = if options.csv.has_header && headers.len() == 1 {
+        detect_delimiter_hint(&headers[0], delim_byte, quote_byte)
+    } else if !options.csv.has_header && column_count == 1 {
+        sample_rows
+            .first()
+            .and_then(|row| row.values.first())
+            .and_then(|cell| detect_delimiter_hint(cell, delim_byte, quote_byte))
+    } else {
+        None
+    };
+
+    Ok(CsvInspectResult {
+        source_label,
+        file_size_bytes,
+        max_file_bytes,
+        delimiter: options.csv.delimiter.clone(),
+        has_header: options.csv.has_header,
+        header_line_number,
+        headers,
+        duplicate_headers,
+        column_count,
+        sample_rows,
+        sample_issues,
+        detected_delimiter_hint,
+    })
+}
+
+fn collect_duplicate_headers(headers: &[String]) -> Vec<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for header in headers {
+        let key = header.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut duplicates = Vec::new();
+    for header in headers {
+        let trimmed = header.trim();
+        let key = trimmed.to_ascii_lowercase();
+        if counts.get(&key).copied().unwrap_or(0) > 1 && seen.insert(key) {
+            duplicates.push(trimmed.to_string());
+        }
+    }
+    duplicates
+}
+
+fn detect_delimiter_hint(
+    single_column_line: &str,
+    current_delim: u8,
+    quote_byte: u8,
+) -> Option<String> {
+    const CANDIDATES: [u8; 4] = *b";\t|,";
+    let mut best: Option<(u8, usize)> = None;
+    for candidate in CANDIDATES {
+        if candidate == current_delim || candidate == quote_byte {
+            continue;
+        }
+        let count = count_unquoted_byte(single_column_line.as_bytes(), candidate, quote_byte);
+        if count >= 2 && best.is_none_or(|(_, best_count)| count > best_count) {
+            best = Some((candidate, count));
+        }
+    }
+    best.map(|(byte, _)| char::from(byte).to_string())
+}
+
+fn count_unquoted_byte(raw: &[u8], needle: u8, quote_byte: u8) -> usize {
+    let mut in_quote = false;
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == quote_byte {
+            if in_quote && i + 1 < raw.len() && raw[i + 1] == quote_byte {
+                i += 2;
+                continue;
+            }
+            in_quote = !in_quote;
+        } else if !in_quote && b == needle {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
 fn should_skip_record(fields: &[String], config: &CsvMappingProfile) -> bool {
-    if config.csv.ignore_empty_rows && fields.iter().all(|f| f.trim().is_empty()) {
+    should_skip_csv_record(fields, &config.csv)
+}
+
+fn should_skip_csv_record(fields: &[String], csv: &CsvFormatConfig) -> bool {
+    if csv.ignore_empty_rows && fields.iter().all(|f| f.trim().is_empty()) {
         return true;
     }
-    if let Some(prefix) = config.csv.comment_prefix.as_deref() {
+    if let Some(prefix) = csv.comment_prefix.as_deref() {
         if let Some(first) = fields.first() {
             if first.trim_start().starts_with(prefix) {
                 return true;

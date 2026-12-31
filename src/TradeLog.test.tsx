@@ -962,6 +962,20 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
           data: SYNTHETIC_INSTRUMENTS,
         });
       }
+      if (cmd === "v1_list_import_mappings") {
+        return Promise.resolve({
+          apiVersion: IPC_API_VERSION,
+          schemaVersion: 3,
+          data: [],
+        });
+      }
+      if (cmd === "v1_list_import_batches") {
+        return Promise.resolve({
+          apiVersion: IPC_API_VERSION,
+          schemaVersion: 3,
+          data: [],
+        });
+      }
       if (cmd === "v1_query_trades") {
         return Promise.resolve({
           apiVersion: IPC_API_VERSION,

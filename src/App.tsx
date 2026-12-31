@@ -1,15 +1,24 @@
 import { ChangeEvent, useCallback, useEffect, useRef, useState } from "react";
 import { AccountManagementSection } from "./components/AccountManagementSection";
+import { CsvImportSection } from "./components/CsvImportSection";
+import { ImportHistorySection } from "./components/ImportHistorySection";
 import { InstrumentManagementSection } from "./components/InstrumentManagementSection";
 import { TradeDetailView } from "./components/TradeDetailView";
 import { TradeLogView, TradeLogViewProps } from "./components/TradeLogView";
+import {
+  createBuiltinStarterProfile,
+  parseMappingProfileJson,
+  stringifyMappingProfile,
+} from "./csvMapping";
 import {
   AccountRecord,
   AppStatus,
   CalculationOutput,
   CreateAccountInput,
   CreateInstrumentInput,
+  CsvFormatConfig,
   CsvImportPreviewRequest,
+  CsvInspectResult,
   DEFAULT_MAX_CSV_BYTES,
   DEFAULT_TRADE_LOG_PAGE_SIZE,
   DstResolutionChoice,
@@ -37,14 +46,13 @@ import {
   deleteTradeRisk,
   fetchAppStatus,
   formatCents,
-  formatDuplicateStatus,
-  formatExecutionOrigin,
   formatIpcError,
   formatMonetaryAmount,
   formatRMultiple,
   getJournalInfo,
   getTradeByIdentity,
   hasTauriRuntime,
+  inspectCsvSource,
   listAccounts,
   listImportBatches,
   listImportMappings,
@@ -195,8 +203,13 @@ export default function App() {
   const [csvRawBytesBase64, setCsvRawBytesBase64] = useState<string | null>(
     null,
   );
+  const [csvByteLength, setCsvByteLength] = useState<number | null>(null);
   const [csvHasInvalidUtf8, setCsvHasInvalidUtf8] = useState(false);
+  const [csvInspectResult, setCsvInspectResult] =
+    useState<CsvInspectResult | null>(null);
+  const [csvInspectLoading, setCsvInspectLoading] = useState(false);
   const [previewDefaultAccountId, setPreviewDefaultAccountId] = useState("");
+  const [previewDefaultContract, setPreviewDefaultContract] = useState("");
   const [timezoneOverride, setTimezoneOverride] = useState("");
   const [abbreviationResolutions, setAbbreviationResolutions] = useState<
     Record<string, string>
@@ -217,6 +230,7 @@ export default function App() {
   const [includeUndoneBatches, setIncludeUndoneBatches] = useState(false);
   const [undoingBatchId, setUndoingBatchId] = useState<string | null>(null);
   const previewRequestGenRef = useRef(0);
+  const inspectRequestGenRef = useRef(0);
   const csvLoadGenRef = useRef(0);
 
   tradeLogQueryRef.current = tradeLogQuery;
@@ -390,8 +404,37 @@ export default function App() {
     setInvalidatedTradeRisks(res.data.filter((risk) => risk.tradeId === null));
   }, []);
 
+  const invalidateInFlightInspect = useCallback(
+    (clearInspectResult: boolean) => {
+      inspectRequestGenRef.current += 1;
+      setCsvInspectLoading(false);
+      if (clearInspectResult) {
+        setCsvInspectResult(null);
+      }
+    },
+    [],
+  );
+
+  const applyInstrumentsList = useCallback(
+    (nextInstruments: InstrumentRecord[]) => {
+      setInstruments(nextInstruments);
+      setPreviewDefaultContract((current) => {
+        if (
+          current &&
+          !nextInstruments.some((inst) => inst.symbol === current)
+        ) {
+          invalidateInFlightPreview(true);
+          return "";
+        }
+        return current;
+      });
+    },
+    [invalidateInFlightPreview],
+  );
+
   // In the real Tauri desktop runtime, automatically load stored accounts,
-  // instruments, journal metadata, and the first page of the Trade Log on startup.
+  // instruments, import mappings, import history, journal metadata, and the
+  // first page of the Trade Log on startup.
   useEffect(() => {
     if (!hasTauriRuntime()) {
       return;
@@ -399,17 +442,37 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const [infoRes, accountsRes, instrumentsRes] = await Promise.all([
+        const [
+          infoRes,
+          accountsRes,
+          instrumentsRes,
+          mappingsRes,
+          batchesRes,
+        ] = await Promise.all([
           getJournalInfo(),
           listAccounts(false),
           listInstruments(),
+          listImportMappings(),
+          listImportBatches(false),
         ]);
         if (cancelled) {
           return;
         }
         setJournalInfo(infoRes.data);
         applyAccountsList(accountsRes.data);
-        setInstruments(instrumentsRes.data);
+        applyInstrumentsList(instrumentsRes.data);
+        setImportMappings(mappingsRes.data);
+        if (mappingsRes.data.length > 0) {
+          const defaultMapping =
+            mappingsRes.data.find(
+              (m) => m.mappingId === "generic-executions-iso",
+            ) ?? mappingsRes.data[0];
+          setSelectedMappingId(defaultMapping.mappingId);
+          setMappingJsonDraft((prev) =>
+            prev ? prev : defaultMapping.mappingJson,
+          );
+        }
+        setImportBatches(batchesRes.data);
       } catch (err) {
         if (!cancelled) {
           setError(formatIpcError(err));
@@ -422,7 +485,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [applyAccountsList, fetchTradeLog]);
+  }, [applyAccountsList, applyInstrumentsList, fetchTradeLog]);
 
   async function refreshJournal(
     showArchived = includeArchived,
@@ -567,7 +630,7 @@ export default function App() {
 
   async function refreshInstruments() {
     const res = await listInstruments();
-    setInstruments(res.data);
+    applyInstrumentsList(res.data);
   }
 
   async function handleLoadInstruments() {
@@ -626,7 +689,7 @@ export default function App() {
         listInstruments(),
         getJournalInfo(),
       ]);
-      setInstruments(instRes.data);
+      applyInstrumentsList(instRes.data);
       setJournalInfo(infoRes.data);
       return true;
     } catch (err) {
@@ -649,7 +712,7 @@ export default function App() {
         listInstruments(),
         getJournalInfo(),
       ]);
-      setInstruments(instRes.data);
+      applyInstrumentsList(instRes.data);
       setJournalInfo(infoRes.data);
       await refreshVisibleCalculationViews();
       return true;
@@ -674,6 +737,10 @@ export default function App() {
 
     try {
       await deleteInstrument(symbol);
+      if (previewDefaultContract === symbol) {
+        setPreviewDefaultContract("");
+        invalidateInFlightPreview(true);
+      }
       if (tradeLogQueryRef.current.instrument === symbol) {
         const nextQuery: TradeLogFilterState = {
           ...tradeLogQueryRef.current,
@@ -689,7 +756,7 @@ export default function App() {
         listInstruments(),
         getJournalInfo(),
       ]);
-      setInstruments(instRes.data);
+      applyInstrumentsList(instRes.data);
       setJournalInfo(infoRes.data);
     } catch (err) {
       setError(formatIpcError(err));
@@ -843,13 +910,118 @@ export default function App() {
     }
   }
 
-  function handleSelectMapping(mappingId: string) {
-    setSelectedMappingId(mappingId);
+  function mappingJsonForId(mappingId: string): string {
     const found = importMappings.find((m) => m.mappingId === mappingId);
     if (found) {
-      setMappingJsonDraft(found.mappingJson);
+      return found.mappingJson;
     }
+    return stringifyMappingProfile(createBuiltinStarterProfile(mappingId));
+  }
+
+  function activeMappingJsonOrStarter(): string {
+    if (mappingJsonDraft.trim()) {
+      return mappingJsonDraft;
+    }
+    return mappingJsonForId(selectedMappingId);
+  }
+
+  function activeCsvFormatConfig(): CsvFormatConfig {
+    const rawJson = useInlineMappingJson
+      ? activeMappingJsonOrStarter()
+      : mappingJsonForId(selectedMappingId);
+    const parsed = parseMappingProfileJson(rawJson).profile;
+    return (
+      parsed?.csv ?? createBuiltinStarterProfile(selectedMappingId).csv
+    );
+  }
+
+  function handleSelectMapping(mappingId: string) {
+    setSelectedMappingId(mappingId);
+    setMappingJsonDraft(mappingJsonForId(mappingId));
     resetPreviewAndAnswers();
+  }
+
+  function handleToggleInlineMapping(checked: boolean) {
+    if (checked && !mappingJsonDraft.trim()) {
+      setMappingJsonDraft(mappingJsonForId(selectedMappingId));
+    }
+    setUseInlineMappingJson(checked);
+    resetPreviewAndAnswers();
+  }
+
+  function handleUnmapAccountToUseTarget() {
+    const previewMapping = csvPreviewRequest?.mapping;
+    const baseJson =
+      previewMapping?.kind === "inlineJson"
+        ? previewMapping.mappingJson
+        : previewMapping?.kind === "byId"
+          ? mappingJsonForId(previewMapping.mappingId)
+          : useInlineMappingJson
+            ? activeMappingJsonOrStarter()
+            : mappingJsonForId(selectedMappingId);
+    const parsed = parseMappingProfileJson(baseJson).profile;
+    if (!parsed) {
+      setUseInlineMappingJson(true);
+      return;
+    }
+    const updated =
+      parsed.rowMode === "execution"
+        ? { ...parsed, columns: { ...parsed.columns, accountId: null } }
+        : { ...parsed, columns: { ...parsed.columns, accountId: null } };
+    setMappingJsonDraft(stringifyMappingProfile(updated));
+    setUseInlineMappingJson(true);
+    resetPreviewAndAnswers();
+  }
+
+  async function runInspectCsvSource(
+    source:
+      | { kind: "inlineText"; label: string; content: string }
+      | { kind: "inlineBytes"; label: string; bytesBase64: string },
+    csvFormat?: CsvFormatConfig,
+  ) {
+    const requestGen = ++inspectRequestGenRef.current;
+    setCsvInspectLoading(true);
+    setError(null);
+    try {
+      const response = await inspectCsvSource({
+        source,
+        options: {
+          csv: csvFormat ?? activeCsvFormatConfig(),
+          maxSampleRows: 5,
+        },
+      });
+      if (inspectRequestGenRef.current !== requestGen) {
+        return;
+      }
+      setCsvInspectResult(response.data);
+    } catch (err) {
+      if (inspectRequestGenRef.current !== requestGen) {
+        return;
+      }
+      setCsvInspectResult(null);
+      setError(formatIpcError(err));
+    } finally {
+      if (inspectRequestGenRef.current === requestGen) {
+        setCsvInspectLoading(false);
+      }
+    }
+  }
+
+  async function handleInspectCurrentCsv(csvFormat?: CsvFormatConfig) {
+    const label = csvLabel.trim() || "synthetic.csv";
+    const source =
+      csvRawBytesBase64 !== null
+        ? {
+            kind: "inlineBytes" as const,
+            label,
+            bytesBase64: csvRawBytesBase64,
+          }
+        : {
+            kind: "inlineText" as const,
+            label,
+            content: csvContent,
+          };
+    await runInspectCsvSource(source, csvFormat);
   }
 
   async function handleSaveCustomMapping() {
@@ -863,6 +1035,9 @@ export default function App() {
       setSelectedMappingId(saved.data.mappingId);
       setMappingJsonDraft(saved.data.mappingJson);
       setUseInlineMappingJson(false);
+      setImportNotice(
+        `Saved column mapping '${saved.data.name}' (${saved.data.mappingId}).`,
+      );
       resetPreviewAndAnswers();
     } catch (err) {
       setError(formatIpcError(err));
@@ -879,6 +1054,7 @@ export default function App() {
     try {
       await deleteImportMapping(mappingId);
       await refreshImportMappings();
+      setImportNotice(`Deleted saved column mapping '${mappingId}'.`);
       resetPreviewAndAnswers();
     } catch (err) {
       setError(formatIpcError(err));
@@ -887,18 +1063,22 @@ export default function App() {
     }
   }
 
-  async function handleCsvFileSelected(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    if (!file) {
-      return;
-    }
+  async function loadSelectedCsvFile(file: File) {
     const loadGen = ++csvLoadGenRef.current;
     setError(null);
+    setImportNotice(null);
     resetPreviewAndAnswers();
+    invalidateInFlightInspect(true);
     setCsvLabel(file.name);
     setCsvContent("");
     setCsvRawBytesBase64(null);
+    setCsvByteLength(null);
     setCsvHasInvalidUtf8(false);
+    if (file.size === 0) {
+      setCsvFileLoading(false);
+      setError("[EMPTY_INPUT] Selected CSV file is empty (0 bytes).");
+      return;
+    }
     if (file.size > DEFAULT_MAX_CSV_BYTES) {
       setCsvFileLoading(false);
       setError(
@@ -915,6 +1095,7 @@ export default function App() {
       const rawBase64 = bytesToBase64(bytes);
       setCsvLabel(file.name);
       setCsvRawBytesBase64(rawBase64);
+      setCsvByteLength(bytes.byteLength);
       try {
         const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
         setCsvContent(decoded);
@@ -926,6 +1107,12 @@ export default function App() {
         setCsvHasInvalidUtf8(true);
       }
       resetPreviewAndAnswers();
+      if (hasTauriRuntime()) {
+        void runInspectCsvSource(
+          { kind: "inlineBytes", label: file.name, bytesBase64: rawBase64 },
+          activeCsvFormatConfig(),
+        );
+      }
     } catch (err) {
       if (csvLoadGenRef.current !== loadGen) {
         return;
@@ -936,6 +1123,34 @@ export default function App() {
         setCsvFileLoading(false);
       }
     }
+  }
+
+  async function handleCsvFileSelected(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) {
+      return;
+    }
+    await loadSelectedCsvFile(file);
+  }
+
+  function handleClearCsv() {
+    csvLoadGenRef.current += 1;
+    setCsvFileLoading(false);
+    setCsvLabel("synthetic.csv");
+    setCsvContent("");
+    setCsvRawBytesBase64(null);
+    setCsvByteLength(null);
+    setCsvHasInvalidUtf8(false);
+    invalidateInFlightInspect(true);
+    resetPreviewAndAnswers();
+    setImportNotice(null);
+  }
+
+  function handleDiscardPreview() {
+    invalidateInFlightPreview(true);
+    setImportNotice(
+      "Import preview discarded. No changes were written to the database.",
+    );
   }
 
   async function handleRunCsvPreview(
@@ -985,6 +1200,9 @@ export default function App() {
         : { kind: "byId", mappingId: selectedMappingId },
       options: {
         defaultAccountId: previewDefaultAccountId || null,
+        ...(previewDefaultContract
+          ? { defaultContract: previewDefaultContract }
+          : {}),
         timezoneOverride: activeTz.trim() ? activeTz.trim() : null,
         abbreviationResolutions: sanitizedAbbrevs,
         dstResolutions: sanitizedDst,
@@ -1131,10 +1349,6 @@ export default function App() {
     }
   }
 
-  const selectedMappingRecord = importMappings.find(
-    (m) => m.mappingId === selectedMappingId,
-  );
-
   return (
     <main className="app-shell">
       <section className="card">
@@ -1200,8 +1414,21 @@ export default function App() {
         )}
 
         {importNotice && (
-          <div role="status" className="panel panel-success">
-            {importNotice}
+          <div role="status" className="panel panel-success notice-row">
+            <span>{importNotice}</span>
+            {importNotice.startsWith("Import confirmed:") && (
+              <a
+                href="#trade-log"
+                className="small-button notice-link"
+                onClick={() => {
+                  if (!tradeLogLoadedRef.current) {
+                    void fetchTradeLog(tradeLogQueryRef.current);
+                  }
+                }}
+              >
+                View Trade Log
+              </a>
+            )}
           </div>
         )}
 
@@ -1312,660 +1539,110 @@ export default function App() {
           }
         />
 
-        <section
-          id="csv-import"
-          aria-label="CSV import preview"
-          className="panel panel-section"
-        >
-          <div className="section-header">
-            <h2>CSV Import Preview (Read-Only)</h2>
-            <button
-              type="button"
-              className="small-button"
-              onClick={handleLoadImportMappings}
-              disabled={loading}
-            >
-              Load Mappings
-            </button>
-          </div>
-
-          <div className="preview-controls">
-            <label className="field-group">
-              <span>Declarative JSON Mapping</span>
-              <select
-                aria-label="Import Mapping"
-                value={selectedMappingId}
-                onChange={(event) => handleSelectMapping(event.target.value)}
-                disabled={useInlineMappingJson}
-              >
-                {importMappings.length === 0 ? (
-                  <>
-                    <option value="generic-executions-iso">
-                      generic-executions-iso
-                    </option>
-                    <option value="generic-executions-eu">
-                      generic-executions-eu
-                    </option>
-                    <option value="generic-completed-trades">
-                      generic-completed-trades
-                    </option>
-                  </>
-                ) : (
-                  importMappings.map((mapping) => (
-                    <option key={mapping.mappingId} value={mapping.mappingId}>
-                      {mapping.name} ({mapping.isBuiltIn ? "built-in" : "saved"})
-                    </option>
-                  ))
-                )}
-              </select>
-            </label>
-
-            <label className="field-group">
-              <span>Default Account (Optional)</span>
-              <select
-                aria-label="Preview Default Account"
-                value={previewDefaultAccountId}
-                onChange={(event) => {
-                  setPreviewDefaultAccountId(event.target.value);
-                  invalidateInFlightPreview(true);
-                }}
-              >
-                <option value="">Use CSV column</option>
-                {accounts.map((account) => (
-                  <option key={account.accountId} value={account.accountId}>
-                    {account.accountId}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label className="field-group">
-              <span>Load Synthetic CSV File</span>
-              <input
-                aria-label="CSV File"
-                type="file"
-                accept=".csv,text/csv"
-                onChange={handleCsvFileSelected}
-              />
-            </label>
-          </div>
-
-          <div className="mapping-toggle-row">
-            <label className="checkbox-label">
-              <input
-                type="checkbox"
-                checked={useInlineMappingJson}
-                onChange={(event) => {
-                  setUseInlineMappingJson(event.target.checked);
-                  resetPreviewAndAnswers();
-                }}
-              />
-              Edit / preview inline JSON mapping
-            </label>
-            {selectedMappingRecord && !selectedMappingRecord.isBuiltIn && (
-              <button
-                type="button"
-                className="small-button small-button-danger"
-                onClick={() =>
-                  handleDeleteCustomMapping(selectedMappingRecord.mappingId)
-                }
-                disabled={loading}
-              >
-                Delete Saved Mapping
-              </button>
-            )}
-          </div>
-
-          {useInlineMappingJson && (
-            <div className="editor-block">
-              <label className="field-group">
-                <span>Declarative JSON Column Mapping</span>
-                <textarea
-                  aria-label="Mapping JSON"
-                  rows={8}
-                  value={mappingJsonDraft}
-                  onChange={(event) => {
-                    setMappingJsonDraft(event.target.value);
-                    resetPreviewAndAnswers();
-                  }}
-                />
-              </label>
-              <div className="actions">
-                <button
-                  type="button"
-                  className="secondary-button"
-                  onClick={handleSaveCustomMapping}
-                  disabled={loading || !mappingJsonDraft.trim()}
-                >
-                  Save Mapping JSON
-                </button>
-              </div>
-            </div>
-          )}
-
-          <label className="field-group">
-            <span>CSV Content ({csvLabel})</span>
-            {csvHasInvalidUtf8 && (
-              <p className="warning-banner" role="status">
-                Selected file contains invalid UTF-8 bytes. Raw bytes are
-                preserved for Rust line-level encoding validation without
-                replacing characters.
-              </p>
-            )}
-            <textarea
-              aria-label="CSV Content"
-              rows={5}
-              placeholder="Paste synthetic CSV rows or select a local CSV file above..."
-              value={csvContent}
-              onChange={(event) => {
-                csvLoadGenRef.current += 1;
-                setCsvFileLoading(false);
-                setCsvRawBytesBase64(null);
-                setCsvHasInvalidUtf8(false);
-                setCsvContent(event.target.value);
-                resetPreviewAndAnswers();
-              }}
-            />
-          </label>
-
-          <div className="actions">
-            <button
-              type="button"
-              className="primary-button"
-              onClick={() => handleRunCsvPreview()}
-              disabled={
-                loading ||
-                previewLoading ||
-                confirmLoading ||
-                undoingBatchId !== null ||
-                csvFileLoading ||
-                (!csvContent && !csvRawBytesBase64)
+        <CsvImportSection
+          accounts={accounts}
+          instruments={instruments}
+          importMappings={importMappings}
+          selectedMappingId={selectedMappingId}
+          useInlineMappingJson={useInlineMappingJson}
+          mappingJsonDraft={mappingJsonDraft}
+          csvLabel={csvLabel}
+          csvContent={csvContent}
+          csvRawBytesBase64={csvRawBytesBase64}
+          csvByteLength={csvByteLength}
+          csvHasInvalidUtf8={csvHasInvalidUtf8}
+          csvInspectResult={csvInspectResult}
+          csvInspectLoading={csvInspectLoading}
+          previewDefaultAccountId={previewDefaultAccountId}
+          previewDefaultContract={previewDefaultContract}
+          timezoneOverride={timezoneOverride}
+          abbreviationResolutions={abbreviationResolutions}
+          dstResolutions={dstResolutions}
+          csvPreview={csvPreview}
+          loading={loading}
+          previewLoading={previewLoading}
+          confirmLoading={confirmLoading}
+          csvFileLoading={csvFileLoading}
+          undoingBatchId={undoingBatchId}
+          onLoadImportMappings={() => void handleLoadImportMappings()}
+          onSelectMapping={handleSelectMapping}
+          onToggleInlineMapping={handleToggleInlineMapping}
+          onMappingJsonChange={(nextJson) => {
+            setMappingJsonDraft(nextJson);
+            resetPreviewAndAnswers();
+          }}
+          onSaveCustomMapping={() => void handleSaveCustomMapping()}
+          onDeleteCustomMapping={(mappingId) =>
+            void handleDeleteCustomMapping(mappingId)
+          }
+          onSelectDefaultAccount={(accountId) => {
+            setPreviewDefaultAccountId(accountId);
+            invalidateInFlightPreview(true);
+          }}
+          onSelectDefaultContract={(contract) => {
+            setPreviewDefaultContract(contract);
+            invalidateInFlightPreview(true);
+          }}
+          onCsvFileChange={(event) => void handleCsvFileSelected(event)}
+          onCsvFileDropped={(file) => void loadSelectedCsvFile(file)}
+          onClearCsv={handleClearCsv}
+          onCsvContentChange={(content) => {
+            csvLoadGenRef.current += 1;
+            setCsvFileLoading(false);
+            setCsvRawBytesBase64(null);
+            setCsvByteLength(
+              content ? new TextEncoder().encode(content).byteLength : null,
+            );
+            setCsvHasInvalidUtf8(false);
+            setCsvContent(content);
+            invalidateInFlightInspect(true);
+            resetPreviewAndAnswers();
+          }}
+          onInspectCsv={(csvFormat) => void handleInspectCurrentCsv(csvFormat)}
+          onUnmapAccountToUseTarget={handleUnmapAccountToUseTarget}
+          onTimezoneOverrideChange={(value) => {
+            invalidateInFlightPreview(false);
+            setTimezoneOverride(value);
+          }}
+          onAbbreviationResolutionChange={(abbreviation, value) => {
+            invalidateInFlightPreview(false);
+            setAbbreviationResolutions((prev) => {
+              if (!value) {
+                const next = { ...prev };
+                delete next[abbreviation];
+                return next;
               }
-            >
-              {csvFileLoading
-                ? "Loading CSV..."
-                : previewLoading
-                  ? "Previewing..."
-                  : "Preview CSV Import"}
-            </button>
-            {csvPreview && (
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={handleConfirmCsvImport}
-                disabled={
-                  loading ||
-                  previewLoading ||
-                  confirmLoading ||
-                  undoingBatchId !== null ||
-                  csvFileLoading ||
-                  !csvPreview.readyToImport ||
-                  !csvPreview.databaseStateFingerprint ||
-                  !csvPreview.sourceSha256 ||
-                  !csvPreview.decisionFingerprint
-                }
-              >
-                {confirmLoading ? "Importing..." : "Confirm Import"}
-              </button>
-            )}
-          </div>
+              return { ...prev, [abbreviation]: value };
+            });
+          }}
+          onDstResolutionChange={(questionId, choice) => {
+            invalidateInFlightPreview(false);
+            setDstResolutions((prev) => {
+              if (!choice) {
+                const next = { ...prev };
+                delete next[questionId];
+                return next;
+              }
+              return { ...prev, [questionId]: choice };
+            });
+          }}
+          onRunPreview={() => void handleRunCsvPreview()}
+          onDiscardPreview={handleDiscardPreview}
+          onConfirmImport={() => void handleConfirmCsvImport()}
+        />
 
-          {csvPreview && (
-            <div className="preview-results">
-              <div className="summary-grid">
-                <div className="summary-card">
-                  <strong>Preview Status</strong>
-                  <div>
-                    {csvPreview.readyToImport
-                      ? "Ready to confirm (read-only preview)"
-                      : csvPreview.summary.newExecutions === 0 &&
-                          csvPreview.summary.invalidRows === 0 &&
-                          csvPreview.summary.pendingQuestionCount === 0
-                        ? "No new executions (already imported)"
-                        : "Action required"}
-                  </div>
-                  <div>
-                    Size: {csvPreview.fileSizeBytes} / {csvPreview.maxFileBytes}{" "}
-                    bytes
-                  </div>
-                </div>
-                <div className="summary-card">
-                  <strong>Rows</strong>
-                  <div>Total: {csvPreview.summary.totalDataRows}</div>
-                  <div>
-                    New: {csvPreview.summary.newRows} | Duplicate:{" "}
-                    {csvPreview.summary.duplicateRows} | Invalid:{" "}
-                    {csvPreview.summary.invalidRows}
-                  </div>
-                  <div>
-                    Needs input: {csvPreview.summary.needsUserInputRows}
-                  </div>
-                </div>
-                <div className="summary-card">
-                  <strong>Executions</strong>
-                  <div>New: {csvPreview.summary.newExecutions}</div>
-                  <div>
-                    DB duplicates:{" "}
-                    {csvPreview.summary.duplicateInDatabaseExecutions}
-                  </div>
-                  <div>
-                    In-file duplicates:{" "}
-                    {csvPreview.summary.duplicateInFileExecutions}
-                  </div>
-                </div>
-              </div>
-
-              {csvPreview.questions.length > 0 && (
-                <div
-                  role="region"
-                  aria-label="Timezone and DST questions"
-                  className="panel panel-warning"
-                >
-                  <h3>User Confirmation Required (Timezone / DST)</h3>
-                  {csvPreview.questions.map((question) => {
-                    if (question.kind === "missingTimezone") {
-                      const matchesPreset = question.suggestedTimezones.some(
-                        (cand) => cand.value === timezoneOverride,
-                      );
-                      return (
-                        <div key={question.questionId} className="question-item">
-                          <p>{question.prompt}</p>
-                          <p className="muted-line">
-                            Lines: {question.affectedLineNumbers.join(", ")}
-                          </p>
-                          <div className="timezone-answer-controls">
-                            <select
-                              aria-label="Missing timezone selection"
-                              value={matchesPreset ? timezoneOverride : ""}
-                              onChange={(event) => {
-                                invalidateInFlightPreview(false);
-                                setTimezoneOverride(event.target.value);
-                              }}
-                            >
-                              <option value="">
-                                {timezoneOverride && !matchesPreset
-                                  ? `Custom (${timezoneOverride})`
-                                  : "Select common IANA timezone..."}
-                              </option>
-                              {question.suggestedTimezones.map((cand) => (
-                                <option key={cand.value} value={cand.value}>
-                                  {cand.label}
-                                </option>
-                              ))}
-                            </select>
-                            <input
-                              type="text"
-                              aria-label="Custom timezone or UTC offset"
-                              placeholder="Or enter any IANA timezone / UTC offset (e.g. Asia/Kolkata or +05:30)"
-                              value={timezoneOverride}
-                              onChange={(event) => {
-                                invalidateInFlightPreview(false);
-                                setTimezoneOverride(event.target.value);
-                              }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    }
-                    if (question.kind === "ambiguousTimezoneAbbreviation") {
-                      const currentAbbrevVal =
-                        abbreviationResolutions[question.abbreviation] ?? "";
-                      const matchesCandidate = question.candidates.some(
-                        (cand) => cand.value === currentAbbrevVal,
-                      );
-                      return (
-                        <div key={question.questionId} className="question-item">
-                          <p>{question.prompt}</p>
-                          <p className="muted-line">
-                            Lines: {question.affectedLineNumbers.join(", ")}
-                          </p>
-                          <div className="timezone-answer-controls">
-                            <select
-                              aria-label={`Resolve timezone ${question.abbreviation}`}
-                              value={matchesCandidate ? currentAbbrevVal : ""}
-                              onChange={(event) => {
-                                invalidateInFlightPreview(false);
-                                const raw = event.target.value;
-                                setAbbreviationResolutions((prev) => {
-                                  if (!raw) {
-                                    const next = { ...prev };
-                                    delete next[question.abbreviation];
-                                    return next;
-                                  }
-                                  return {
-                                    ...prev,
-                                    [question.abbreviation]: raw,
-                                  };
-                                });
-                              }}
-                            >
-                              <option value="">
-                                {currentAbbrevVal && !matchesCandidate
-                                  ? `Custom (${currentAbbrevVal})`
-                                  : `Select timezone for ${question.abbreviation}...`}
-                              </option>
-                              {question.candidates.map((cand) => (
-                                <option key={cand.value} value={cand.value}>
-                                  {cand.label}
-                                </option>
-                              ))}
-                            </select>
-                            <input
-                              type="text"
-                              aria-label={`Custom timezone for ${question.abbreviation}`}
-                              placeholder="Or enter IANA timezone / UTC offset (e.g. Asia/Kolkata or +05:30)"
-                              value={currentAbbrevVal}
-                              onChange={(event) => {
-                                const raw = event.target.value;
-                                invalidateInFlightPreview(false);
-                                setAbbreviationResolutions((prev) => {
-                                  if (!raw) {
-                                    const next = { ...prev };
-                                    delete next[question.abbreviation];
-                                    return next;
-                                  }
-                                  return {
-                                    ...prev,
-                                    [question.abbreviation]: raw,
-                                  };
-                                });
-                              }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    }
-                    return (
-                      <div key={question.questionId} className="question-item">
-                        <p>{question.prompt}</p>
-                        <select
-                          aria-label={`Resolve DST line ${question.lineNumber}`}
-                          value={dstResolutions[question.questionId] ?? ""}
-                          onChange={(event) => {
-                            const raw = event.target.value;
-                            invalidateInFlightPreview(false);
-                            setDstResolutions((prev) => {
-                              if (!raw) {
-                                const next = { ...prev };
-                                delete next[question.questionId];
-                                return next;
-                              }
-                              return {
-                                ...prev,
-                                [question.questionId]:
-                                  raw as DstResolutionChoice,
-                              };
-                            });
-                          }}
-                        >
-                          <option value="">Select DST resolution...</option>
-                          {question.options.map((opt) => (
-                            <option key={opt.choice} value={opt.choice}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    );
-                  })}
-                  <div className="actions">
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      onClick={() => handleRunCsvPreview()}
-                      disabled={loading || previewLoading}
-                    >
-                      Apply Answers &amp; Re-Preview
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {csvPreview.accountSummaries.length > 0 && (
-                <div className="summary-grid">
-                  {csvPreview.accountSummaries.map((acc) => (
-                    <div key={acc.accountId} className="summary-card">
-                      <strong>
-                        {acc.accountId}{" "}
-                        {!acc.existsInDatabase && "(new account needed)"}
-                      </strong>
-                      <div>New executions: {acc.newExecutions}</div>
-                      <div>
-                        DB duplicates: {acc.duplicateInDatabaseExecutions}
-                      </div>
-                      <div>
-                        File duplicates: {acc.duplicateInFileExecutions}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {csvPreview.rows.some((row) => row.issues.length > 0) && (
-                <div className="preview-table-block">
-                  <h3>Invalid Rows</h3>
-                  <div className="table-scroll">
-                    <table className="trades-table">
-                      <thead>
-                        <tr>
-                          <th>Line</th>
-                          <th>Field</th>
-                          <th>Raw Value</th>
-                          <th>Error</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {csvPreview.rows.flatMap((row) =>
-                          row.issues.map((issue, idx) => (
-                            <tr key={`${row.lineNumber}-${issue.field}-${idx}`}>
-                              <td>Line {issue.lineNumber}</td>
-                              <td>{issue.field}</td>
-                              <td>{issue.rawValue ?? "—"}</td>
-                              <td>{issue.message}</td>
-                            </tr>
-                          )),
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-
-              {csvPreview.rows.some((row) => row.executions.length > 0) && (
-                <div className="preview-table-block">
-                  <h3>Preview Executions</h3>
-                  <div className="table-scroll">
-                    <table className="trades-table">
-                      <thead>
-                        <tr>
-                          <th>Line</th>
-                          <th>Origin</th>
-                          <th>Account</th>
-                          <th>Contract</th>
-                          <th>Fill ID</th>
-                          <th>UTC Timestamp</th>
-                          <th>Side</th>
-                          <th>Qty</th>
-                          <th>Price</th>
-                          <th>Fee</th>
-                          <th>Status</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {csvPreview.rows.flatMap((row) =>
-                          row.executions.map((exec) => (
-                            <tr
-                              key={`${exec.sourceLineNumber}-${exec.accountId}-${exec.contract}-${exec.fillId}-${exec.origin}`}
-                            >
-                              <td>Line {exec.sourceLineNumber}</td>
-                              <td>{formatExecutionOrigin(exec.origin)}</td>
-                              <td>{exec.accountId}</td>
-                              <td>{exec.contract}</td>
-                              <td>{exec.fillId}</td>
-                              <td>{exec.timestampUtc}</td>
-                              <td>{exec.side}</td>
-                              <td>{exec.quantity}</td>
-                              <td>{exec.price}</td>
-                              <td>{exec.fee ?? "Unknown"}</td>
-                              <td>
-                                {formatDuplicateStatus(exec.duplicateStatus)}
-                              </td>
-                            </tr>
-                          )),
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
-
-              {(csvPreview.summary.missingAccounts.length > 0 ||
-                csvPreview.summary.missingInstruments.length > 0) && (
-                <div role="status" className="panel panel-warning">
-                  <h3>Missing Prerequisites</h3>
-                  {csvPreview.summary.missingAccounts.length > 0 && (
-                    <p>
-                      Missing accounts:{" "}
-                      {csvPreview.summary.missingAccounts.join(", ")}
-                    </p>
-                  )}
-                  {csvPreview.summary.missingInstruments.length > 0 && (
-                    <p>
-                      Missing instruments:{" "}
-                      {csvPreview.summary.missingInstruments.join(", ")}
-                    </p>
-                  )}
-                </div>
-              )}
-
-              {csvPreview.simulation.state === "failed" && (
-                <div role="status" className="panel panel-warning">
-                  <h3>Simulation Blocked</h3>
-                  <p>{csvPreview.simulation.error}</p>
-                </div>
-              )}
-
-              {csvPreview.simulation.state === "calculated" && (
-                <div className="preview-table-block">
-                  <h3>Simulated Post-Import Impact (filljournal-calc)</h3>
-                  <div className="summary-grid">
-                    {csvPreview.simulation.output.accountCurrencySummaries.map(
-                      (simSummary) => (
-                        <div
-                          key={`${simSummary.accountId}:${simSummary.currency}`}
-                          className="summary-card"
-                        >
-                          <strong>
-                            {simSummary.accountId} ({simSummary.currency})
-                          </strong>
-                          <div>
-                            Gross: {simSummary.realizedGrossPnl}{" "}
-                            {simSummary.currency}
-                          </div>
-                          <div>
-                            Net:{" "}
-                            {formatMonetaryAmount(
-                              simSummary.realizedNetPnl,
-                              simSummary.currency,
-                            )}
-                          </div>
-                        </div>
-                      ),
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-
-        <section
-          id="import-batches"
-          aria-label="Import batches"
-          className="panel panel-section"
-        >
-          <div className="section-header">
-            <h2>Import Batches</h2>
-            <div className="item-actions">
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={includeUndoneBatches}
-                  onChange={(event) =>
-                    handleToggleShowUndoneBatches(event.target.checked)
-                  }
-                />
-                Show undone
-              </label>
-              <button
-                type="button"
-                className="small-button"
-                onClick={handleLoadImportBatches}
-                disabled={loading || confirmLoading || undoingBatchId !== null}
-              >
-                Load Batches
-              </button>
-            </div>
-          </div>
-
-          {importBatches.length === 0 ? (
-            <p className="empty-state">
-              No import batches loaded yet. Confirm a CSV preview or load
-              existing batches to inspect and undo imports.
-            </p>
-          ) : (
-            <ul className="account-list">
-              {importBatches.map((batch) => (
-                <li key={batch.batchId} className="account-item">
-                  <div>
-                    <strong>{batch.batchId}</strong> — {batch.sourceLabel}{" "}
-                    <span className="pill">{batch.mappingName}</span>{" "}
-                    <span
-                      className={
-                        batch.status === "undone" ? "pill pill-muted" : "pill"
-                      }
-                    >
-                      {batch.status}
-                    </span>
-                    <div className="muted-line">
-                      Imported: {batch.importedExecutions} execution(s) | DB
-                      duplicates: {batch.duplicateInDatabaseExecutions} | At:{" "}
-                      {batch.importedAtUtc}
-                      {batch.accounts.length > 0 && (
-                        <>
-                          {" "}
-                          | Accounts:{" "}
-                          {batch.accounts
-                            .map(
-                              (acc) =>
-                                `${acc.accountId} (${acc.importedExecutions})`,
-                            )
-                            .join(", ")}
-                        </>
-                      )}
-                    </div>
-                  </div>
-                  <div className="item-actions">
-                    {batch.status === "committed" && (
-                      <button
-                        type="button"
-                        className="small-button small-button-danger"
-                        onClick={() => handleUndoImportBatch(batch.batchId)}
-                        disabled={
-                          loading || confirmLoading || undoingBatchId !== null
-                        }
-                      >
-                        {undoingBatchId === batch.batchId
-                          ? "Undoing..."
-                          : "Undo Import"}
-                      </button>
-                    )}
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
+        <ImportHistorySection
+          batches={importBatches}
+          includeUndone={includeUndoneBatches}
+          loading={loading}
+          confirmLoading={confirmLoading}
+          undoingBatchId={undoingBatchId}
+          onToggleShowUndone={(checked) =>
+            void handleToggleShowUndoneBatches(checked)
+          }
+          onLoadBatches={() => void handleLoadImportBatches()}
+          onUndoBatch={(batchId) => void handleUndoImportBatch(batchId)}
+        />
 
         <section
           id="recalculated-trades"
