@@ -112,6 +112,7 @@ export function AccountManagementSection({
             type="checkbox"
             checked={includeArchived}
             onChange={(event) => onToggleShowArchived(event.target.checked)}
+            disabled={loading}
           />
           Show archived
         </label>

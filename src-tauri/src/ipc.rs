@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use filljournal_calc::{CalculationOutput, Position, Trade, TradeReport};
@@ -8,19 +9,41 @@ use filljournal_import::{
     MAX_CONFIGURABLE_CSV_BYTES,
 };
 use filljournal_storage::{
+    demo_status_from_open_demo_store, empty_demo_status, execute_demo_auxiliary_cleanup,
+    execute_demo_database_cleanup, inspect_inactive_demo_status, preflight_remove_demo_workspace,
+    remove_demo_workspace, resolve_demo_db_path, seed_demo_store, verify_demo_workspace_isolated,
     AccountRecord, BackupInspection, BackupRecord, BackupRestoreOptions, CreateAccountInput,
-    CreateInstrumentInput, CreateTagInput, CsvExportQuery, CsvExportResult, ImportBatchRecord,
-    ImportCommitResult, ImportConfirmationExpectation, InstrumentRecord, JournalInfo, JournalStore,
-    NewFillInput, RenameTagInput, RestoreBackupResult, SaveImportMappingInput, SetTradeNoteInput,
-    StorageError, StoredFill, StoredImportMapping, StoredTradeRisk, TagRecord, TradeAnnotations,
-    TradeIdentity, TradeLogPage, TradeLogQuery, TradeNoteRecord, TradeReportQuery, TradeRiskAnchor,
+    CreateInstrumentInput, CreateTagInput, CsvExportQuery, CsvExportResult, DemoModeStatus,
+    DemoModeTransitionResult, ImportBatchRecord, ImportCommitResult, ImportConfirmationExpectation,
+    InstrumentRecord, JournalInfo, JournalStore, NewFillInput, RemoveDemoDataResult,
+    RenameTagInput, RestoreBackupResult, SaveImportMappingInput, SetTradeNoteInput, StorageError,
+    StoredFill, StoredImportMapping, StoredTradeRisk, TagRecord, TradeAnnotations, TradeIdentity,
+    TradeLogPage, TradeLogQuery, TradeNoteRecord, TradeReportQuery, TradeRiskAnchor,
     TradeRiskInput, TradeTagMutationInput, UndoImportBatchResult, UpdateAccountInput,
-    UpdateInstrumentInput, DEFAULT_MAX_BACKUP_BYTES, MAX_CONFIGURABLE_BACKUP_BYTES,
+    UpdateInstrumentInput, WorkspaceMode, CURRENT_SCHEMA_VERSION, DEFAULT_DEMO_SEED,
+    DEFAULT_MAX_BACKUP_BYTES, MAX_CONFIGURABLE_BACKUP_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
 /// Active version of FillJournal's Tauri IPC command interface.
 pub const IPC_API_VERSION: u32 = 1;
+
+/// Starting workspace epoch assigned when [`JournalState`] opens the initial
+/// personal journal. Increases strictly on every journal switch.
+pub const INITIAL_WORKSPACE_EPOCH: u64 = 1;
+
+/// Stable non-path identifier for the user's personal journal workspace.
+pub const USER_WORKSPACE_ID: &str = "user";
+
+/// Stable non-path identifier for the isolated Demo Mode workspace.
+pub const DEMO_WORKSPACE_ID: &str = "demo";
+
+fn workspace_id_for_mode(mode: WorkspaceMode) -> &'static str {
+    match mode {
+        WorkspaceMode::User => USER_WORKSPACE_ID,
+        WorkspaceMode::Demo => DEMO_WORKSPACE_ID,
+    }
+}
 
 /// Versioned success envelope returned by all `v1_*` Tauri commands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +51,8 @@ pub const IPC_API_VERSION: u32 = 1;
 pub struct IpcResponse<T> {
     pub api_version: u32,
     pub schema_version: u32,
+    pub workspace_id: String,
+    pub workspace_epoch: u64,
     pub data: T,
 }
 
@@ -168,101 +193,582 @@ pub struct RestoreBackupRequest {
     pub options: BackupRestoreOptions,
 }
 
-/// Thread-safe Tauri-managed state holding the local SQLite [`JournalStore`].
+/// Optional parameters for `v1_enter_demo_mode` and `v1_reset_demo_mode`.
+///
+/// The renderer cannot pass filesystem paths; the backend derives the isolated
+/// demo database strictly inside the application's data directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnterDemoModeRequest {
+    #[serde(default)]
+    pub seed: Option<u64>,
+}
+
+struct JournalStateInner {
+    user_db_path: PathBuf,
+    demo_db_path: PathBuf,
+    active_mode: WorkspaceMode,
+    workspace_id: String,
+    workspace_epoch: u64,
+    demo_seed: u64,
+    store: Option<JournalStore>,
+}
+
+impl JournalStateInner {
+    fn active_store(&self) -> Result<&JournalStore, IpcError> {
+        self.store.as_ref().ok_or_else(|| IpcError {
+            api_version: IPC_API_VERSION,
+            code: "STORAGE_UNAVAILABLE".to_string(),
+            message: "active journal store handle is unavailable".to_string(),
+        })
+    }
+
+    fn active_store_mut(&mut self) -> Result<&mut JournalStore, IpcError> {
+        self.store.as_mut().ok_or_else(|| IpcError {
+            api_version: IPC_API_VERSION,
+            code: "STORAGE_UNAVAILABLE".to_string(),
+            message: "active journal store handle is unavailable".to_string(),
+        })
+    }
+
+    /// Rejects any writing IPC request whose expected epoch does not match the
+    /// currently active journal's epoch. Must be called under the same mutex
+    /// lock as the mutation so no workspace switch can interleave.
+    fn verify_workspace_epoch(&self, expected_epoch: u64) -> Result<(), IpcError> {
+        if expected_epoch != self.workspace_epoch {
+            return Err(IpcError {
+                api_version: IPC_API_VERSION,
+                code: "WORKSPACE_EPOCH_MISMATCH".to_string(),
+                message: format!(
+                    "active journal workspace changed (expected epoch {expected_epoch}, active epoch {}, active workspace '{}'); write rejected",
+                    self.workspace_epoch, self.workspace_id
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Atomically publishes a newly validated workspace store and advances the
+    /// workspace epoch under the active mutex lock.
+    fn publish_workspace(&mut self, mode: WorkspaceMode, demo_seed: u64, store: JournalStore) {
+        self.demo_seed = demo_seed;
+        self.active_mode = mode;
+        self.workspace_id = workspace_id_for_mode(mode).to_string();
+        self.workspace_epoch = self.workspace_epoch.saturating_add(1);
+        self.store = Some(store);
+    }
+
+    fn wrap_response<T>(&self, schema_version: u32, data: T) -> IpcResponse<T> {
+        IpcResponse {
+            api_version: IPC_API_VERSION,
+            schema_version,
+            workspace_id: self.workspace_id.clone(),
+            workspace_epoch: self.workspace_epoch,
+            data,
+        }
+    }
+
+    /// Best-effort reopen of the demo store after a failed demo mutation while
+    /// staying strictly on [`WorkspaceMode::Demo`]. Never falls back to the
+    /// user's personal journal so a failed demo transition can never redirect
+    /// demo writes into personal data.
+    fn try_reopen_demo_store_if_isolated(&mut self) {
+        if self.active_mode == WorkspaceMode::Demo
+            && self.store.is_none()
+            && self.demo_db_path.exists()
+            && verify_demo_workspace_isolated(&self.user_db_path).is_ok()
+        {
+            if let Ok(reopened) = JournalStore::open(&self.demo_db_path) {
+                if reopened.journal_info().is_ok() {
+                    self.store = Some(reopened);
+                }
+            }
+        }
+    }
+}
+
+/// Thread-safe Tauri-managed state holding the active local SQLite
+/// [`JournalStore`] and isolated demo workspace coordination.
 pub struct JournalState {
-    store: Mutex<JournalStore>,
+    inner: Mutex<JournalStateInner>,
 }
 
 impl JournalState {
     /// Opens or initializes a local SQLite journal at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let store = JournalStore::open(path)?;
+        let user_db_path = path.as_ref().to_path_buf();
+        let demo_db_path = resolve_demo_db_path(&user_db_path);
+        let store = JournalStore::open(&user_db_path)?;
         Ok(Self {
-            store: Mutex::new(store),
+            inner: Mutex::new(JournalStateInner {
+                user_db_path,
+                demo_db_path,
+                active_mode: WorkspaceMode::User,
+                workspace_id: USER_WORKSPACE_ID.to_string(),
+                workspace_epoch: INITIAL_WORKSPACE_EPOCH,
+                demo_seed: DEFAULT_DEMO_SEED,
+                store: Some(store),
+            }),
         })
     }
 
-    /// Executes an operation against the underlying [`JournalStore`] and wraps
-    /// the result in a versioned [`IpcResponse`].
-    pub fn with_store<T, F>(&self, op: F) -> Result<IpcResponse<T>, IpcError>
-    where
-        F: FnOnce(&mut JournalStore) -> Result<T, StorageError>,
-    {
-        let mut guard = self.store.lock().map_err(|_| IpcError {
+    /// Returns the identifier of the currently active workspace (`"user"` or `"demo"`).
+    pub fn active_workspace_id(&self) -> Result<String, IpcError> {
+        let guard = self.lock_inner()?;
+        Ok(guard.workspace_id.clone())
+    }
+
+    /// Returns the monotonically increasing epoch of the currently active workspace.
+    pub fn active_workspace_epoch(&self) -> Result<u64, IpcError> {
+        let guard = self.lock_inner()?;
+        Ok(guard.workspace_epoch)
+    }
+
+    fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, JournalStateInner>, IpcError> {
+        self.inner.lock().map_err(|_| IpcError {
             api_version: IPC_API_VERSION,
             code: "STORAGE_LOCK_POISONED".to_string(),
             message: "internal storage lock was poisoned".to_string(),
-        })?;
-        let data = op(&mut guard).map_err(IpcError::from)?;
-        let schema_version = guard.schema_version();
-        Ok(IpcResponse {
-            api_version: IPC_API_VERSION,
-            schema_version,
-            data,
         })
     }
 
+    /// Verifies `expected_workspace_epoch` and executes a mutating operation
+    /// against the underlying [`JournalStore`] under the exact same mutex lock,
+    /// wrapping the result in a versioned [`IpcResponse`].
+    pub fn with_store_for_epoch<T, F>(
+        &self,
+        expected_workspace_epoch: u64,
+        op: F,
+    ) -> Result<IpcResponse<T>, IpcError>
+    where
+        F: FnOnce(&mut JournalStore) -> Result<T, StorageError>,
+    {
+        let mut guard = self.lock_inner()?;
+        guard.verify_workspace_epoch(expected_workspace_epoch)?;
+        let store = guard.active_store_mut()?;
+        let data = op(store).map_err(IpcError::from)?;
+        let schema_version = store.schema_version();
+        Ok(guard.wrap_response(schema_version, data))
+    }
+
     /// Executes a read-only operation against an immutable [`JournalStore`]
-    /// reference and wraps the result in a versioned [`IpcResponse`].
+    /// reference and wraps the result in a versioned [`IpcResponse`] tagged
+    /// with the active workspace identifier and epoch under the same lock.
     pub fn with_store_readonly<T, F>(&self, op: F) -> Result<IpcResponse<T>, IpcError>
     where
         F: FnOnce(&JournalStore) -> Result<T, StorageError>,
     {
-        let guard = self.store.lock().map_err(|_| IpcError {
-            api_version: IPC_API_VERSION,
-            code: "STORAGE_LOCK_POISONED".to_string(),
-            message: "internal storage lock was poisoned".to_string(),
-        })?;
-        let schema_version = guard.schema_version();
-        let data = op(&guard).map_err(IpcError::from)?;
-        Ok(IpcResponse {
-            api_version: IPC_API_VERSION,
-            schema_version,
-            data,
-        })
+        let guard = self.lock_inner()?;
+        let store = guard.active_store()?;
+        let schema_version = store.schema_version();
+        let data = op(store).map_err(IpcError::from)?;
+        Ok(guard.wrap_response(schema_version, data))
     }
+}
+
+pub fn handle_v1_get_demo_status(
+    state: &JournalState,
+) -> Result<IpcResponse<DemoModeStatus>, IpcError> {
+    let guard = state.lock_inner()?;
+    match guard.active_mode {
+        WorkspaceMode::Demo => {
+            if let Some(active_store) = guard.store.as_ref() {
+                let schema_version = active_store.schema_version();
+                let status = demo_status_from_open_demo_store(
+                    active_store,
+                    WorkspaceMode::Demo,
+                    guard.demo_seed,
+                )
+                .map_err(IpcError::from)?;
+                Ok(guard.wrap_response(schema_version, status))
+            } else {
+                Ok(guard.wrap_response(
+                    CURRENT_SCHEMA_VERSION,
+                    empty_demo_status(WorkspaceMode::Demo, guard.demo_seed),
+                ))
+            }
+        }
+        WorkspaceMode::User => {
+            let active_store = guard.active_store()?;
+            let schema_version = active_store.schema_version();
+            let status = inspect_inactive_demo_status(&guard.user_db_path, guard.demo_seed)
+                .map_err(IpcError::from)?;
+            Ok(guard.wrap_response(schema_version, status))
+        }
+    }
+}
+
+pub fn handle_v1_enter_demo_mode(
+    state: &JournalState,
+    request: Option<EnterDemoModeRequest>,
+) -> Result<IpcResponse<DemoModeTransitionResult>, IpcError> {
+    let mut guard = state.lock_inner()?;
+    let requested_seed = request.and_then(|req| req.seed).unwrap_or(guard.demo_seed);
+
+    // Always verify strict filesystem isolation before opening or inspecting the
+    // demo database (rejects symlinks, directory aliases, junctions, and hard links
+    // pointing to the personal journal or personal backups).
+    verify_demo_workspace_isolated(&guard.user_db_path).map_err(IpcError::from)?;
+
+    if guard.active_mode == WorkspaceMode::Demo {
+        if let Some(active_store) = guard.store.as_ref() {
+            let schema_version = active_store.schema_version();
+            let status = demo_status_from_open_demo_store(
+                active_store,
+                WorkspaceMode::Demo,
+                guard.demo_seed,
+            )
+            .map_err(IpcError::from)?;
+            let journal_info = active_store.journal_info().map_err(IpcError::from)?;
+            return Ok(guard.wrap_response(
+                schema_version,
+                DemoModeTransitionResult {
+                    status,
+                    journal_info,
+                    seeded_fresh: false,
+                },
+            ));
+        }
+    }
+
+    let existed_non_empty = match fs::symlink_metadata(&guard.demo_db_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(IpcError::from(StorageError::Validation {
+                    field: "demo_database",
+                    detail: "demo database path must not be a symlink".to_string(),
+                }));
+            }
+            meta.is_file() && meta.len() > 0
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(IpcError::from(StorageError::Io(err))),
+    };
+
+    let mut demo_store = JournalStore::open(&guard.demo_db_path).map_err(IpcError::from)?;
+    // Re-verify isolation after opening/creating the demo database file so no
+    // alias or hard link can ever point to the personal journal.
+    if let Err(err) = verify_demo_workspace_isolated(&guard.user_db_path) {
+        drop(demo_store);
+        return Err(IpcError::from(err));
+    }
+
+    let initial_info = demo_store.journal_info().map_err(IpcError::from)?;
+    let mut seeded_fresh = false;
+
+    if !existed_non_empty
+        && initial_info.account_count == 0
+        && initial_info.instrument_count == 0
+        && initial_info.fill_count == 0
+    {
+        if let Err(err) = seed_demo_store(&mut demo_store, requested_seed) {
+            drop(demo_store);
+            let _ = remove_demo_workspace(&guard.user_db_path);
+            return Err(IpcError::from(err));
+        }
+        seeded_fresh = true;
+    }
+
+    let schema_version = demo_store.schema_version();
+    let status = demo_status_from_open_demo_store(&demo_store, WorkspaceMode::Demo, requested_seed)
+        .map_err(IpcError::from)?;
+    let journal_info = demo_store.journal_info().map_err(IpcError::from)?;
+
+    guard.publish_workspace(WorkspaceMode::Demo, status.demo_seed, demo_store);
+
+    Ok(guard.wrap_response(
+        schema_version,
+        DemoModeTransitionResult {
+            status,
+            journal_info,
+            seeded_fresh,
+        },
+    ))
+}
+
+pub fn handle_v1_exit_demo_mode(
+    state: &JournalState,
+) -> Result<IpcResponse<DemoModeTransitionResult>, IpcError> {
+    let mut guard = state.lock_inner()?;
+
+    if guard.active_mode == WorkspaceMode::User {
+        let active_store = guard.active_store()?;
+        let schema_version = active_store.schema_version();
+        let journal_info = active_store.journal_info().map_err(IpcError::from)?;
+        let status = inspect_inactive_demo_status(&guard.user_db_path, guard.demo_seed)
+            .map_err(IpcError::from)?;
+        return Ok(guard.wrap_response(
+            schema_version,
+            DemoModeTransitionResult {
+                status,
+                journal_info,
+                seeded_fresh: false,
+            },
+        ));
+    }
+
+    let demo_status = if let Some(active_demo) = guard.store.as_ref() {
+        demo_status_from_open_demo_store(active_demo, WorkspaceMode::User, guard.demo_seed)
+            .map_err(IpcError::from)?
+    } else {
+        inspect_inactive_demo_status(&guard.user_db_path, guard.demo_seed)
+            .unwrap_or_else(|_| empty_demo_status(WorkspaceMode::User, guard.demo_seed))
+    };
+    let user_store = JournalStore::open(&guard.user_db_path).map_err(IpcError::from)?;
+    let schema_version = user_store.schema_version();
+    let journal_info = user_store.journal_info().map_err(IpcError::from)?;
+
+    // Publish the workspace switch only after every fallible step (including
+    // opening and querying the personal store) has succeeded.
+    guard.publish_workspace(WorkspaceMode::User, demo_status.demo_seed, user_store);
+
+    Ok(guard.wrap_response(
+        schema_version,
+        DemoModeTransitionResult {
+            status: demo_status,
+            journal_info,
+            seeded_fresh: false,
+        },
+    ))
+}
+
+pub fn handle_v1_reset_demo_mode(
+    state: &JournalState,
+    request: Option<EnterDemoModeRequest>,
+) -> Result<IpcResponse<DemoModeTransitionResult>, IpcError> {
+    let mut guard = state.lock_inner()?;
+    let seed = request
+        .and_then(|req| req.seed)
+        .unwrap_or(DEFAULT_DEMO_SEED);
+
+    // Phase 1: Validate full isolation, symlinks, staging contents, and
+    // application_id BEFORE dropping any handle or deleting any file.
+    let cleanup_plan =
+        preflight_remove_demo_workspace(&guard.user_db_path).map_err(IpcError::from)?;
+
+    // Phase 2: Remove verified staging dirs and demo backups while the active
+    // store handle and main demo DB are still intact.
+    if let Some(plan) = &cleanup_plan {
+        execute_demo_auxiliary_cleanup(plan).map_err(IpcError::from)?;
+    }
+
+    // Phase 3: Release any open demo SQLite handle before unlinking the main
+    // demo database (required on Windows), then re-create and seed fresh demo data.
+    // On failure, never silently switch from Demo to the user's personal journal.
+    let was_demo = guard.active_mode == WorkspaceMode::Demo;
+    if was_demo {
+        guard.store = None;
+    }
+
+    if let Some(plan) = &cleanup_plan {
+        if let Err(err) = execute_demo_database_cleanup(plan) {
+            if was_demo {
+                guard.try_reopen_demo_store_if_isolated();
+            }
+            return Err(IpcError::from(err));
+        }
+    }
+
+    if let Err(err) = verify_demo_workspace_isolated(&guard.user_db_path) {
+        if was_demo {
+            guard.try_reopen_demo_store_if_isolated();
+        }
+        return Err(IpcError::from(err));
+    }
+
+    let mut demo_store = match JournalStore::open(&guard.demo_db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            if was_demo {
+                guard.try_reopen_demo_store_if_isolated();
+            }
+            return Err(IpcError::from(err));
+        }
+    };
+
+    if let Err(err) = verify_demo_workspace_isolated(&guard.user_db_path) {
+        drop(demo_store);
+        return Err(IpcError::from(err));
+    }
+
+    if let Err(err) = seed_demo_store(&mut demo_store, seed) {
+        drop(demo_store);
+        let _ = remove_demo_workspace(&guard.user_db_path);
+        return Err(IpcError::from(err));
+    }
+
+    let schema_version = demo_store.schema_version();
+    let status = match demo_status_from_open_demo_store(&demo_store, WorkspaceMode::Demo, seed) {
+        Ok(status) => status,
+        Err(err) => {
+            drop(demo_store);
+            return Err(IpcError::from(err));
+        }
+    };
+    let journal_info = match demo_store.journal_info() {
+        Ok(info) => info,
+        Err(err) => {
+            drop(demo_store);
+            return Err(IpcError::from(err));
+        }
+    };
+
+    guard.publish_workspace(WorkspaceMode::Demo, status.demo_seed, demo_store);
+
+    Ok(guard.wrap_response(
+        schema_version,
+        DemoModeTransitionResult {
+            status,
+            journal_info,
+            seeded_fresh: true,
+        },
+    ))
+}
+
+pub fn handle_v1_remove_demo_data(
+    state: &JournalState,
+) -> Result<IpcResponse<RemoveDemoDataResult>, IpcError> {
+    let mut guard = state.lock_inner()?;
+
+    // Phase 1: Validate full isolation, symlinks, staging contents, and
+    // application_id BEFORE dropping the demo handle, switching workspaces,
+    // or deleting any file.
+    let cleanup_plan =
+        preflight_remove_demo_workspace(&guard.user_db_path).map_err(IpcError::from)?;
+
+    let was_demo = guard.active_mode == WorkspaceMode::Demo;
+
+    // Phase 1b: Open and validate the target personal store (including reading
+    // journal_info) BEFORE deleting any demo files or mutating workspace state.
+    // If the personal store cannot be opened or queried (for example, missing
+    // schema tables), abort immediately so the backend stays cleanly on the
+    // previous workspace and no demo data is lost.
+    let prepared_user_store = if was_demo {
+        let user_store = JournalStore::open(&guard.user_db_path).map_err(IpcError::from)?;
+        let _ = user_store.journal_info().map_err(IpcError::from)?;
+        Some(user_store)
+    } else {
+        let active_store = guard.active_store()?;
+        let _ = active_store.journal_info().map_err(IpcError::from)?;
+        None
+    };
+
+    // Phase 2: Remove verified staging dirs and demo backups while the active
+    // store handle and main demo DB are still intact.
+    let removed_demo_backups = if let Some(plan) = &cleanup_plan {
+        execute_demo_auxiliary_cleanup(plan).map_err(IpcError::from)?
+    } else {
+        0
+    };
+
+    // Phase 3: Drop demo handle only after preflight, target validation, and
+    // auxiliary cleanup succeeded, then unlink the demo database.
+    if was_demo {
+        guard.store = None;
+    }
+
+    let removed_demo_database = if let Some(plan) = &cleanup_plan {
+        match execute_demo_database_cleanup(plan) {
+            Ok(removed) => removed,
+            Err(err) => {
+                drop(prepared_user_store);
+                if was_demo {
+                    guard.try_reopen_demo_store_if_isolated();
+                }
+                return Err(IpcError::from(err));
+            }
+        }
+    } else {
+        false
+    };
+
+    // Phase 4: Complete every remaining fallible step (reading the final
+    // journal_info snapshot) BEFORE publishing the new active workspace. If
+    // this fails while leaving Demo Mode, guard.store stays None and
+    // guard.active_mode stays Demo (fail closed: STORAGE_UNAVAILABLE) so
+    // subsequent writes can never silently reach the personal journal.
+    let (schema_version, journal_info) = if let Some(user_store) = prepared_user_store.as_ref() {
+        let schema_version = user_store.schema_version();
+        let journal_info = user_store.journal_info().map_err(IpcError::from)?;
+        (schema_version, journal_info)
+    } else {
+        let active_store = guard.active_store()?;
+        let schema_version = active_store.schema_version();
+        let journal_info = active_store.journal_info().map_err(IpcError::from)?;
+        (schema_version, journal_info)
+    };
+
+    // Phase 5: Infallible workspace publication. Zero fallible calls may occur
+    // after mutating guard.store, guard.active_mode, or guard.demo_seed.
+    if let Some(user_store) = prepared_user_store {
+        guard.publish_workspace(WorkspaceMode::User, DEFAULT_DEMO_SEED, user_store);
+    } else {
+        guard.demo_seed = DEFAULT_DEMO_SEED;
+    }
+    let status = empty_demo_status(WorkspaceMode::User, DEFAULT_DEMO_SEED);
+
+    Ok(guard.wrap_response(
+        schema_version,
+        RemoveDemoDataResult {
+            status,
+            journal_info,
+            removed_demo_database,
+            removed_demo_backups,
+            switched_to_user_journal: was_demo,
+        },
+    ))
 }
 
 pub fn handle_v1_get_journal_info(
     state: &JournalState,
 ) -> Result<IpcResponse<JournalInfo>, IpcError> {
-    state.with_store(|store| store.journal_info())
+    state.with_store_readonly(|store| store.journal_info())
 }
 
 pub fn handle_v1_list_accounts(
     state: &JournalState,
     include_archived: Option<bool>,
 ) -> Result<IpcResponse<Vec<AccountRecord>>, IpcError> {
-    state.with_store(|store| store.list_accounts(include_archived.unwrap_or(false)))
+    state.with_store_readonly(|store| store.list_accounts(include_archived.unwrap_or(false)))
 }
 
 pub fn handle_v1_create_account(
     state: &JournalState,
     input: CreateAccountInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<AccountRecord>, IpcError> {
-    state.with_store(|store| store.create_account(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.create_account(&input)
+    })
 }
 
 pub fn handle_v1_update_account(
     state: &JournalState,
     input: UpdateAccountInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<AccountRecord>, IpcError> {
-    state.with_store(|store| store.update_account(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.update_account(&input)
+    })
 }
 
 pub fn handle_v1_set_account_archived(
     state: &JournalState,
     account_id: String,
     archived: bool,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<AccountRecord>, IpcError> {
-    state.with_store(|store| store.set_account_archived(&account_id, archived))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.set_account_archived(&account_id, archived)
+    })
 }
 
 pub fn handle_v1_delete_account(
     state: &JournalState,
     account_id: String,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    state.with_store(|store| {
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
         let deleted = store.delete_account(&account_id)?;
         Ok(DeleteResult { deleted })
     })
@@ -271,28 +777,35 @@ pub fn handle_v1_delete_account(
 pub fn handle_v1_list_instruments(
     state: &JournalState,
 ) -> Result<IpcResponse<Vec<InstrumentRecord>>, IpcError> {
-    state.with_store(|store| store.list_instruments())
+    state.with_store_readonly(|store| store.list_instruments())
 }
 
 pub fn handle_v1_create_instrument(
     state: &JournalState,
     input: CreateInstrumentInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<InstrumentRecord>, IpcError> {
-    state.with_store(|store| store.create_instrument(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.create_instrument(&input)
+    })
 }
 
 pub fn handle_v1_update_instrument(
     state: &JournalState,
     input: UpdateInstrumentInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<InstrumentRecord>, IpcError> {
-    state.with_store(|store| store.update_instrument(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.update_instrument(&input)
+    })
 }
 
 pub fn handle_v1_delete_instrument(
     state: &JournalState,
     symbol: String,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    state.with_store(|store| {
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
         let deleted = store.delete_instrument(&symbol)?;
         Ok(DeleteResult { deleted })
     })
@@ -303,28 +816,33 @@ pub fn handle_v1_list_fills(
     account_id: Option<String>,
     contract: Option<String>,
 ) -> Result<IpcResponse<Vec<StoredFill>>, IpcError> {
-    state.with_store(|store| store.list_fills(account_id.as_deref(), contract.as_deref()))
+    state.with_store_readonly(|store| store.list_fills(account_id.as_deref(), contract.as_deref()))
 }
 
 pub fn handle_v1_record_fill(
     state: &JournalState,
     input: NewFillInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<StoredFill>, IpcError> {
-    state.with_store(|store| store.insert_fill(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| store.insert_fill(&input))
 }
 
 pub fn handle_v1_record_fills(
     state: &JournalState,
     inputs: Vec<NewFillInput>,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<Vec<StoredFill>>, IpcError> {
-    state.with_store(|store| store.insert_fills(&inputs))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.insert_fills(&inputs)
+    })
 }
 
 pub fn handle_v1_delete_fill(
     state: &JournalState,
     fill_row_id: i64,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    state.with_store(|store| {
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
         let deleted = store.delete_fill(fill_row_id)?;
         Ok(DeleteResult { deleted })
     })
@@ -334,21 +852,25 @@ pub fn handle_v1_list_trade_risks(
     state: &JournalState,
     account_id: Option<String>,
 ) -> Result<IpcResponse<Vec<StoredTradeRisk>>, IpcError> {
-    state.with_store(|store| store.list_trade_risks(account_id.as_deref()))
+    state.with_store_readonly(|store| store.list_trade_risks(account_id.as_deref()))
 }
 
 pub fn handle_v1_set_trade_risk(
     state: &JournalState,
     input: TradeRiskInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<StoredTradeRisk>, IpcError> {
-    state.with_store(|store| store.upsert_trade_risk(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.upsert_trade_risk(&input)
+    })
 }
 
 pub fn handle_v1_delete_trade_risk(
     state: &JournalState,
     expected_identity: TradeIdentity,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    state.with_store(|store| {
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
         let deleted = store.delete_trade_risk(&expected_identity)?;
         Ok(DeleteResult { deleted })
     })
@@ -357,8 +879,9 @@ pub fn handle_v1_delete_trade_risk(
 pub fn handle_v1_delete_invalidated_trade_risk(
     state: &JournalState,
     expected_identity: TradeIdentity,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    state.with_store(|store| {
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
         let deleted = store.delete_invalidated_trade_risk(&expected_identity)?;
         Ok(DeleteResult { deleted })
     })
@@ -367,10 +890,13 @@ pub fn handle_v1_delete_invalidated_trade_risk(
 pub fn handle_v1_recalculate_trades(
     state: &JournalState,
     account_id: Option<String>,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<CalculationOutput>, IpcError> {
-    state.with_store(|store| match account_id.as_deref() {
-        Some(id) => store.recalculate_account(id),
-        None => store.recalculate_all(),
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        match account_id.as_deref() {
+            Some(id) => store.recalculate_account(id),
+            None => store.recalculate_all(),
+        }
     })
 }
 
@@ -378,7 +904,7 @@ pub fn handle_v1_list_trades(
     state: &JournalState,
     account_id: Option<String>,
 ) -> Result<IpcResponse<Vec<Trade>>, IpcError> {
-    state.with_store(|store| store.list_trades(account_id.as_deref()))
+    state.with_store_readonly(|store| store.list_trades(account_id.as_deref()))
 }
 
 pub fn handle_v1_query_trades(
@@ -451,7 +977,7 @@ pub fn handle_v1_list_positions(
     state: &JournalState,
     account_id: Option<String>,
 ) -> Result<IpcResponse<Vec<Position>>, IpcError> {
-    state.with_store(|store| store.list_positions(account_id.as_deref()))
+    state.with_store_readonly(|store| store.list_positions(account_id.as_deref()))
 }
 
 pub fn handle_v1_list_import_mappings(
@@ -463,15 +989,19 @@ pub fn handle_v1_list_import_mappings(
 pub fn handle_v1_save_import_mapping(
     state: &JournalState,
     input: SaveImportMappingInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<StoredImportMapping>, IpcError> {
-    state.with_store(|store| store.save_import_mapping(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.save_import_mapping(&input)
+    })
 }
 
 pub fn handle_v1_delete_import_mapping(
     state: &JournalState,
     mapping_id: String,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    state.with_store(|store| {
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
         let deleted = store.delete_import_mapping(&mapping_id)?;
         Ok(DeleteResult { deleted })
     })
@@ -554,10 +1084,11 @@ pub fn handle_v1_preview_csv_import(
 pub fn handle_v1_confirm_csv_import(
     state: &JournalState,
     request: CsvImportConfirmRequest,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<ImportCommitResult>, IpcError> {
     let owned_bytes = decode_source_bytes(&request.source, request.options.max_file_bytes)?;
 
-    state.with_store(|store| {
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
         let input = match &request.source {
             CsvPreviewSource::InlineText { label, content } => ImportInput::Bytes {
                 label: label.as_str(),
@@ -594,8 +1125,11 @@ pub fn handle_v1_list_import_batches(
 pub fn handle_v1_undo_import_batch(
     state: &JournalState,
     batch_id: String,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<UndoImportBatchResult>, IpcError> {
-    state.with_store(|store| store.undo_import_batch(&batch_id))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.undo_import_batch(&batch_id)
+    })
 }
 
 pub fn handle_v1_list_tags(state: &JournalState) -> Result<IpcResponse<Vec<TagRecord>>, IpcError> {
@@ -605,22 +1139,25 @@ pub fn handle_v1_list_tags(state: &JournalState) -> Result<IpcResponse<Vec<TagRe
 pub fn handle_v1_create_tag(
     state: &JournalState,
     input: CreateTagInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<TagRecord>, IpcError> {
-    state.with_store(|store| store.create_tag(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| store.create_tag(&input))
 }
 
 pub fn handle_v1_rename_tag(
     state: &JournalState,
     input: RenameTagInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<TagRecord>, IpcError> {
-    state.with_store(|store| store.rename_tag(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| store.rename_tag(&input))
 }
 
 pub fn handle_v1_delete_tag(
     state: &JournalState,
     tag_id: i64,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    state.with_store(|store| {
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
         let deleted = store.delete_tag(tag_id)?;
         Ok(DeleteResult { deleted })
     })
@@ -648,29 +1185,39 @@ pub fn handle_v1_get_trade_annotations(
 pub fn handle_v1_attach_trade_tag(
     state: &JournalState,
     input: TradeTagMutationInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<TradeAnnotations>, IpcError> {
-    state.with_store(|store| store.attach_trade_tag(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.attach_trade_tag(&input)
+    })
 }
 
 pub fn handle_v1_detach_trade_tag(
     state: &JournalState,
     input: TradeTagMutationInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<TradeAnnotations>, IpcError> {
-    state.with_store(|store| store.detach_trade_tag(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.detach_trade_tag(&input)
+    })
 }
 
 pub fn handle_v1_set_trade_note(
     state: &JournalState,
     input: SetTradeNoteInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<TradeNoteRecord>, IpcError> {
-    state.with_store(|store| store.set_trade_note(&input))
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
+        store.set_trade_note(&input)
+    })
 }
 
 pub fn handle_v1_delete_trade_note(
     state: &JournalState,
     expected_identity: TradeIdentity,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    state.with_store(|store| {
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
         let deleted = store.delete_trade_note(&expected_identity)?;
         Ok(DeleteResult { deleted })
     })
@@ -685,9 +1232,10 @@ pub fn handle_v1_list_backups(
 pub fn handle_v1_create_backup(
     state: &JournalState,
     request: Option<CreateBackupRequest>,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<BackupDownloadPayload>, IpcError> {
     let include_bytes = request.map(|req| req.include_bytes).unwrap_or(false);
-    state.with_store_readonly(|store| {
+    state.with_store_for_epoch(expected_workspace_epoch, |store| {
         if include_bytes {
             let artifact = store.create_managed_backup_with_bytes(None)?;
             Ok(BackupDownloadPayload {
@@ -761,9 +1309,10 @@ pub fn handle_v1_inspect_backup(
 pub fn handle_v1_restore_backup(
     state: &JournalState,
     request: RestoreBackupRequest,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<RestoreBackupResult>, IpcError> {
     let owned_bytes = decode_backup_source_bytes(&request.source, request.options.max_file_bytes)?;
-    state.with_store(|store| match &request.source {
+    state.with_store_for_epoch(expected_workspace_epoch, |store| match &request.source {
         BackupSource::InlineBytes { label, .. } => store.restore_from_bytes(
             label,
             owned_bytes.as_deref().unwrap_or(&[]),

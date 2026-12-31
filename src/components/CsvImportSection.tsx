@@ -47,6 +47,7 @@ export interface CsvImportSectionProps {
   dstResolutions: Record<string, DstResolutionChoice>;
   csvPreview: ImportPreviewResult | null;
   loading: boolean;
+  workspaceSwitching?: boolean;
   previewLoading: boolean;
   confirmLoading: boolean;
   csvFileLoading: boolean;
@@ -118,6 +119,7 @@ export function CsvImportSection({
   dstResolutions,
   csvPreview,
   loading,
+  workspaceSwitching = false,
   previewLoading,
   confirmLoading,
   csvFileLoading,
@@ -173,9 +175,9 @@ export function CsvImportSection({
     };
   }, []);
 
-  const busy =
-    loading || previewLoading || confirmLoading || undoingBatchId !== null;
-  const mutating = confirmLoading || undoingBatchId !== null;
+  const mutating =
+    confirmLoading || undoingBatchId !== null || workspaceSwitching;
+  const busy = loading || previewLoading || mutating;
   const hasCsvSource = Boolean(csvContent || csvRawBytesBase64);
   const selectedMappingRecord = importMappings.find(
     (m) => m.mappingId === selectedMappingId,
@@ -424,7 +426,7 @@ export function CsvImportSection({
               type="file"
               accept=".csv,text/csv"
               onChange={onCsvFileChange}
-              disabled={confirmLoading || undoingBatchId !== null}
+              disabled={mutating}
             />
           </label>
           <div className="item-actions">

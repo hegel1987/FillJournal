@@ -17,6 +17,7 @@
 //!   recalculations delegate strictly to [`filljournal_calc`].
 
 mod backup;
+mod demo;
 mod error;
 mod export;
 mod migrations;
@@ -28,6 +29,14 @@ pub use backup::{
     BackupReason, BackupRecord, BackupRestoreOptions, RestoreBackupResult,
     DEFAULT_MAX_BACKUP_BYTES, MANAGED_BACKUPS_DIR_NAME, MAX_CONFIGURABLE_BACKUP_BYTES,
     SQLITE_HEADER_MAGIC,
+};
+pub use demo::{
+    build_demo_import_csv, demo_status_from_open_demo_store, detect_demo_seed, empty_demo_status,
+    execute_demo_auxiliary_cleanup, execute_demo_database_cleanup, inspect_inactive_demo_status,
+    preflight_remove_demo_workspace, remove_demo_workspace, resolve_demo_db_path, resolve_demo_dir,
+    seed_demo_store, verify_demo_workspace_isolated, DemoModeStatus, DemoModeTransitionResult,
+    RemoveDemoDataResult, VerifiedDemoCleanupPlan, WorkspaceMode, DEFAULT_DEMO_SEED,
+    DEMO_DB_FILENAME, DEMO_WORKSPACE_DIR_NAME,
 };
 pub use error::StorageError;
 pub use export::{

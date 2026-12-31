@@ -194,7 +194,10 @@ describe("App", () => {
         });
       }
       if (cmd === "v1_recalculate_trades") {
-        expect(args).toEqual({ accountId: "DEMO-A" });
+        expect(args).toEqual({
+          accountId: "DEMO-A",
+          expectedWorkspaceEpoch: 1,
+        });
         return Promise.resolve({
           apiVersion: IPC_API_VERSION,
           schemaVersion: 1,
@@ -278,6 +281,7 @@ describe("App", () => {
           baseCurrency: "USD",
           broker: null,
         },
+        expectedWorkspaceEpoch: 1,
       });
     });
 
@@ -300,6 +304,7 @@ describe("App", () => {
       expect(invokeMock).toHaveBeenCalledWith("v1_set_account_archived", {
         accountId: "DEMO-A",
         archived: true,
+        expectedWorkspaceEpoch: 1,
       });
     });
 
@@ -308,6 +313,7 @@ describe("App", () => {
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("v1_delete_account", {
         accountId: "DEMO-A",
+        expectedWorkspaceEpoch: 1,
       });
     });
   });
@@ -462,6 +468,7 @@ describe("App", () => {
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("v1_recalculate_trades", {
         accountId: null,
+        expectedWorkspaceEpoch: 1,
       });
     });
 
@@ -483,6 +490,7 @@ describe("App", () => {
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("v1_recalculate_trades", {
         accountId: null,
+        expectedWorkspaceEpoch: 1,
       });
     });
   });
@@ -535,6 +543,7 @@ describe("IPC sequence validation", () => {
     expect(res.data.sequence).toBe(MAX_SAFE_SEQUENCE);
     expect(invokeMock).toHaveBeenCalledWith("v1_record_fill", {
       input: { ...baseFill, sequence: MAX_SAFE_SEQUENCE },
+      expectedWorkspaceEpoch: 1,
     });
   });
 
@@ -565,6 +574,7 @@ describe("IPC sequence validation", () => {
     await setTradeRisk({ expectedIdentity, initialRisk: "4" });
     expect(invokeMock).toHaveBeenCalledWith("v1_set_trade_risk", {
       input: { expectedIdentity, initialRisk: "4" },
+      expectedWorkspaceEpoch: 1,
     });
 
     invokeMock.mockResolvedValueOnce({
@@ -575,6 +585,7 @@ describe("IPC sequence validation", () => {
     await deleteTradeRisk(expectedIdentity);
     expect(invokeMock).toHaveBeenCalledWith("v1_delete_trade_risk", {
       expectedIdentity,
+      expectedWorkspaceEpoch: 1,
     });
   });
 });
@@ -2366,7 +2377,7 @@ describe("CSV Import Confirmation & Undo UI", () => {
           });
         }
         if (cmd === "v1_undo_import_batch") {
-          expect(args).toEqual({ batchId });
+          expect(args).toEqual({ batchId, expectedWorkspaceEpoch: 1 });
           batchStatus = "undone";
           return Promise.resolve({
             apiVersion: IPC_API_VERSION,
@@ -2450,7 +2461,10 @@ describe("CSV Import Confirmation & Undo UI", () => {
           });
         }
         if (cmd === "v1_recalculate_trades") {
-          expect(args).toEqual({ accountId: null });
+          expect(args).toEqual({
+            accountId: null,
+            expectedWorkspaceEpoch: 1,
+          });
           if (batchStatus === "committed") {
             return Promise.resolve({
               apiVersion: IPC_API_VERSION,
@@ -2861,7 +2875,10 @@ describe("CSV Import Confirmation & Undo UI", () => {
           });
         }
         if (cmd === "v1_undo_import_batch") {
-          expect(args).toEqual({ batchId: "imp-000002-222222222222" });
+          expect(args).toEqual({
+            batchId: "imp-000002-222222222222",
+            expectedWorkspaceEpoch: 1,
+          });
           hasBatchB = false;
           return Promise.resolve({
             apiVersion: IPC_API_VERSION,

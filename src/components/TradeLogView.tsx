@@ -547,7 +547,11 @@ export function TradeLogView({
                         key={entryIdentityKey}
                         className={`trade-row${isSelected ? " is-selected" : ""}`}
                         aria-selected={isSelected}
-                        onClick={() => onSelectTrade(entryIdentity)}
+                        onClick={() => {
+                          if (!loading) {
+                            onSelectTrade(entryIdentity);
+                          }
+                        }}
                       >
                         <td>
                           <span className="pill pill-account">
@@ -623,7 +627,7 @@ export function TradeLogView({
                           )}
                         </td>
                         <td
-                          className={`num-col mono-cell ${rToneClass(trade.rMultiple)}`}
+                          className={`num-col mono-cell decimal-wrap-cell ${rToneClass(trade.rMultiple)}`}
                         >
                           {formatRMultiple(trade.rMultiple)}
                         </td>
@@ -652,6 +656,7 @@ export function TradeLogView({
                             type="button"
                             className="small-button"
                             aria-label={`Inspect trade ${trade.tradeId}`}
+                            disabled={loading}
                             onClick={(event) => {
                               event.stopPropagation();
                               onSelectTrade(entryIdentity);

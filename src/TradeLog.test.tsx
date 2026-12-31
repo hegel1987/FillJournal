@@ -1057,6 +1057,7 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
       .getAllByRole("link")
       .map((el) => el.textContent);
     expect(navLinks).toEqual([
+      "Demo Mode",
       "Trade Log",
       "Reports",
       "Tags",
@@ -1829,7 +1830,10 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
           });
         }
         if (cmd === "v1_undo_import_batch") {
-          expect(args).toEqual({ batchId: "imp-000001-batch1" });
+          expect(args).toEqual({
+            batchId: "imp-000001-batch1",
+            expectedWorkspaceEpoch: 1,
+          });
           batch1Active = false;
           return Promise.resolve({
             apiVersion: IPC_API_VERSION,

@@ -15,6 +15,7 @@ export interface BackupRestoreExportSectionProps {
   backupBusy: boolean;
   restoreBusy: boolean;
   exportBusy: boolean;
+  workspaceSwitching?: boolean;
   csvExportDataset: CsvExportDataset;
   lastCsvExport: CsvExportResult | null;
   backupNotice: string | null;
@@ -37,6 +38,7 @@ export function BackupRestoreExportSection({
   backupBusy,
   restoreBusy,
   exportBusy,
+  workspaceSwitching = false,
   csvExportDataset,
   lastCsvExport,
   backupNotice,
@@ -53,7 +55,7 @@ export function BackupRestoreExportSection({
   onDownloadLastCsvExport,
 }: BackupRestoreExportSectionProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const anyBusy = backupBusy || restoreBusy || exportBusy;
+  const anyBusy = backupBusy || restoreBusy || exportBusy || workspaceSwitching;
 
   function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];

@@ -186,7 +186,10 @@ describe("Phase 14 Backup, Restore, and Safe CSV Export UI", () => {
     const managedBackups: BackupRecord[] = [];
     invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "v1_create_backup") {
-        expect(args).toEqual({ request: { includeBytes: true } });
+        expect(args).toEqual({
+          request: { includeBytes: true },
+          expectedWorkspaceEpoch: 1,
+        });
         managedBackups.splice(0, managedBackups.length, SAMPLE_BACKUP);
         return wrap({
           backup: SAMPLE_BACKUP,

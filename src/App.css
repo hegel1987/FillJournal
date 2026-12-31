@@ -24,7 +24,7 @@ body {
 
 .card {
   width: 100%;
-  max-width: 88rem;
+  max-width: 104rem;
   background: #0f172a;
   border: 1px solid #1e293b;
   border-radius: 12px;
@@ -460,8 +460,8 @@ body {
 
 .trades-table td.decimal-wrap-cell {
   white-space: normal;
-  overflow-wrap: anywhere;
-  max-width: 9rem;
+  overflow-wrap: break-word;
+  max-width: 9.5rem;
 }
 
 .trades-table th {
@@ -1629,4 +1629,96 @@ body {
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
+}
+
+/* Phase 15: Isolated Demo Mode Banner */
+
+.header-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.badge-demo {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+.demo-banner {
+  margin-top: 1.15rem;
+  background: #0d1629;
+  border: 1px solid #1e293b;
+}
+
+.demo-banner-active {
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.5);
+}
+
+.demo-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.85rem;
+}
+
+.demo-banner-copy {
+  display: grid;
+  gap: 0.45rem;
+  flex: 1 1 28rem;
+  min-width: 0;
+}
+
+.demo-banner-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.pill-demo-active {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+}
+
+.demo-banner-text {
+  margin: 0;
+  font-size: 0.84rem;
+  color: #cbd5e1;
+  line-height: 1.45;
+}
+
+.demo-banner-actions {
+  flex-shrink: 0;
+}
+
+.demo-banner-alert {
+  margin-top: 0.75rem;
+  margin-bottom: 0;
+}
+
+.workspace-switch-status {
+  margin-top: 0;
+  margin-bottom: 1rem;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+  font-weight: 600;
+}
+
+.workspace-content-root[inert] {
+  opacity: 0.72;
+  pointer-events: none;
+  user-select: none;
+}
+
+.workspace-content-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-inline-size: 0;
 }

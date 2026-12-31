@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export const IPC_API_VERSION = 1 as const;
+export const INITIAL_WORKSPACE_EPOCH = 1;
 export const MAX_SAFE_SEQUENCE = Number.MAX_SAFE_INTEGER;
 export const DEFAULT_MAX_CSV_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_MAX_BACKUP_BYTES = 100 * 1024 * 1024;
@@ -30,6 +31,8 @@ export interface AppStatus {
 export interface IpcResponse<T> {
   apiVersion: number;
   schemaVersion: number;
+  workspaceId?: string;
+  workspaceEpoch?: number;
   data: T;
 }
 
@@ -156,6 +159,40 @@ export interface JournalInfo {
   fillCount: number;
   tradeCount: number;
   openPositionCount: number;
+}
+
+export type WorkspaceMode = "user" | "demo";
+
+export interface DemoModeStatus {
+  activeMode: WorkspaceMode;
+  demoExists: boolean;
+  demoSeed: number;
+  demoAccountCount: number;
+  demoInstrumentCount: number;
+  demoFillCount: number;
+  demoTradeCount: number;
+  demoTagCount: number;
+  demoNoteCount: number;
+  demoBackupCount: number;
+  userJournalProtected: boolean;
+}
+
+export interface EnterDemoModeRequest {
+  seed?: number | null;
+}
+
+export interface DemoModeTransitionResult {
+  status: DemoModeStatus;
+  journalInfo: JournalInfo;
+  seededFresh: boolean;
+}
+
+export interface RemoveDemoDataResult {
+  status: DemoModeStatus;
+  journalInfo: JournalInfo;
+  removedDemoDatabase: boolean;
+  removedDemoBackups: number;
+  switchedToUserJournal: boolean;
 }
 
 export type AccountKind = "live" | "sim" | "demo" | "paper" | "other";
@@ -1161,30 +1198,44 @@ export async function listAccounts(
 
 export async function createAccount(
   input: CreateAccountInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<AccountRecord>> {
-  return invoke<IpcResponse<AccountRecord>>("v1_create_account", { input });
+  return invoke<IpcResponse<AccountRecord>>("v1_create_account", {
+    input,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function updateAccount(
   input: UpdateAccountInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<AccountRecord>> {
-  return invoke<IpcResponse<AccountRecord>>("v1_update_account", { input });
+  return invoke<IpcResponse<AccountRecord>>("v1_update_account", {
+    input,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function setAccountArchived(
   accountId: string,
   archived: boolean,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<AccountRecord>> {
   return invoke<IpcResponse<AccountRecord>>("v1_set_account_archived", {
     accountId,
     archived,
+    expectedWorkspaceEpoch,
   });
 }
 
 export async function deleteAccount(
   accountId: string,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<DeleteResult>> {
-  return invoke<IpcResponse<DeleteResult>>("v1_delete_account", { accountId });
+  return invoke<IpcResponse<DeleteResult>>("v1_delete_account", {
+    accountId,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function listInstruments(): Promise<
@@ -1195,24 +1246,32 @@ export async function listInstruments(): Promise<
 
 export async function createInstrument(
   input: CreateInstrumentInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<InstrumentRecord>> {
   return invoke<IpcResponse<InstrumentRecord>>("v1_create_instrument", {
     input,
+    expectedWorkspaceEpoch,
   });
 }
 
 export async function updateInstrument(
   input: UpdateInstrumentInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<InstrumentRecord>> {
   return invoke<IpcResponse<InstrumentRecord>>("v1_update_instrument", {
     input,
+    expectedWorkspaceEpoch,
   });
 }
 
 export async function deleteInstrument(
   symbol: string,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<DeleteResult>> {
-  return invoke<IpcResponse<DeleteResult>>("v1_delete_instrument", { symbol });
+  return invoke<IpcResponse<DeleteResult>>("v1_delete_instrument", {
+    symbol,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function listFills(
@@ -1241,24 +1300,36 @@ function assertSafeSequence(sequence: number | null | undefined): void {
 
 export async function recordFill(
   input: NewFillInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<StoredFill>> {
   assertSafeSequence(input.sequence);
-  return invoke<IpcResponse<StoredFill>>("v1_record_fill", { input });
+  return invoke<IpcResponse<StoredFill>>("v1_record_fill", {
+    input,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function recordFills(
   inputs: NewFillInput[],
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<StoredFill[]>> {
   for (const input of inputs) {
     assertSafeSequence(input.sequence);
   }
-  return invoke<IpcResponse<StoredFill[]>>("v1_record_fills", { inputs });
+  return invoke<IpcResponse<StoredFill[]>>("v1_record_fills", {
+    inputs,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function deleteFill(
   fillRowId: number,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<DeleteResult>> {
-  return invoke<IpcResponse<DeleteResult>>("v1_delete_fill", { fillRowId });
+  return invoke<IpcResponse<DeleteResult>>("v1_delete_fill", {
+    fillRowId,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function listTradeRisks(
@@ -1271,32 +1342,41 @@ export async function listTradeRisks(
 
 export async function setTradeRisk(
   input: TradeRiskInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<StoredTradeRisk>> {
-  return invoke<IpcResponse<StoredTradeRisk>>("v1_set_trade_risk", { input });
+  return invoke<IpcResponse<StoredTradeRisk>>("v1_set_trade_risk", {
+    input,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function deleteTradeRisk(
   expectedIdentity: TradeIdentity,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<DeleteResult>> {
   return invoke<IpcResponse<DeleteResult>>("v1_delete_trade_risk", {
     expectedIdentity,
+    expectedWorkspaceEpoch,
   });
 }
 
 export async function deleteInvalidatedTradeRisk(
   expectedIdentity: TradeIdentity,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<DeleteResult>> {
   return invoke<IpcResponse<DeleteResult>>(
     "v1_delete_invalidated_trade_risk",
-    { expectedIdentity },
+    { expectedIdentity, expectedWorkspaceEpoch },
   );
 }
 
 export async function recalculateTrades(
   accountId: string | null = null,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<CalculationOutput>> {
   return invoke<IpcResponse<CalculationOutput>>("v1_recalculate_trades", {
     accountId,
+    expectedWorkspaceEpoch,
   });
 }
 
@@ -1430,17 +1510,21 @@ export async function listImportMappings(): Promise<
 
 export async function saveImportMapping(
   input: SaveImportMappingInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<StoredImportMapping>> {
   return invoke<IpcResponse<StoredImportMapping>>("v1_save_import_mapping", {
     input,
+    expectedWorkspaceEpoch,
   });
 }
 
 export async function deleteImportMapping(
   mappingId: string,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<DeleteResult>> {
   return invoke<IpcResponse<DeleteResult>>("v1_delete_import_mapping", {
     mappingId,
+    expectedWorkspaceEpoch,
   });
 }
 
@@ -1462,9 +1546,11 @@ export async function previewCsvImport(
 
 export async function confirmCsvImport(
   request: CsvImportConfirmRequest,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<ImportCommitResult>> {
   return invoke<IpcResponse<ImportCommitResult>>("v1_confirm_csv_import", {
     request,
+    expectedWorkspaceEpoch,
   });
 }
 
@@ -1478,9 +1564,11 @@ export async function listImportBatches(
 
 export async function undoImportBatch(
   batchId: string,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<UndoImportBatchResult>> {
   return invoke<IpcResponse<UndoImportBatchResult>>("v1_undo_import_batch", {
     batchId,
+    expectedWorkspaceEpoch,
   });
 }
 
@@ -1490,20 +1578,32 @@ export async function listTags(): Promise<IpcResponse<TagRecord[]>> {
 
 export async function createTag(
   input: CreateTagInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<TagRecord>> {
-  return invoke<IpcResponse<TagRecord>>("v1_create_tag", { input });
+  return invoke<IpcResponse<TagRecord>>("v1_create_tag", {
+    input,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function renameTag(
   input: RenameTagInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<TagRecord>> {
-  return invoke<IpcResponse<TagRecord>>("v1_rename_tag", { input });
+  return invoke<IpcResponse<TagRecord>>("v1_rename_tag", {
+    input,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function deleteTag(
   tagId: number,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<DeleteResult>> {
-  return invoke<IpcResponse<DeleteResult>>("v1_delete_tag", { tagId });
+  return invoke<IpcResponse<DeleteResult>>("v1_delete_tag", {
+    tagId,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function getTradeAnnotations(
@@ -1516,31 +1616,41 @@ export async function getTradeAnnotations(
 
 export async function attachTradeTag(
   input: TradeTagMutationInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<TradeAnnotations>> {
   return invoke<IpcResponse<TradeAnnotations>>("v1_attach_trade_tag", {
     input,
+    expectedWorkspaceEpoch,
   });
 }
 
 export async function detachTradeTag(
   input: TradeTagMutationInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<TradeAnnotations>> {
   return invoke<IpcResponse<TradeAnnotations>>("v1_detach_trade_tag", {
     input,
+    expectedWorkspaceEpoch,
   });
 }
 
 export async function setTradeNote(
   input: SetTradeNoteInput,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<TradeNoteRecord>> {
-  return invoke<IpcResponse<TradeNoteRecord>>("v1_set_trade_note", { input });
+  return invoke<IpcResponse<TradeNoteRecord>>("v1_set_trade_note", {
+    input,
+    expectedWorkspaceEpoch,
+  });
 }
 
 export async function deleteTradeNote(
   expectedIdentity: TradeIdentity,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<DeleteResult>> {
   return invoke<IpcResponse<DeleteResult>>("v1_delete_trade_note", {
     expectedIdentity,
+    expectedWorkspaceEpoch,
   });
 }
 
@@ -1550,9 +1660,11 @@ export async function listBackups(): Promise<IpcResponse<BackupRecord[]>> {
 
 export async function createBackup(
   request: CreateBackupRequest = {},
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<BackupDownloadPayload>> {
   return invoke<IpcResponse<BackupDownloadPayload>>("v1_create_backup", {
     request,
+    expectedWorkspaceEpoch,
   });
 }
 
@@ -1574,9 +1686,11 @@ export async function inspectBackup(
 
 export async function restoreBackup(
   request: RestoreBackupRequest,
+  expectedWorkspaceEpoch: number = INITIAL_WORKSPACE_EPOCH,
 ): Promise<IpcResponse<RestoreBackupResult>> {
   return invoke<IpcResponse<RestoreBackupResult>>("v1_restore_backup", {
     request,
+    expectedWorkspaceEpoch,
   });
 }
 
@@ -1584,6 +1698,38 @@ export async function exportCsv(
   query: CsvExportQuery = {},
 ): Promise<IpcResponse<CsvExportResult>> {
   return invoke<IpcResponse<CsvExportResult>>("v1_export_csv", { query });
+}
+
+export async function getDemoStatus(): Promise<IpcResponse<DemoModeStatus>> {
+  return invoke<IpcResponse<DemoModeStatus>>("v1_get_demo_status");
+}
+
+export async function enterDemoMode(
+  request: EnterDemoModeRequest = {},
+): Promise<IpcResponse<DemoModeTransitionResult>> {
+  return invoke<IpcResponse<DemoModeTransitionResult>>("v1_enter_demo_mode", {
+    request,
+  });
+}
+
+export async function exitDemoMode(): Promise<
+  IpcResponse<DemoModeTransitionResult>
+> {
+  return invoke<IpcResponse<DemoModeTransitionResult>>("v1_exit_demo_mode");
+}
+
+export async function resetDemoMode(
+  request: EnterDemoModeRequest = {},
+): Promise<IpcResponse<DemoModeTransitionResult>> {
+  return invoke<IpcResponse<DemoModeTransitionResult>>("v1_reset_demo_mode", {
+    request,
+  });
+}
+
+export async function removeDemoData(): Promise<
+  IpcResponse<RemoveDemoDataResult>
+> {
+  return invoke<IpcResponse<RemoveDemoDataResult>>("v1_remove_demo_data");
 }
 
 export function formatBackupReason(reason: BackupReason): string {

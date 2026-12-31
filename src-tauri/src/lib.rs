@@ -9,10 +9,11 @@ use filljournal_calc::{
 use filljournal_import::{CsvInspectResult, ImportPreviewResult};
 use filljournal_storage::{
     AccountRecord, BackupInspection, BackupRecord, CreateAccountInput, CreateInstrumentInput,
-    CreateTagInput, CsvExportQuery, CsvExportResult, ImportBatchRecord, ImportCommitResult,
-    InstrumentRecord, JournalInfo, NewFillInput, RenameTagInput, RestoreBackupResult,
-    SaveImportMappingInput, SetTradeNoteInput, StoredFill, StoredImportMapping, StoredTradeRisk,
-    TagRecord, TradeAnnotations, TradeIdentity, TradeLogPage, TradeLogQuery, TradeNoteRecord,
+    CreateTagInput, CsvExportQuery, CsvExportResult, DemoModeStatus, DemoModeTransitionResult,
+    ImportBatchRecord, ImportCommitResult, InstrumentRecord, JournalInfo, NewFillInput,
+    RemoveDemoDataResult, RenameTagInput, RestoreBackupResult, SaveImportMappingInput,
+    SetTradeNoteInput, StoredFill, StoredImportMapping, StoredTradeRisk, TagRecord,
+    TradeAnnotations, TradeIdentity, TradeLogPage, TradeLogQuery, TradeNoteRecord,
     TradeReportQuery, TradeRiskAnchor, TradeRiskInput, TradeTagMutationInput,
     UndoImportBatchResult, UpdateAccountInput, UpdateInstrumentInput, CURRENT_SCHEMA_VERSION,
 };
@@ -22,8 +23,9 @@ use tauri::{Manager, State};
 pub use ipc::{
     BackupDownloadPayload, BackupSource, CreateBackupRequest, CsvImportConfirmRequest,
     CsvImportPreviewRequest, CsvInspectRequest, CsvPreviewMapping, CsvPreviewSource, DeleteResult,
-    InspectBackupRequest, IpcError, IpcResponse, JournalState, RestoreBackupRequest,
-    IPC_API_VERSION,
+    EnterDemoModeRequest, InspectBackupRequest, IpcError, IpcResponse, JournalState,
+    RestoreBackupRequest, DEMO_WORKSPACE_ID, INITIAL_WORKSPACE_EPOCH, IPC_API_VERSION,
+    USER_WORKSPACE_ID,
 };
 
 /// Dedicated filename for FillJournal's local SQLite database inside the
@@ -94,16 +96,18 @@ fn v1_list_accounts(
 fn v1_create_account(
     state: State<'_, JournalState>,
     input: CreateAccountInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<AccountRecord>, IpcError> {
-    ipc::handle_v1_create_account(&state, input)
+    ipc::handle_v1_create_account(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_update_account(
     state: State<'_, JournalState>,
     input: UpdateAccountInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<AccountRecord>, IpcError> {
-    ipc::handle_v1_update_account(&state, input)
+    ipc::handle_v1_update_account(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -111,16 +115,18 @@ fn v1_set_account_archived(
     state: State<'_, JournalState>,
     account_id: String,
     archived: bool,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<AccountRecord>, IpcError> {
-    ipc::handle_v1_set_account_archived(&state, account_id, archived)
+    ipc::handle_v1_set_account_archived(&state, account_id, archived, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_delete_account(
     state: State<'_, JournalState>,
     account_id: String,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    ipc::handle_v1_delete_account(&state, account_id)
+    ipc::handle_v1_delete_account(&state, account_id, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -134,24 +140,27 @@ fn v1_list_instruments(
 fn v1_create_instrument(
     state: State<'_, JournalState>,
     input: CreateInstrumentInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<InstrumentRecord>, IpcError> {
-    ipc::handle_v1_create_instrument(&state, input)
+    ipc::handle_v1_create_instrument(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_update_instrument(
     state: State<'_, JournalState>,
     input: UpdateInstrumentInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<InstrumentRecord>, IpcError> {
-    ipc::handle_v1_update_instrument(&state, input)
+    ipc::handle_v1_update_instrument(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_delete_instrument(
     state: State<'_, JournalState>,
     symbol: String,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    ipc::handle_v1_delete_instrument(&state, symbol)
+    ipc::handle_v1_delete_instrument(&state, symbol, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -167,24 +176,27 @@ fn v1_list_fills(
 fn v1_record_fill(
     state: State<'_, JournalState>,
     input: NewFillInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<StoredFill>, IpcError> {
-    ipc::handle_v1_record_fill(&state, input)
+    ipc::handle_v1_record_fill(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_record_fills(
     state: State<'_, JournalState>,
     inputs: Vec<NewFillInput>,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<Vec<StoredFill>>, IpcError> {
-    ipc::handle_v1_record_fills(&state, inputs)
+    ipc::handle_v1_record_fills(&state, inputs, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_delete_fill(
     state: State<'_, JournalState>,
     fill_row_id: i64,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    ipc::handle_v1_delete_fill(&state, fill_row_id)
+    ipc::handle_v1_delete_fill(&state, fill_row_id, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -199,32 +211,40 @@ fn v1_list_trade_risks(
 fn v1_set_trade_risk(
     state: State<'_, JournalState>,
     input: TradeRiskInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<StoredTradeRisk>, IpcError> {
-    ipc::handle_v1_set_trade_risk(&state, input)
+    ipc::handle_v1_set_trade_risk(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_delete_trade_risk(
     state: State<'_, JournalState>,
     expected_identity: TradeIdentity,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    ipc::handle_v1_delete_trade_risk(&state, expected_identity)
+    ipc::handle_v1_delete_trade_risk(&state, expected_identity, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_delete_invalidated_trade_risk(
     state: State<'_, JournalState>,
     expected_identity: TradeIdentity,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    ipc::handle_v1_delete_invalidated_trade_risk(&state, expected_identity)
+    ipc::handle_v1_delete_invalidated_trade_risk(
+        &state,
+        expected_identity,
+        expected_workspace_epoch,
+    )
 }
 
 #[tauri::command]
 fn v1_recalculate_trades(
     state: State<'_, JournalState>,
     account_id: Option<String>,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<CalculationOutput>, IpcError> {
-    ipc::handle_v1_recalculate_trades(&state, account_id)
+    ipc::handle_v1_recalculate_trades(&state, account_id, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -294,16 +314,18 @@ fn v1_list_import_mappings(
 fn v1_save_import_mapping(
     state: State<'_, JournalState>,
     input: SaveImportMappingInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<StoredImportMapping>, IpcError> {
-    ipc::handle_v1_save_import_mapping(&state, input)
+    ipc::handle_v1_save_import_mapping(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_delete_import_mapping(
     state: State<'_, JournalState>,
     mapping_id: String,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    ipc::handle_v1_delete_import_mapping(&state, mapping_id)
+    ipc::handle_v1_delete_import_mapping(&state, mapping_id, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -326,8 +348,9 @@ fn v1_preview_csv_import(
 fn v1_confirm_csv_import(
     state: State<'_, JournalState>,
     request: CsvImportConfirmRequest,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<ImportCommitResult>, IpcError> {
-    ipc::handle_v1_confirm_csv_import(&state, request)
+    ipc::handle_v1_confirm_csv_import(&state, request, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -342,8 +365,9 @@ fn v1_list_import_batches(
 fn v1_undo_import_batch(
     state: State<'_, JournalState>,
     batch_id: String,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<UndoImportBatchResult>, IpcError> {
-    ipc::handle_v1_undo_import_batch(&state, batch_id)
+    ipc::handle_v1_undo_import_batch(&state, batch_id, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -355,24 +379,27 @@ fn v1_list_tags(state: State<'_, JournalState>) -> Result<IpcResponse<Vec<TagRec
 fn v1_create_tag(
     state: State<'_, JournalState>,
     input: CreateTagInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<TagRecord>, IpcError> {
-    ipc::handle_v1_create_tag(&state, input)
+    ipc::handle_v1_create_tag(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_rename_tag(
     state: State<'_, JournalState>,
     input: RenameTagInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<TagRecord>, IpcError> {
-    ipc::handle_v1_rename_tag(&state, input)
+    ipc::handle_v1_rename_tag(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_delete_tag(
     state: State<'_, JournalState>,
     tag_id: i64,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    ipc::handle_v1_delete_tag(&state, tag_id)
+    ipc::handle_v1_delete_tag(&state, tag_id, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -387,32 +414,36 @@ fn v1_get_trade_annotations(
 fn v1_attach_trade_tag(
     state: State<'_, JournalState>,
     input: TradeTagMutationInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<TradeAnnotations>, IpcError> {
-    ipc::handle_v1_attach_trade_tag(&state, input)
+    ipc::handle_v1_attach_trade_tag(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_detach_trade_tag(
     state: State<'_, JournalState>,
     input: TradeTagMutationInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<TradeAnnotations>, IpcError> {
-    ipc::handle_v1_detach_trade_tag(&state, input)
+    ipc::handle_v1_detach_trade_tag(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_set_trade_note(
     state: State<'_, JournalState>,
     input: SetTradeNoteInput,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<TradeNoteRecord>, IpcError> {
-    ipc::handle_v1_set_trade_note(&state, input)
+    ipc::handle_v1_set_trade_note(&state, input, expected_workspace_epoch)
 }
 
 #[tauri::command]
 fn v1_delete_trade_note(
     state: State<'_, JournalState>,
     expected_identity: TradeIdentity,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    ipc::handle_v1_delete_trade_note(&state, expected_identity)
+    ipc::handle_v1_delete_trade_note(&state, expected_identity, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -426,8 +457,9 @@ fn v1_list_backups(
 fn v1_create_backup(
     state: State<'_, JournalState>,
     request: Option<CreateBackupRequest>,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<BackupDownloadPayload>, IpcError> {
-    ipc::handle_v1_create_backup(&state, request)
+    ipc::handle_v1_create_backup(&state, request, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -450,8 +482,9 @@ fn v1_inspect_backup(
 fn v1_restore_backup(
     state: State<'_, JournalState>,
     request: RestoreBackupRequest,
+    expected_workspace_epoch: u64,
 ) -> Result<IpcResponse<RestoreBackupResult>, IpcError> {
-    ipc::handle_v1_restore_backup(&state, request)
+    ipc::handle_v1_restore_backup(&state, request, expected_workspace_epoch)
 }
 
 #[tauri::command]
@@ -460,6 +493,43 @@ fn v1_export_csv(
     query: Option<CsvExportQuery>,
 ) -> Result<IpcResponse<CsvExportResult>, IpcError> {
     ipc::handle_v1_export_csv(&state, query)
+}
+
+#[tauri::command]
+fn v1_get_demo_status(
+    state: State<'_, JournalState>,
+) -> Result<IpcResponse<DemoModeStatus>, IpcError> {
+    ipc::handle_v1_get_demo_status(&state)
+}
+
+#[tauri::command]
+fn v1_enter_demo_mode(
+    state: State<'_, JournalState>,
+    request: Option<EnterDemoModeRequest>,
+) -> Result<IpcResponse<DemoModeTransitionResult>, IpcError> {
+    ipc::handle_v1_enter_demo_mode(&state, request)
+}
+
+#[tauri::command]
+fn v1_exit_demo_mode(
+    state: State<'_, JournalState>,
+) -> Result<IpcResponse<DemoModeTransitionResult>, IpcError> {
+    ipc::handle_v1_exit_demo_mode(&state)
+}
+
+#[tauri::command]
+fn v1_reset_demo_mode(
+    state: State<'_, JournalState>,
+    request: Option<EnterDemoModeRequest>,
+) -> Result<IpcResponse<DemoModeTransitionResult>, IpcError> {
+    ipc::handle_v1_reset_demo_mode(&state, request)
+}
+
+#[tauri::command]
+fn v1_remove_demo_data(
+    state: State<'_, JournalState>,
+) -> Result<IpcResponse<RemoveDemoDataResult>, IpcError> {
+    ipc::handle_v1_remove_demo_data(&state)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -531,6 +601,11 @@ pub fn run() {
             v1_inspect_backup,
             v1_restore_backup,
             v1_export_csv,
+            v1_get_demo_status,
+            v1_enter_demo_mode,
+            v1_exit_demo_mode,
+            v1_reset_demo_mode,
+            v1_remove_demo_data,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FillJournal desktop application");
@@ -616,6 +691,7 @@ mod tests {
                 broker: Some("Synthetic Broker".to_string()),
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create DEMO-A");
         assert_eq!(acc_a.api_version, IPC_API_VERSION);
@@ -631,6 +707,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create DEMO-B");
 
@@ -644,6 +721,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect_err("duplicate account must return structured IpcError");
         assert_eq!(dup_err.api_version, IPC_API_VERSION);
@@ -660,6 +738,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SYN-IDX");
 
@@ -706,10 +785,12 @@ mod tests {
                     fee: None,
                 },
             ],
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("record synthetic fills");
 
-        let recalc = ipc::handle_v1_recalculate_trades(state, None).expect("recalculate all");
+        let recalc = ipc::handle_v1_recalculate_trades(state, None, INITIAL_WORKSPACE_EPOCH)
+            .expect("recalculate all");
         assert_eq!(recalc.api_version, IPC_API_VERSION);
         assert_eq!(recalc.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(recalc.data.trades.len(), 2);
@@ -729,11 +810,16 @@ mod tests {
                     .expect("DEMO-A trade identity"),
                 initial_risk: Some("18.5".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("set trade risk");
 
-        let recalc_a = ipc::handle_v1_recalculate_trades(state, Some("DEMO-A".to_string()))
-            .expect("recalculate DEMO-A");
+        let recalc_a = ipc::handle_v1_recalculate_trades(
+            state,
+            Some("DEMO-A".to_string()),
+            INITIAL_WORKSPACE_EPOCH,
+        )
+        .expect("recalculate DEMO-A");
         assert_eq!(recalc_a.data.trades.len(), 1);
         assert_eq!(
             recalc_a.data.trades[0].realized_net_pnl,
@@ -761,8 +847,13 @@ mod tests {
         assert_eq!(stored_positions.data[0].open_fee, MonetaryAmount::Unknown);
 
         // Archive DEMO-B and verify list filtering.
-        ipc::handle_v1_set_account_archived(state, "DEMO-B".to_string(), true)
-            .expect("archive DEMO-B");
+        ipc::handle_v1_set_account_archived(
+            state,
+            "DEMO-B".to_string(),
+            true,
+            INITIAL_WORKSPACE_EPOCH,
+        )
+        .expect("archive DEMO-B");
         assert_eq!(
             ipc::handle_v1_list_accounts(state, Some(false))
                 .expect("active accounts")
@@ -827,6 +918,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create DEMO-A");
         ipc::handle_v1_create_account(
@@ -839,6 +931,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create DEMO-B");
         ipc::handle_v1_create_instrument(
@@ -852,6 +945,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SYN-IDX");
 
@@ -871,6 +965,7 @@ mod tests {
                 commission: Some("0.65".to_string()),
                 fee: Some("0.28".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("record existing fill");
 
@@ -893,6 +988,7 @@ mod tests {
             SaveImportMappingInput {
                 mapping_json: custom_json,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("save custom mapping");
         assert!(!saved.data.is_built_in);
@@ -997,14 +1093,20 @@ mod tests {
         );
 
         // Deleting custom mapping succeeds; deleting built-in mapping fails.
-        let deleted =
-            ipc::handle_v1_delete_import_mapping(state, "custom-synthetic-exec".to_string())
-                .expect("delete custom mapping");
+        let deleted = ipc::handle_v1_delete_import_mapping(
+            state,
+            "custom-synthetic-exec".to_string(),
+            INITIAL_WORKSPACE_EPOCH,
+        )
+        .expect("delete custom mapping");
         assert!(deleted.data.deleted);
 
-        let builtin_del_err =
-            ipc::handle_v1_delete_import_mapping(state, "generic-executions-iso".to_string())
-                .expect_err("built-in mapping must not be deletable");
+        let builtin_del_err = ipc::handle_v1_delete_import_mapping(
+            state,
+            "generic-executions-iso".to_string(),
+            INITIAL_WORKSPACE_EPOCH,
+        )
+        .expect_err("built-in mapping must not be deletable");
         assert_eq!(builtin_del_err.code, "BUILTIN_IMPORT_MAPPING_IMMUTABLE");
     }
 
@@ -1068,6 +1170,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create ACC-A");
         ipc::handle_v1_create_account(
@@ -1080,6 +1183,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create ACC-B");
         ipc::handle_v1_create_instrument(
@@ -1093,6 +1197,7 @@ mod tests {
                 multiplier: "1".to_string(),
                 tick_size: Some("0.01".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SYN-X");
 
@@ -1111,6 +1216,7 @@ mod tests {
                 commission: Some("0".to_string()),
                 fee: Some("0".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect_err("unsafe sequence must return VALIDATION_ERROR");
         assert_eq!(seq_err.api_version, IPC_API_VERSION);
@@ -1130,6 +1236,7 @@ mod tests {
                 },
                 initial_risk: Some("5".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect_err("cross-account trade risk must return TRADE_NOT_FOUND");
         assert_eq!(cross_err.api_version, IPC_API_VERSION);
@@ -1151,6 +1258,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create ACC-A");
         ipc::handle_v1_create_instrument(
@@ -1164,6 +1272,7 @@ mod tests {
                 multiplier: "1".to_string(),
                 tick_size: Some("0.01".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SYN-Y");
 
@@ -1197,6 +1306,7 @@ mod tests {
                     fee: Some("0".to_string()),
                 },
             ],
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("record M-3..M-4");
 
@@ -1215,6 +1325,7 @@ mod tests {
                 expected_identity: m3_identity.clone(),
                 initial_risk: Some("4".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("set risk on Buy 2 opening fill M-3");
 
@@ -1230,6 +1341,7 @@ mod tests {
                 multiplier: "1".to_string(),
                 tick_size: Some("0.01".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect_err("conflicting currency update must fail");
         assert_eq!(currency_err.api_version, IPC_API_VERSION);
@@ -1251,10 +1363,12 @@ mod tests {
                 commission: Some("0".to_string()),
                 fee: Some("0".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("insert earlier Sell 1");
 
-        ipc::handle_v1_recalculate_trades(state, None).expect("recalculate after reversal");
+        ipc::handle_v1_recalculate_trades(state, None, INITIAL_WORKSPACE_EPOCH)
+            .expect("recalculate after reversal");
 
         let risks = ipc::handle_v1_list_trade_risks(state, Some("ACC-A".to_string()))
             .expect("list invalidated risks");
@@ -1263,8 +1377,9 @@ mod tests {
         assert_eq!(risks.data[0].opening_fill_id, "M-3");
 
         // Active clear rejects because M-3's live trade identity changed to ReversalOpen qty 1.
-        let active_del_err = ipc::handle_v1_delete_trade_risk(state, m3_identity)
-            .expect_err("active delete must reject changed trade identity");
+        let active_del_err =
+            ipc::handle_v1_delete_trade_risk(state, m3_identity, INITIAL_WORKSPACE_EPOCH)
+                .expect_err("active delete must reject changed trade identity");
         assert_eq!(active_del_err.api_version, IPC_API_VERSION);
         assert_eq!(active_del_err.code, "TRADE_IDENTITY_MISMATCH");
 
@@ -1272,6 +1387,7 @@ mod tests {
         let deleted = ipc::handle_v1_delete_invalidated_trade_risk(
             state,
             risks.data[0].trade_identity.clone(),
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("delete invalidated risk via v1 IPC");
         assert!(deleted.data.deleted);
@@ -1401,6 +1517,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create DEMO-A");
         ipc::handle_v1_create_account(
@@ -1413,6 +1530,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create DEMO-B");
         ipc::handle_v1_create_instrument(
@@ -1426,6 +1544,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SYN-IDX");
 
@@ -1469,6 +1588,7 @@ mod tests {
                 options: filljournal_import::ImportPreviewOptions::default(),
                 expectation: expect1.clone(),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("confirm 1");
         assert_eq!(commit1.api_version, IPC_API_VERSION);
@@ -1494,6 +1614,7 @@ mod tests {
                 options: filljournal_import::ImportPreviewOptions::default(),
                 expectation: expect1,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect_err("stale confirm must fail");
         assert_eq!(stale_err.code, "DATABASE_STATE_CHANGED");
@@ -1531,6 +1652,7 @@ mod tests {
                 options: filljournal_import::ImportPreviewOptions::default(),
                 expectation: expect2,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("confirm 2");
         assert_eq!(
@@ -1551,7 +1673,9 @@ mod tests {
         assert_eq!(batches.data.len(), 1);
         assert_eq!(batches.data[0].batch_id, batch_id);
 
-        let undone = ipc::handle_v1_undo_import_batch(state, batch_id.clone()).expect("undo");
+        let undone =
+            ipc::handle_v1_undo_import_batch(state, batch_id.clone(), INITIAL_WORKSPACE_EPOCH)
+                .expect("undo");
         assert_eq!(undone.data.removed_executions, 3);
         assert_eq!(
             undone.data.batch.status,
@@ -1578,7 +1702,8 @@ mod tests {
         );
 
         let double_undo =
-            ipc::handle_v1_undo_import_batch(state, batch_id).expect_err("double undo fails");
+            ipc::handle_v1_undo_import_batch(state, batch_id, INITIAL_WORKSPACE_EPOCH)
+                .expect_err("double undo fails");
         assert_eq!(double_undo.code, "IMPORT_BATCH_ALREADY_UNDONE");
     }
 
@@ -1635,6 +1760,7 @@ mod tests {
                     broker: None,
                     notes: None,
                 },
+                INITIAL_WORKSPACE_EPOCH,
             )
             .expect("create account");
         }
@@ -1649,6 +1775,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SYN-IDX");
 
@@ -1739,6 +1866,7 @@ mod tests {
                 options: filljournal_import::ImportPreviewOptions::default(),
                 expectation: expect_a,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect_err("swapped CSV must fail confirmation");
         assert_eq!(swapped_err.code, "IMPORT_INPUT_CHANGED");
@@ -1767,6 +1895,7 @@ mod tests {
                     broker: Some("Synthetic Broker".to_string()),
                     notes: None,
                 },
+                INITIAL_WORKSPACE_EPOCH,
             )
             .expect("create account");
         }
@@ -1782,6 +1911,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SYN-IDX");
         ipc::handle_v1_create_instrument(
@@ -1795,6 +1925,7 @@ mod tests {
                 multiplier: "10".to_string(),
                 tick_size: Some("0.10".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SYN-MET");
 
@@ -1867,10 +1998,12 @@ mod tests {
                     fee: Some("0.35".to_string()),
                 },
             ],
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("record fills");
 
-        let recalc_q = ipc::handle_v1_recalculate_trades(state, None).expect("recalculate");
+        let recalc_q = ipc::handle_v1_recalculate_trades(state, None, INITIAL_WORKSPACE_EPOCH)
+            .expect("recalculate");
         let demo_a_f1_trade = recalc_q
             .data
             .trades
@@ -1885,10 +2018,15 @@ mod tests {
                     .expect("DEMO-A SYN-IDX identity"),
                 initial_risk: Some("18.5".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("set risk");
-        ipc::handle_v1_recalculate_trades(state, Some("DEMO-A".to_string()))
-            .expect("recalculate DEMO-A");
+        ipc::handle_v1_recalculate_trades(
+            state,
+            Some("DEMO-A".to_string()),
+            INITIAL_WORKSPACE_EPOCH,
+        )
+        .expect("recalculate DEMO-A");
 
         // Page 1 (size 2, default openedAt DESC) returns DEMO-A SYN-MET then DEMO-B SYN-IDX.
         let page1 = ipc::handle_v1_query_trades(
@@ -1974,6 +2112,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create account");
         ipc::handle_v1_create_instrument(
@@ -1987,6 +2126,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create instrument");
 
@@ -2020,9 +2160,11 @@ mod tests {
                     fee: Some("0".to_string()),
                 },
             ],
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("record fills");
-        ipc::handle_v1_recalculate_trades(state, None).expect("recalculate");
+        ipc::handle_v1_recalculate_trades(state, None, INITIAL_WORKSPACE_EPOCH)
+            .expect("recalculate");
 
         let anchor = TradeRiskAnchor {
             account_id: "DEMO-A".to_string(),
@@ -2050,6 +2192,7 @@ mod tests {
                 multiplier: "10".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("update multiplier to 10");
 
@@ -2082,6 +2225,7 @@ mod tests {
                 expected_identity: identity.clone(),
                 initial_risk: Some("25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("set risk 25");
         let with_risk = ipc::handle_v1_get_trade_by_identity(state, identity.clone())
@@ -2091,7 +2235,8 @@ mod tests {
             RMultiple::Calculated(filljournal_calc::Decimal::new(4, 0))
         );
 
-        ipc::handle_v1_delete_trade_risk(state, identity.clone()).expect("delete risk");
+        ipc::handle_v1_delete_trade_risk(state, identity.clone(), INITIAL_WORKSPACE_EPOCH)
+            .expect("delete risk");
         let cleared = ipc::handle_v1_get_trade_by_identity(state, identity)
             .expect("get by identity after clear");
         assert_eq!(cleared.data.r_multiple, RMultiple::NotCalculable);
@@ -2124,6 +2269,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create account");
         ipc::handle_v1_create_instrument(
@@ -2137,6 +2283,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create instrument");
 
@@ -2174,6 +2321,7 @@ mod tests {
                 options: Default::default(),
                 expectation: exp1,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("confirm batch 1");
         let batch1_id = c1.data.batch.expect("batch 1").batch_id;
@@ -2209,6 +2357,7 @@ mod tests {
                 options: Default::default(),
                 expectation: exp2,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("confirm batch 2");
 
@@ -2225,7 +2374,8 @@ mod tests {
         assert_eq!(reversal_identity.opening_quantity, "1");
 
         // Undo Batch 1: B2-BUY-2 becomes a regular 2-contract open trade.
-        ipc::handle_v1_undo_import_batch(state, batch1_id).expect("undo batch 1");
+        ipc::handle_v1_undo_import_batch(state, batch1_id, INITIAL_WORKSPACE_EPOCH)
+            .expect("undo batch 1");
 
         // Direct IPC lookup and risk save with stale reversal identity fail with TRADE_IDENTITY_MISMATCH.
         let get_err = ipc::handle_v1_get_trade_by_identity(state, reversal_identity.clone())
@@ -2239,6 +2389,7 @@ mod tests {
                 expected_identity: reversal_identity.clone(),
                 initial_risk: Some("25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect_err("stale identity risk save must fail");
         assert_eq!(save_err.api_version, IPC_API_VERSION);
@@ -2260,10 +2411,12 @@ mod tests {
                 expected_identity: live_identity.clone(),
                 initial_risk: Some("25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("save with live identity");
-        let clear_err = ipc::handle_v1_delete_trade_risk(state, reversal_identity)
-            .expect_err("stale identity clear must fail");
+        let clear_err =
+            ipc::handle_v1_delete_trade_risk(state, reversal_identity, INITIAL_WORKSPACE_EPOCH)
+                .expect_err("stale identity clear must fail");
         assert_eq!(clear_err.api_version, IPC_API_VERSION);
         assert_eq!(clear_err.code, "TRADE_IDENTITY_MISMATCH");
 
@@ -2290,6 +2443,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create account");
         ipc::handle_v1_create_instrument(
@@ -2303,6 +2457,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create instrument");
 
@@ -2340,6 +2495,7 @@ mod tests {
                 options: Default::default(),
                 expectation: exp1,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("confirm batch 1");
         let batch1_id = c1.data.batch.expect("batch 1").batch_id;
@@ -2375,6 +2531,7 @@ mod tests {
                 options: Default::default(),
                 expectation: exp2,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("confirm batch 2");
 
@@ -2402,11 +2559,13 @@ mod tests {
                 expected_identity: final_reversal.trade_identity.clone(),
                 initial_risk: Some("25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("save risk 25 on final reversal-opened trade");
 
         // Undo batch 1 -> B2-SELL-2 no longer opens a trade; its risk stays invalidated (trade_id: None).
-        ipc::handle_v1_undo_import_batch(state, batch1_id).expect("undo batch 1");
+        ipc::handle_v1_undo_import_batch(state, batch1_id, INITIAL_WORKSPACE_EPOCH)
+            .expect("undo batch 1");
 
         let risks_after_undo =
             ipc::handle_v1_list_trade_risks(state, None).expect("list risks after undo");
@@ -2426,6 +2585,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect_err("invalidated USD risk must still block currency change");
         assert_eq!(conflict_err.api_version, IPC_API_VERSION);
@@ -2435,6 +2595,7 @@ mod tests {
         let deleted = ipc::handle_v1_delete_invalidated_trade_risk(
             state,
             risks_after_undo.data[0].trade_identity.clone(),
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("delete invalidated risk");
         assert!(deleted.data.deleted);
@@ -2455,6 +2616,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("currency edit succeeds after removing invalidated risk");
         assert_eq!(updated_inst.data.currency, "EUR");
@@ -2589,6 +2751,7 @@ mod tests {
                     broker: Some("Synthetic Broker".to_string()),
                     notes: None,
                 },
+                INITIAL_WORKSPACE_EPOCH,
             )
             .expect("create synthetic account");
         }
@@ -2603,6 +2766,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SYN-IDX");
 
@@ -2623,9 +2787,11 @@ mod tests {
                 commission: Some("0.65".to_string()),
                 fee: Some("0.28".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("seed DEMO-B fill");
-        ipc::handle_v1_recalculate_trades(state, None).expect("initial recalc");
+        ipc::handle_v1_recalculate_trades(state, None, INITIAL_WORKSPACE_EPOCH)
+            .expect("initial recalc");
 
         let info_before_import = ipc::handle_v1_get_journal_info(state)
             .expect("info before")
@@ -2735,6 +2901,7 @@ mod tests {
             SaveImportMappingInput {
                 mapping_json: custom_mapping_json,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("save custom mapping");
         assert_eq!(saved_mapping.data.mapping_id, "custom-synth-eu-exec");
@@ -2852,6 +3019,7 @@ mod tests {
                 },
                 expectation,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("confirm clean import");
         assert_eq!(
@@ -2903,7 +3071,8 @@ mod tests {
         assert_eq!(batches_before_undo.data[0].batch_id, batch_id);
 
         let undone =
-            ipc::handle_v1_undo_import_batch(state, batch_id.clone()).expect("undo imported batch");
+            ipc::handle_v1_undo_import_batch(state, batch_id.clone(), INITIAL_WORKSPACE_EPOCH)
+                .expect("undo imported batch");
         assert_eq!(undone.data.removed_executions, 2);
         assert_eq!(
             undone.data.batch.status,
@@ -3001,6 +3170,7 @@ mod tests {
                 broker: Some("Synthetic Broker".to_string()),
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create DEMO-A");
         ipc::handle_v1_create_instrument(
@@ -3014,6 +3184,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SYN-IDX");
 
@@ -3051,6 +3222,7 @@ mod tests {
                 expectation: filljournal_storage::ImportConfirmationExpectation::from_preview(&p1)
                     .expect("exp b1"),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("confirm b1")
         .data;
@@ -3090,6 +3262,7 @@ mod tests {
                 expectation: filljournal_storage::ImportConfirmationExpectation::from_preview(&p2)
                     .expect("exp b2"),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("confirm b2");
 
@@ -3111,6 +3284,7 @@ mod tests {
             CreateTagInput {
                 name: "breakout".to_string(),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create tag");
         assert_eq!(tag.schema_version, CURRENT_SCHEMA_VERSION);
@@ -3119,6 +3293,7 @@ mod tests {
             CreateTagInput {
                 name: "BREAKOUT".to_string(),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect_err("duplicate tag rejected");
         assert_eq!(dup_err.code, "DUPLICATE_TAG");
@@ -3129,6 +3304,7 @@ mod tests {
                 expected_identity: t2_id.clone(),
                 tag_id: tag.data.tag_id,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("attach tag");
 
@@ -3138,6 +3314,7 @@ mod tests {
                 tag_id: tag.data.tag_id,
                 name: "Momentum Breakout".to_string(),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("rename tag")
         .data;
@@ -3151,6 +3328,7 @@ mod tests {
                 expected_identity: t2_id.clone(),
                 body: note_body.to_string(),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("set note")
         .data;
@@ -3172,7 +3350,8 @@ mod tests {
         assert_eq!(filtered.items[0].tags[0].name, "Momentum Breakout");
 
         // Undo Batch 1 (renumbering B2-1 from #2 -> #1) and update instrument multiplier (5 -> 10).
-        ipc::handle_v1_undo_import_batch(state, batch1_id).expect("undo batch 1");
+        ipc::handle_v1_undo_import_batch(state, batch1_id, INITIAL_WORKSPACE_EPOCH)
+            .expect("undo batch 1");
         ipc::handle_v1_update_instrument(
             state,
             UpdateInstrumentInput {
@@ -3184,6 +3363,7 @@ mod tests {
                 multiplier: "10".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("update multiplier");
 
@@ -3196,13 +3376,13 @@ mod tests {
 
         // Clean up note and tag via v1 IPC.
         assert!(
-            ipc::handle_v1_delete_trade_note(state, t2_id.clone())
+            ipc::handle_v1_delete_trade_note(state, t2_id.clone(), INITIAL_WORKSPACE_EPOCH)
                 .expect("delete note")
                 .data
                 .deleted
         );
         assert!(
-            ipc::handle_v1_delete_tag(state, tag.data.tag_id)
+            ipc::handle_v1_delete_tag(state, tag.data.tag_id, INITIAL_WORKSPACE_EPOCH)
                 .expect("delete tag")
                 .data
                 .deleted
@@ -3256,6 +3436,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create LIVE-A");
         ipc::handle_v1_create_account(
@@ -3268,6 +3449,7 @@ mod tests {
                 broker: None,
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SIM-A");
         ipc::handle_v1_create_instrument(
@@ -3281,6 +3463,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create SYN-IDX");
 
@@ -3340,9 +3523,11 @@ mod tests {
                     fee: Some("0.50".to_string()),
                 },
             ],
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("record fills");
-        ipc::handle_v1_recalculate_trades(state, None).expect("recalculate");
+        ipc::handle_v1_recalculate_trades(state, None, INITIAL_WORKSPACE_EPOCH)
+            .expect("recalculate");
 
         let report_res = ipc::handle_v1_query_report(state, None).expect("query report");
         let log_res = ipc::handle_v1_query_trades(state, None).expect("query trades");
@@ -3397,6 +3582,7 @@ mod tests {
                 broker: Some("Synthetic Broker".to_string()),
                 notes: None,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create account");
         ipc::handle_v1_create_instrument(
@@ -3410,6 +3596,7 @@ mod tests {
                 multiplier: "5".to_string(),
                 tick_size: Some("0.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create instrument");
         ipc::handle_v1_record_fills(
@@ -3442,9 +3629,11 @@ mod tests {
                     fee: Some("0.50".to_string()),
                 },
             ],
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("record fills");
-        let recalc = ipc::handle_v1_recalculate_trades(source, None).expect("recalculate");
+        let recalc = ipc::handle_v1_recalculate_trades(source, None, INITIAL_WORKSPACE_EPOCH)
+            .expect("recalculate");
         let identity = TradeIdentity::from_trade(&recalc.data.trades[0]).expect("identity");
         ipc::handle_v1_set_trade_risk(
             source,
@@ -3452,6 +3641,7 @@ mod tests {
                 expected_identity: identity.clone(),
                 initial_risk: Some("18.25".to_string()),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("set risk");
         let tag = ipc::handle_v1_create_tag(
@@ -3459,6 +3649,7 @@ mod tests {
             CreateTagInput {
                 name: "=FormulaTag".to_string(),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create tag");
         ipc::handle_v1_attach_trade_tag(
@@ -3467,6 +3658,7 @@ mod tests {
                 expected_identity: identity.clone(),
                 tag_id: tag.data.tag_id,
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("attach tag");
         ipc::handle_v1_set_trade_note(
@@ -3475,6 +3667,7 @@ mod tests {
                 expected_identity: identity.clone(),
                 body: "+cmd|'/C calc'!A0\nClean synthetic entry.".to_string(),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("set note");
 
@@ -3483,6 +3676,7 @@ mod tests {
             Some(CreateBackupRequest {
                 include_bytes: true,
             }),
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("create backup");
         assert_eq!(created.api_version, IPC_API_VERSION);
@@ -3553,6 +3747,7 @@ mod tests {
                     expected_sha256: Some(inspected.data.sha256.clone()),
                 },
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect("restore backup");
         assert_eq!(restored.data.active_schema_version, CURRENT_SCHEMA_VERSION);
@@ -3644,6 +3839,7 @@ mod tests {
                     },
                     options: filljournal_storage::BackupRestoreOptions::default(),
                 },
+                INITIAL_WORKSPACE_EPOCH,
             )
             .expect_err("restore must reject invalid managed backupId");
             assert_eq!(err.code, "INVALID_BACKUP_ID", "bad_id={bad_id}");
@@ -3664,6 +3860,7 @@ mod tests {
                     expected_sha256: None,
                 },
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect_err("oversized backup must be rejected");
         assert_eq!(size_err.code, "BACKUP_FILE_TOO_LARGE");
@@ -3678,6 +3875,7 @@ mod tests {
                 },
                 options: filljournal_storage::BackupRestoreOptions::default(),
             },
+            INITIAL_WORKSPACE_EPOCH,
         )
         .expect_err("wrong file type must be rejected");
         assert_eq!(text_err.code, "INVALID_BACKUP_FILE");

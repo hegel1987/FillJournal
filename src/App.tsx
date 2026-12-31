@@ -2,6 +2,7 @@ import { ChangeEvent, useCallback, useEffect, useRef, useState } from "react";
 import { AccountManagementSection } from "./components/AccountManagementSection";
 import { BackupRestoreExportSection } from "./components/BackupRestoreExportSection";
 import { CsvImportSection } from "./components/CsvImportSection";
+import { DemoModeBanner } from "./components/DemoModeBanner";
 import { ImportHistorySection } from "./components/ImportHistorySection";
 import { InstrumentManagementSection } from "./components/InstrumentManagementSection";
 import { ReportsSection } from "./components/ReportsSection";
@@ -31,7 +32,9 @@ import {
   DEFAULT_MAX_BACKUP_BYTES,
   DEFAULT_MAX_CSV_BYTES,
   DEFAULT_TRADE_LOG_PAGE_SIZE,
+  DemoModeStatus,
   DstResolutionChoice,
+  INITIAL_WORKSPACE_EPOCH,
   ImportBatchRecord,
   ImportPreviewResult,
   InstrumentRecord,
@@ -53,6 +56,7 @@ import {
   TradeTagMutationInput,
   UpdateAccountInput,
   UpdateInstrumentInput,
+  WorkspaceMode,
   attachTradeTag,
   confirmCsvImport,
   createAccount,
@@ -68,12 +72,15 @@ import {
   deleteTradeRisk,
   detachTradeTag,
   downloadBackup,
+  enterDemoMode,
+  exitDemoMode,
   exportCsv,
   fetchAppStatus,
   formatCents,
   formatIpcError,
   formatMonetaryAmount,
   formatRMultiple,
+  getDemoStatus,
   getJournalInfo,
   getTradeAnnotations,
   getTradeByIdentity,
@@ -91,7 +98,9 @@ import {
   queryReport,
   queryTrades,
   recalculateTrades,
+  removeDemoData,
   renameTag,
+  resetDemoMode,
   restoreBackup,
   saveImportMapping,
   setAccountArchived,
@@ -394,10 +403,65 @@ export default function App() {
   const [backupError, setBackupError] = useState<string | null>(null);
   const backupInspectGenRef = useRef(0);
 
+  // Separate Demo Mode state (isolated demo SQLite database & demo backups;
+  // removing demo data never deletes or modifies the user's own journal)
+  const [demoStatus, setDemoStatus] = useState<DemoModeStatus | null>(null);
+  const [demoBusy, setDemoBusy] = useState(false);
+  const [demoNotice, setDemoNotice] = useState<string | null>(null);
+  const [demoError, setDemoError] = useState<string | null>(null);
+  const [workspaceEpoch, setWorkspaceEpoch] = useState(0);
+  const workspaceGenRef = useRef(0);
+  const activeWorkspaceEpochRef = useRef<number>(INITIAL_WORKSPACE_EPOCH);
+  const workspaceEpochKnownRef = useRef(false);
+  const demoBusyRef = useRef(false);
+  const includeArchivedRef = useRef(false);
+  const includeUndoneBatchesRef = useRef(false);
+  const accountsListGenRef = useRef(0);
+  const instrumentsListGenRef = useRef(0);
+  const importMappingsGenRef = useRef(0);
+  const importBatchesGenRef = useRef(0);
+  const tagsListGenRef = useRef(0);
+  const invalidatedRisksGenRef = useRef(0);
+
   tradeLogQueryRef.current = tradeLogQuery;
   separateSimulationRef.current = separateSimulationAccounts;
   selectedTradeIdentityRef.current = selectedTradeIdentity;
   calculationRef.current = calculation;
+  includeArchivedRef.current = includeArchived;
+  includeUndoneBatchesRef.current = includeUndoneBatches;
+
+  const syncAuthoritativeWorkspaceEpoch = useCallback(
+    (response?: { workspaceEpoch?: number }) => {
+      if (typeof response?.workspaceEpoch === "number") {
+        activeWorkspaceEpochRef.current = response.workspaceEpoch;
+        workspaceEpochKnownRef.current = true;
+      }
+    },
+    [],
+  );
+
+  const isResponseStaleForWorkspace = useCallback(
+    (
+      startWorkspaceGen: number,
+      response?: { workspaceEpoch?: number },
+    ): boolean => {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return true;
+      }
+      if (typeof response?.workspaceEpoch === "number") {
+        if (!workspaceEpochKnownRef.current) {
+          activeWorkspaceEpochRef.current = response.workspaceEpoch;
+          workspaceEpochKnownRef.current = true;
+          return false;
+        }
+        if (response.workspaceEpoch !== activeWorkspaceEpochRef.current) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [],
+  );
 
   const selectedTradeIdentityKey = selectedTradeIdentity
     ? tradeIdentityKey(selectedTradeIdentity)
@@ -473,7 +537,8 @@ export default function App() {
     async (
       nextQuery: TradeLogFilterState,
       options?: { suppressError?: boolean },
-    ) => {
+    ): Promise<boolean> => {
+      const startWorkspaceGen = workspaceGenRef.current;
       const requestGen = ++tradeLogGenRef.current;
       const expectedQueryKey = tradeLogQueryKey(nextQuery);
       setTradeLogLoading(true);
@@ -485,10 +550,11 @@ export default function App() {
       try {
         const res = await queryTrades(toIpcTradeLogQuery(nextQuery));
         if (
+          isResponseStaleForWorkspace(startWorkspaceGen, res) ||
           tradeLogGenRef.current !== requestGen ||
           tradeLogQueryKey(tradeLogQueryRef.current) !== expectedQueryKey
         ) {
-          return;
+          return false;
         }
         if (res.data.totalPages > 0 && nextQuery.page > res.data.totalPages) {
           const clampedQuery: TradeLogFilterState = {
@@ -502,25 +568,28 @@ export default function App() {
             toIpcTradeLogQuery(clampedQuery),
           );
           if (
+            isResponseStaleForWorkspace(startWorkspaceGen, clampedRes) ||
             tradeLogGenRef.current !== requestGen ||
             tradeLogQueryKey(tradeLogQueryRef.current) !== clampedQueryKey
           ) {
-            return;
+            return false;
           }
           tradeLogLoadedRef.current = true;
           setTradeLogError(null);
           setTradeLogPage(clampedRes.data);
-          return;
+          return true;
         }
         tradeLogLoadedRef.current = true;
         setTradeLogError(null);
         setTradeLogPage(res.data);
+        return true;
       } catch (err) {
         if (
+          workspaceGenRef.current !== startWorkspaceGen ||
           tradeLogGenRef.current !== requestGen ||
           tradeLogQueryKey(tradeLogQueryRef.current) !== expectedQueryKey
         ) {
-          return;
+          return false;
         }
         const formatted = formatIpcError(err);
         // Clear previous rows and pagination so stale results are never shown
@@ -530,13 +599,17 @@ export default function App() {
         if (!options?.suppressError) {
           setError(formatted);
         }
+        return false;
       } finally {
-        if (tradeLogGenRef.current === requestGen) {
+        if (
+          workspaceGenRef.current === startWorkspaceGen &&
+          tradeLogGenRef.current === requestGen
+        ) {
           setTradeLogLoading(false);
         }
       }
     },
-    [],
+    [isResponseStaleForWorkspace],
   );
 
   const fetchReport = useCallback(
@@ -544,7 +617,8 @@ export default function App() {
       nextQuery: TradeLogFilterState,
       separateSimulation = separateSimulationRef.current,
       options?: { suppressError?: boolean },
-    ) => {
+    ): Promise<boolean> => {
+      const startWorkspaceGen = workspaceGenRef.current;
       const requestGen = ++reportGenRef.current;
       const expectedReportKey = tradeReportQueryKey(
         nextQuery,
@@ -567,27 +641,30 @@ export default function App() {
           toIpcTradeReportQuery(nextQuery, separateSimulation),
         );
         if (
+          isResponseStaleForWorkspace(startWorkspaceGen, res) ||
           reportGenRef.current !== requestGen ||
           tradeReportQueryKey(
             tradeLogQueryRef.current,
             separateSimulationRef.current,
           ) !== expectedReportKey
         ) {
-          return;
+          return false;
         }
         setReportError(null);
         setTradeReport(res.data);
         setLoadedReportKey(expectedReportKey);
         loadedReportKeyRef.current = expectedReportKey;
+        return true;
       } catch (err) {
         if (
+          workspaceGenRef.current !== startWorkspaceGen ||
           reportGenRef.current !== requestGen ||
           tradeReportQueryKey(
             tradeLogQueryRef.current,
             separateSimulationRef.current,
           ) !== expectedReportKey
         ) {
-          return;
+          return false;
         }
         const formatted = formatIpcError(err);
         setTradeReport(null);
@@ -597,13 +674,17 @@ export default function App() {
         if (!options?.suppressError) {
           setError(formatted);
         }
+        return false;
       } finally {
-        if (reportGenRef.current === requestGen) {
+        if (
+          workspaceGenRef.current === startWorkspaceGen &&
+          reportGenRef.current === requestGen
+        ) {
           setReportLoading(false);
         }
       }
     },
-    [],
+    [isResponseStaleForWorkspace],
   );
 
   const loadTradeDetail = useCallback(
@@ -611,6 +692,10 @@ export default function App() {
       expectedIdentity: TradeIdentity,
       options?: { silentInvalidation?: boolean },
     ) => {
+      if (demoBusyRef.current) {
+        return;
+      }
+      const startWorkspaceGen = workspaceGenRef.current;
       const requestGen = ++tradeDetailGenRef.current;
       const targetKey = tradeIdentityKey(expectedIdentity);
       const currentKey = selectedTradeIdentityRef.current
@@ -633,7 +718,11 @@ export default function App() {
           getTradeByIdentity(expectedIdentity),
           getTradeAnnotations(expectedIdentity),
         ]);
-        if (tradeDetailGenRef.current !== requestGen) {
+        if (
+          tradeDetailGenRef.current !== requestGen ||
+          isResponseStaleForWorkspace(startWorkspaceGen, tradeRes) ||
+          isResponseStaleForWorkspace(startWorkspaceGen, annotationsRes)
+        ) {
           return;
         }
         const actualIdentity = tradeIdentityFromTrade(tradeRes.data);
@@ -658,7 +747,10 @@ export default function App() {
         setSelectedTrade(tradeRes.data);
         setSelectedTradeAnnotations(annotationsRes.data);
       } catch (err) {
-        if (tradeDetailGenRef.current !== requestGen) {
+        if (
+          workspaceGenRef.current !== startWorkspaceGen ||
+          tradeDetailGenRef.current !== requestGen
+        ) {
           return;
         }
         if (isTradeIdentityInvalidError(err)) {
@@ -675,28 +767,47 @@ export default function App() {
         setSelectedTradeAnnotations(null);
         setError(formatIpcError(err));
       } finally {
-        if (tradeDetailGenRef.current === requestGen) {
+        if (
+          workspaceGenRef.current === startWorkspaceGen &&
+          tradeDetailGenRef.current === requestGen
+        ) {
           setTradeDetailLoading(false);
           setAnnotationsLoading(false);
         }
       }
     },
-    [],
+    [isResponseStaleForWorkspace],
   );
 
   const refreshTags = useCallback(async () => {
+    const startWorkspaceGen = workspaceGenRef.current;
+    const tagsGen = ++tagsListGenRef.current;
     const res = await listTags();
+    if (
+      tagsListGenRef.current !== tagsGen ||
+      isResponseStaleForWorkspace(startWorkspaceGen, res)
+    ) {
+      return null;
+    }
     tagsLoadedRef.current = true;
     setTags(res.data);
     return res.data;
-  }, []);
+  }, [isResponseStaleForWorkspace]);
 
   const refreshInvalidatedTradeRisks = useCallback(async () => {
+    const startWorkspaceGen = workspaceGenRef.current;
+    const risksGen = ++invalidatedRisksGenRef.current;
     const res = await listTradeRisks(null);
+    if (
+      invalidatedRisksGenRef.current !== risksGen ||
+      isResponseStaleForWorkspace(startWorkspaceGen, res)
+    ) {
+      return;
+    }
     invalidatedRisksLoadedRef.current = true;
     setInvalidatedRisksLoaded(true);
     setInvalidatedTradeRisks(res.data.filter((risk) => risk.tradeId === null));
-  }, []);
+  }, [isResponseStaleForWorkspace]);
 
   const invalidateInFlightInspect = useCallback(
     (clearInspectResult: boolean) => {
@@ -734,21 +845,37 @@ export default function App() {
       return;
     }
     let cancelled = false;
+    const startupWorkspaceGen = workspaceGenRef.current;
     const tradeLogGenAtStartup = tradeLogGenRef.current;
     const reportGenAtStartup = reportGenRef.current;
+    const isStale = (response?: { workspaceEpoch?: number }) =>
+      cancelled || isResponseStaleForWorkspace(startupWorkspaceGen, response);
     (async () => {
       const backupsPromise = listBackups()
         .then((backupsRes) => {
-          if (!cancelled) {
+          if (!isStale(backupsRes)) {
             setBackups(backupsRes.data);
             setBackupError(null);
           }
         })
         .catch((err) => {
-          if (!cancelled) {
+          if (!isStale()) {
             setBackups([]);
             setBackupError(formatIpcError(err));
           }
+        });
+
+      const demoStatusPromise = getDemoStatus()
+        .then((demoRes) => {
+          if (!isStale(demoRes)) {
+            if (!demoBusyRef.current) {
+              syncAuthoritativeWorkspaceEpoch(demoRes);
+            }
+            setDemoStatus(demoRes.data);
+          }
+        })
+        .catch(() => {
+          // Leave default user-mode view when demo status query is not mocked/available.
         });
 
       try {
@@ -767,8 +894,18 @@ export default function App() {
           listImportBatches(false),
           listTags(),
         ]);
-        if (cancelled) {
+        if (
+          isStale(infoRes) ||
+          isStale(accountsRes) ||
+          isStale(instrumentsRes) ||
+          isStale(mappingsRes) ||
+          isStale(batchesRes) ||
+          isStale(tagsRes)
+        ) {
           return;
+        }
+        if (!demoBusyRef.current) {
+          syncAuthoritativeWorkspaceEpoch(infoRes);
         }
         setJournalInfo(infoRes.data);
         applyAccountsList(accountsRes.data);
@@ -788,12 +925,15 @@ export default function App() {
         tagsLoadedRef.current = true;
         setTags(tagsRes.data);
       } catch (err) {
-        if (!cancelled) {
+        if (!isStale()) {
           setError(formatIpcError(err));
         }
       }
-      if (!cancelled) {
-        const startupFetches: Array<Promise<void>> = [backupsPromise];
+      if (!isStale()) {
+        const startupFetches: Array<Promise<unknown>> = [
+          backupsPromise,
+          demoStatusPromise,
+        ];
         if (tradeLogGenRef.current === tradeLogGenAtStartup) {
           startupFetches.push(fetchTradeLog(tradeLogQueryRef.current));
         }
@@ -811,37 +951,69 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [applyAccountsList, applyInstrumentsList, fetchReport, fetchTradeLog]);
+  }, [
+    applyAccountsList,
+    applyInstrumentsList,
+    fetchReport,
+    fetchTradeLog,
+    isResponseStaleForWorkspace,
+    syncAuthoritativeWorkspaceEpoch,
+  ]);
 
   async function refreshJournal(
-    showArchived = includeArchived,
-  ): Promise<AccountRecord[]> {
+    showArchived = includeArchivedRef.current,
+  ): Promise<AccountRecord[] | null> {
+    const startWorkspaceGen = workspaceGenRef.current;
+    const accountsGen = ++accountsListGenRef.current;
     const [infoRes, accountsRes] = await Promise.all([
       getJournalInfo(),
       listAccounts(showArchived),
     ]);
+    if (
+      accountsListGenRef.current !== accountsGen ||
+      isResponseStaleForWorkspace(startWorkspaceGen, infoRes) ||
+      isResponseStaleForWorkspace(startWorkspaceGen, accountsRes)
+    ) {
+      return null;
+    }
     setJournalInfo(infoRes.data);
     applyAccountsList(accountsRes.data);
     return accountsRes.data;
   }
 
-  async function refreshOpenTradeViews() {
+  async function refreshOpenTradeViews(expectedWorkspaceGen?: number) {
+    const startWorkspaceGen = expectedWorkspaceGen ?? workspaceGenRef.current;
+    if (workspaceGenRef.current !== startWorkspaceGen) {
+      return;
+    }
     if (tradeLogLoadedRef.current) {
       await fetchTradeLog(tradeLogQueryRef.current);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
     }
     if (reportLoadedRef.current) {
       await fetchReport(
         tradeLogQueryRef.current,
         separateSimulationRef.current,
       );
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
     }
     if (selectedTradeIdentityRef.current) {
       await loadTradeDetail(selectedTradeIdentityRef.current, {
         silentInvalidation: true,
       });
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
     }
     if (tagsLoadedRef.current) {
       await refreshTags();
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
     }
     if (invalidatedRisksLoadedRef.current) {
       await refreshInvalidatedTradeRisks();
@@ -850,37 +1022,78 @@ export default function App() {
 
   async function refreshVisibleCalculationViews(
     scopeAccountId: string | null = effectiveSelectedAccountId || null,
+    expectedWorkspaceGen?: number,
   ) {
-    await refreshOpenTradeViews();
+    const startWorkspaceGen = expectedWorkspaceGen ?? workspaceGenRef.current;
+    await refreshOpenTradeViews(startWorkspaceGen);
+    if (workspaceGenRef.current !== startWorkspaceGen) {
+      return;
+    }
     if (calculationRef.current !== null) {
-      const scopedCalc = await recalculateTrades(scopeAccountId);
+      const scopedCalc = await recalculateTrades(
+        scopeAccountId,
+        activeWorkspaceEpochRef.current,
+      );
+      if (isResponseStaleForWorkspace(startWorkspaceGen, scopedCalc)) {
+        return;
+      }
       setCalculation(scopedCalc.data);
     }
   }
 
   async function handleCheckBackend() {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
     setLoading(true);
     setError(null);
 
     try {
       const response = await fetchAppStatus();
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setStatus(response);
-      await refreshJournal(includeArchived);
+      await refreshJournal(includeArchivedRef.current);
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setStatus(null);
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleToggleShowArchived(checked: boolean) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const accountsGen = ++accountsListGenRef.current;
+    includeArchivedRef.current = checked;
     setIncludeArchived(checked);
     setError(null);
     try {
       const res = await listAccounts(checked);
+      if (
+        accountsListGenRef.current !== accountsGen ||
+        isResponseStaleForWorkspace(startWorkspaceGen, res)
+      ) {
+        return;
+      }
       applyAccountsList(res.data);
     } catch (err) {
+      if (
+        accountsListGenRef.current !== accountsGen ||
+        workspaceGenRef.current !== startWorkspaceGen
+      ) {
+        return;
+      }
       setError(formatIpcError(err));
     }
   }
@@ -888,65 +1101,119 @@ export default function App() {
   async function handleCreateAccount(
     input: CreateAccountInput,
   ): Promise<boolean> {
+    if (demoBusyRef.current) {
+      return false;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setLoading(true);
     setError(null);
 
     try {
-      await createAccount(input);
-      await refreshJournal(includeArchived);
-      return true;
+      await createAccount(input, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
+      await refreshJournal(includeArchivedRef.current);
+      return workspaceGenRef.current === startWorkspaceGen;
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       setError(formatIpcError(err));
       return false;
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleUpdateAccount(
     input: UpdateAccountInput,
   ): Promise<boolean> {
+    if (demoBusyRef.current) {
+      return false;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setLoading(true);
     setError(null);
 
     try {
-      await updateAccount(input);
-      await refreshJournal(includeArchived);
+      await updateAccount(input, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
+      await refreshJournal(includeArchivedRef.current);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       if (reportLoadedRef.current) {
         await fetchReport(
           tradeLogQueryRef.current,
           separateSimulationRef.current,
         );
       }
-      return true;
+      return workspaceGenRef.current === startWorkspaceGen;
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       setError(formatIpcError(err));
       return false;
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleToggleArchive(account: AccountRecord) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setLoading(true);
     setError(null);
 
     try {
-      await setAccountArchived(account.accountId, !account.isArchived);
-      await refreshJournal(includeArchived);
+      await setAccountArchived(
+        account.accountId,
+        !account.isArchived,
+        expectedEpoch,
+      );
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
+      await refreshJournal(includeArchivedRef.current);
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleDeleteAccount(accountId: string) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setLoading(true);
     setError(null);
 
     try {
-      await deleteAccount(accountId);
+      await deleteAccount(accountId, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       if (selectedAccountId === accountId) {
         setSelectedAccountId("");
       }
@@ -961,107 +1228,203 @@ export default function App() {
         if (tradeLogLoadedRef.current) {
           await fetchTradeLog(nextQuery);
         }
+        if (workspaceGenRef.current !== startWorkspaceGen) {
+          return;
+        }
         if (reportLoadedRef.current) {
           await fetchReport(nextQuery, separateSimulationRef.current);
         }
       }
-      await refreshJournal(includeArchived);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
+      await refreshJournal(includeArchivedRef.current);
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function refreshInstruments() {
+    const startWorkspaceGen = workspaceGenRef.current;
+    const instGen = ++instrumentsListGenRef.current;
     const res = await listInstruments();
+    if (
+      instrumentsListGenRef.current !== instGen ||
+      isResponseStaleForWorkspace(startWorkspaceGen, res)
+    ) {
+      return;
+    }
     applyInstrumentsList(res.data);
   }
 
   async function handleLoadInstruments() {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
     setLoading(true);
     setError(null);
 
     try {
       await refreshInstruments();
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleLoadInvalidatedTradeRisks() {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
     setLoading(true);
     setError(null);
 
     try {
       await refreshInvalidatedTradeRisks();
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleRemoveInvalidatedTradeRisk(
     expectedIdentity: TradeIdentity,
   ) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     const key = tradeIdentityKey(expectedIdentity);
     setRemovingInvalidatedRiskKey(key);
     setError(null);
 
     try {
-      await deleteInvalidatedTradeRisk(expectedIdentity);
+      await deleteInvalidatedTradeRisk(expectedIdentity, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       invalidatedRisksLoadedRef.current = true;
-      await refreshVisibleCalculationViews();
+      await refreshVisibleCalculationViews(
+        effectiveSelectedAccountId || null,
+        startWorkspaceGen,
+      );
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setRemovingInvalidatedRiskKey(null);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setRemovingInvalidatedRiskKey(null);
+      }
     }
   }
 
   async function handleCreateInstrument(
     input: CreateInstrumentInput,
   ): Promise<boolean> {
+    if (demoBusyRef.current) {
+      return false;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
+    const instGen = ++instrumentsListGenRef.current;
     setLoading(true);
     setError(null);
 
     try {
-      await createInstrument(input);
+      await createInstrument(input, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       const [instRes, infoRes] = await Promise.all([
         listInstruments(),
         getJournalInfo(),
       ]);
+      if (
+        instrumentsListGenRef.current !== instGen ||
+        isResponseStaleForWorkspace(startWorkspaceGen, instRes) ||
+        isResponseStaleForWorkspace(startWorkspaceGen, infoRes)
+      ) {
+        return false;
+      }
       applyInstrumentsList(instRes.data);
       setJournalInfo(infoRes.data);
       return true;
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       setError(formatIpcError(err));
       return false;
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleUpdateInstrument(
     input: UpdateInstrumentInput,
   ): Promise<boolean> {
+    if (demoBusyRef.current) {
+      return false;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
+    const instGen = ++instrumentsListGenRef.current;
     setLoading(true);
     setError(null);
 
     try {
-      await updateInstrument(input);
+      await updateInstrument(input, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       const [instRes, infoRes] = await Promise.all([
         listInstruments(),
         getJournalInfo(),
       ]);
+      if (
+        instrumentsListGenRef.current !== instGen ||
+        isResponseStaleForWorkspace(startWorkspaceGen, instRes) ||
+        isResponseStaleForWorkspace(startWorkspaceGen, infoRes)
+      ) {
+        return false;
+      }
       applyInstrumentsList(instRes.data);
       setJournalInfo(infoRes.data);
-      await refreshVisibleCalculationViews();
-      return true;
+      await refreshVisibleCalculationViews(
+        effectiveSelectedAccountId || null,
+        startWorkspaceGen,
+      );
+      return workspaceGenRef.current === startWorkspaceGen;
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       setError(formatIpcError(err));
       if (isInstrumentCurrencyConflictError(err)) {
         try {
@@ -1072,16 +1435,27 @@ export default function App() {
       }
       return false;
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleDeleteInstrument(symbol: string) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
+    const instGen = ++instrumentsListGenRef.current;
     setLoading(true);
     setError(null);
 
     try {
-      await deleteInstrument(symbol);
+      await deleteInstrument(symbol, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       if (previewDefaultContract === symbol) {
         setPreviewDefaultContract("");
         invalidateInFlightPreview(true);
@@ -1097,20 +1471,38 @@ export default function App() {
         if (tradeLogLoadedRef.current) {
           await fetchTradeLog(nextQuery);
         }
+        if (workspaceGenRef.current !== startWorkspaceGen) {
+          return;
+        }
         if (reportLoadedRef.current) {
           await fetchReport(nextQuery, separateSimulationRef.current);
         }
+      }
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
       }
       const [instRes, infoRes] = await Promise.all([
         listInstruments(),
         getJournalInfo(),
       ]);
+      if (
+        instrumentsListGenRef.current !== instGen ||
+        isResponseStaleForWorkspace(startWorkspaceGen, instRes) ||
+        isResponseStaleForWorkspace(startWorkspaceGen, infoRes)
+      ) {
+        return;
+      }
       applyInstrumentsList(instRes.data);
       setJournalInfo(infoRes.data);
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
@@ -1118,6 +1510,9 @@ export default function App() {
     patch: Partial<TradeLogFilterState>,
     resetPage = true,
   ) {
+    if (demoBusyRef.current) {
+      return;
+    }
     const nextQuery: TradeLogFilterState = {
       ...tradeLogQueryRef.current,
       ...patch,
@@ -1140,6 +1535,9 @@ export default function App() {
   }
 
   function handleResetTradeLogFilters() {
+    if (demoBusyRef.current) {
+      return;
+    }
     const nextQuery: TradeLogFilterState = {
       ...INITIAL_TRADE_LOG_QUERY,
       sortBy: tradeLogQueryRef.current.sortBy,
@@ -1155,6 +1553,9 @@ export default function App() {
   }
 
   function handleToggleSeparateSimulation(separate: boolean) {
+    if (demoBusyRef.current) {
+      return;
+    }
     setSeparateSimulationAccounts(separate);
     separateSimulationRef.current = separate;
     if (reportLoadedRef.current || tradeReport !== null || reportError !== null) {
@@ -1173,40 +1574,76 @@ export default function App() {
   }
 
   async function handleLoadTags() {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
     setLoading(true);
     setError(null);
     try {
       await refreshTags();
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleCreateTag(input: CreateTagInput): Promise<boolean> {
+    if (demoBusyRef.current) {
+      return false;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setLoading(true);
     setError(null);
     try {
-      await createTag(input);
+      await createTag(input, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       await refreshTags();
-      return true;
+      return workspaceGenRef.current === startWorkspaceGen;
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       setError(formatIpcError(err));
       return false;
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleRenameTag(input: RenameTagInput): Promise<boolean> {
+    if (demoBusyRef.current) {
+      return false;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setLoading(true);
     setError(null);
     try {
-      await renameTag(input);
+      await renameTag(input, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       await refreshTags();
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       if (tradeLogLoadedRef.current) {
         await fetchTradeLog(tradeLogQueryRef.current);
+      }
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
       }
       if (reportLoadedRef.current) {
         await fetchReport(
@@ -1214,26 +1651,45 @@ export default function App() {
           separateSimulationRef.current,
         );
       }
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       if (selectedTradeIdentityRef.current) {
         await loadTradeDetail(selectedTradeIdentityRef.current, {
           silentInvalidation: true,
         });
       }
-      return true;
+      return workspaceGenRef.current === startWorkspaceGen;
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return false;
+      }
       setError(formatIpcError(err));
       return false;
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleDeleteTag(tagId: number) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setLoading(true);
     setError(null);
     try {
-      await deleteTag(tagId);
+      await deleteTag(tagId, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       await refreshTags();
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       let queryToFetch = tradeLogQueryRef.current;
       if (queryToFetch.tagIds.includes(tagId)) {
         queryToFetch = {
@@ -1247,8 +1703,14 @@ export default function App() {
       if (tradeLogLoadedRef.current) {
         await fetchTradeLog(queryToFetch);
       }
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       if (reportLoadedRef.current) {
         await fetchReport(queryToFetch, separateSimulationRef.current);
+      }
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
       }
       if (selectedTradeIdentityRef.current) {
         await loadTradeDetail(selectedTradeIdentityRef.current, {
@@ -1256,13 +1718,21 @@ export default function App() {
         });
       }
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   function handleToggleTagFilterFromManagement(tagId: number) {
+    if (demoBusyRef.current) {
+      return;
+    }
     const current = tradeLogQueryRef.current;
     const exists = current.tagIds.includes(tagId);
     const nextTagIds = exists
@@ -1272,6 +1742,11 @@ export default function App() {
   }
 
   async function handleAttachTag(input: TradeTagMutationInput) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     const targetIdentity = input.expectedIdentity;
     const targetKey = tradeIdentityKey(targetIdentity);
     const detailGenAtStart = tradeDetailGenRef.current;
@@ -1288,7 +1763,10 @@ export default function App() {
     beginAnnotationMutation(targetKey);
     setError(null);
     try {
-      const res = await attachTradeTag(input);
+      const res = await attachTradeTag(input, expectedEpoch);
+      if (isResponseStaleForWorkspace(startWorkspaceGen, res)) {
+        return;
+      }
       const isStillDisplayedTrade =
         tradeDetailGenRef.current === detailGenAtStart &&
         tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
@@ -1301,8 +1779,14 @@ export default function App() {
       if (tagsLoadedRef.current) {
         await refreshTags();
       }
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       if (tradeLogLoadedRef.current) {
         await fetchTradeLog(tradeLogQueryRef.current);
+      }
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
       }
       if (reportLoadedRef.current) {
         await fetchReport(
@@ -1311,6 +1795,9 @@ export default function App() {
         );
       }
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       const isStillDisplayedTrade =
         tradeDetailGenRef.current === detailGenAtStart &&
         tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
@@ -1318,15 +1805,22 @@ export default function App() {
         if (isStillDisplayedTrade) {
           handleCloseTradeDetail();
         }
-        await refreshOpenTradeViews();
+        await refreshOpenTradeViews(startWorkspaceGen);
       }
       setError(formatIpcError(err));
     } finally {
-      endAnnotationMutation(targetKey);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        endAnnotationMutation(targetKey);
+      }
     }
   }
 
   async function handleDetachTag(input: TradeTagMutationInput) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     const targetIdentity = input.expectedIdentity;
     const targetKey = tradeIdentityKey(targetIdentity);
     const detailGenAtStart = tradeDetailGenRef.current;
@@ -1343,7 +1837,10 @@ export default function App() {
     beginAnnotationMutation(targetKey);
     setError(null);
     try {
-      const res = await detachTradeTag(input);
+      const res = await detachTradeTag(input, expectedEpoch);
+      if (isResponseStaleForWorkspace(startWorkspaceGen, res)) {
+        return;
+      }
       const isStillDisplayedTrade =
         tradeDetailGenRef.current === detailGenAtStart &&
         tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
@@ -1356,8 +1853,14 @@ export default function App() {
       if (tagsLoadedRef.current) {
         await refreshTags();
       }
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       if (tradeLogLoadedRef.current) {
         await fetchTradeLog(tradeLogQueryRef.current);
+      }
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
       }
       if (reportLoadedRef.current) {
         await fetchReport(
@@ -1366,6 +1869,9 @@ export default function App() {
         );
       }
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       const isStillDisplayedTrade =
         tradeDetailGenRef.current === detailGenAtStart &&
         tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
@@ -1373,15 +1879,22 @@ export default function App() {
         if (isStillDisplayedTrade) {
           handleCloseTradeDetail();
         }
-        await refreshOpenTradeViews();
+        await refreshOpenTradeViews(startWorkspaceGen);
       }
       setError(formatIpcError(err));
     } finally {
-      endAnnotationMutation(targetKey);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        endAnnotationMutation(targetKey);
+      }
     }
   }
 
   async function handleSaveNote(input: SetTradeNoteInput) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     const targetIdentity = input.expectedIdentity;
     const targetKey = tradeIdentityKey(targetIdentity);
     const detailGenAtStart = tradeDetailGenRef.current;
@@ -1398,7 +1911,10 @@ export default function App() {
     beginAnnotationMutation(targetKey);
     setError(null);
     try {
-      const res = await setTradeNote(input);
+      const res = await setTradeNote(input, expectedEpoch);
+      if (isResponseStaleForWorkspace(startWorkspaceGen, res)) {
+        return;
+      }
       const noteMatchesTarget =
         res.data.accountId === targetIdentity.accountId &&
         res.data.contract === targetIdentity.contract &&
@@ -1425,6 +1941,9 @@ export default function App() {
         await fetchTradeLog(tradeLogQueryRef.current);
       }
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       const isStillDisplayedTrade =
         tradeDetailGenRef.current === detailGenAtStart &&
         tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
@@ -1432,15 +1951,22 @@ export default function App() {
         if (isStillDisplayedTrade) {
           handleCloseTradeDetail();
         }
-        await refreshOpenTradeViews();
+        await refreshOpenTradeViews(startWorkspaceGen);
       }
       setError(formatIpcError(err));
     } finally {
-      endAnnotationMutation(targetKey);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        endAnnotationMutation(targetKey);
+      }
     }
   }
 
   async function handleDeleteNote(expectedIdentity: TradeIdentity) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     const targetIdentity = expectedIdentity;
     const targetKey = tradeIdentityKey(targetIdentity);
     const detailGenAtStart = tradeDetailGenRef.current;
@@ -1457,7 +1983,10 @@ export default function App() {
     beginAnnotationMutation(targetKey);
     setError(null);
     try {
-      await deleteTradeNote(targetIdentity);
+      const res = await deleteTradeNote(targetIdentity, expectedEpoch);
+      if (isResponseStaleForWorkspace(startWorkspaceGen, res)) {
+        return;
+      }
       const isStillDisplayedTrade =
         tradeDetailGenRef.current === detailGenAtStart &&
         tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
@@ -1472,6 +2001,9 @@ export default function App() {
         await fetchTradeLog(tradeLogQueryRef.current);
       }
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       const isStillDisplayedTrade =
         tradeDetailGenRef.current === detailGenAtStart &&
         tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
@@ -1479,15 +2011,22 @@ export default function App() {
         if (isStillDisplayedTrade) {
           handleCloseTradeDetail();
         }
-        await refreshOpenTradeViews();
+        await refreshOpenTradeViews(startWorkspaceGen);
       }
       setError(formatIpcError(err));
     } finally {
-      endAnnotationMutation(targetKey);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        endAnnotationMutation(targetKey);
+      }
     }
   }
 
   async function handleSetTradeRisk(input: TradeRiskInput) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     const expectedIdentity = input.expectedIdentity;
     const detailGenAtStart = tradeDetailGenRef.current;
     setSavingRisk(true);
@@ -1505,24 +2044,43 @@ export default function App() {
         );
         return;
       }
-      await setTradeRisk(input);
-      await refreshVisibleCalculationViews();
+      await setTradeRisk(input, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
+      await refreshVisibleCalculationViews(
+        effectiveSelectedAccountId || null,
+        startWorkspaceGen,
+      );
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       if (
         isTradeIdentityInvalidError(err) &&
         tradeDetailGenRef.current === detailGenAtStart &&
         tradeIdentitiesEqual(selectedTradeIdentityRef.current, expectedIdentity)
       ) {
         handleCloseTradeDetail();
-        await refreshVisibleCalculationViews();
+        await refreshVisibleCalculationViews(
+          effectiveSelectedAccountId || null,
+          startWorkspaceGen,
+        );
       }
       setError(formatIpcError(err));
     } finally {
-      setSavingRisk(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setSavingRisk(false);
+      }
     }
   }
 
   async function handleDeleteTradeRisk(expectedIdentity: TradeIdentity) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     const detailGenAtStart = tradeDetailGenRef.current;
     setSavingRisk(true);
     setError(null);
@@ -1539,38 +2097,68 @@ export default function App() {
         );
         return;
       }
-      await deleteTradeRisk(expectedIdentity);
-      await refreshVisibleCalculationViews();
+      await deleteTradeRisk(expectedIdentity, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
+      await refreshVisibleCalculationViews(
+        effectiveSelectedAccountId || null,
+        startWorkspaceGen,
+      );
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       if (
         isTradeIdentityInvalidError(err) &&
         tradeDetailGenRef.current === detailGenAtStart &&
         tradeIdentitiesEqual(selectedTradeIdentityRef.current, expectedIdentity)
       ) {
         handleCloseTradeDetail();
-        await refreshVisibleCalculationViews();
+        await refreshVisibleCalculationViews(
+          effectiveSelectedAccountId || null,
+          startWorkspaceGen,
+        );
       }
       setError(formatIpcError(err));
     } finally {
-      setSavingRisk(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setSavingRisk(false);
+      }
     }
   }
 
   async function handleRecalculate() {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setLoading(true);
     setError(null);
 
     try {
       const filterAccount = effectiveSelectedAccountId || null;
-      const result = await recalculateTrades(filterAccount);
+      const result = await recalculateTrades(filterAccount, expectedEpoch);
+      if (isResponseStaleForWorkspace(startWorkspaceGen, result)) {
+        return;
+      }
       setCalculation(result.data);
       const infoRes = await getJournalInfo();
+      if (isResponseStaleForWorkspace(startWorkspaceGen, infoRes)) {
+        return;
+      }
       setJournalInfo(infoRes.data);
-      await refreshOpenTradeViews();
+      await refreshOpenTradeViews(startWorkspaceGen);
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
@@ -1582,7 +2170,15 @@ export default function App() {
   }
 
   async function refreshImportMappings() {
+    const startWorkspaceGen = workspaceGenRef.current;
+    const mappingsGen = ++importMappingsGenRef.current;
     const res = await listImportMappings();
+    if (
+      importMappingsGenRef.current !== mappingsGen ||
+      isResponseStaleForWorkspace(startWorkspaceGen, res)
+    ) {
+      return;
+    }
     setImportMappings(res.data);
     if (res.data.length > 0) {
       const current = res.data.find((m) => m.mappingId === selectedMappingId);
@@ -1596,15 +2192,24 @@ export default function App() {
   }
 
   async function handleLoadImportMappings() {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
     setLoading(true);
     setError(null);
 
     try {
       await refreshImportMappings();
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
@@ -1677,6 +2282,7 @@ export default function App() {
       | { kind: "inlineBytes"; label: string; bytesBase64: string },
     csvFormat?: CsvFormatConfig,
   ) {
+    const startWorkspaceGen = workspaceGenRef.current;
     const requestGen = ++inspectRequestGenRef.current;
     setCsvInspectLoading(true);
     setError(null);
@@ -1688,18 +2294,27 @@ export default function App() {
           maxSampleRows: 5,
         },
       });
-      if (inspectRequestGenRef.current !== requestGen) {
+      if (
+        inspectRequestGenRef.current !== requestGen ||
+        isResponseStaleForWorkspace(startWorkspaceGen, response)
+      ) {
         return;
       }
       setCsvInspectResult(response.data);
     } catch (err) {
-      if (inspectRequestGenRef.current !== requestGen) {
+      if (
+        inspectRequestGenRef.current !== requestGen ||
+        workspaceGenRef.current !== startWorkspaceGen
+      ) {
         return;
       }
       setCsvInspectResult(null);
       setError(formatIpcError(err));
     } finally {
-      if (inspectRequestGenRef.current === requestGen) {
+      if (
+        inspectRequestGenRef.current === requestGen &&
+        workspaceGenRef.current === startWorkspaceGen
+      ) {
         setCsvInspectLoading(false);
       }
     }
@@ -1723,13 +2338,27 @@ export default function App() {
   }
 
   async function handleSaveCustomMapping() {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     invalidateInFlightPreview(true);
     setLoading(true);
     setError(null);
 
     try {
-      const saved = await saveImportMapping({ mappingJson: mappingJsonDraft });
+      const saved = await saveImportMapping(
+        { mappingJson: mappingJsonDraft },
+        expectedEpoch,
+      );
+      if (isResponseStaleForWorkspace(startWorkspaceGen, saved)) {
+        return;
+      }
       await refreshImportMappings();
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setSelectedMappingId(saved.data.mappingId);
       setMappingJsonDraft(saved.data.mappingJson);
       setUseInlineMappingJson(false);
@@ -1738,26 +2367,47 @@ export default function App() {
       );
       resetPreviewAndAnswers();
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleDeleteCustomMapping(mappingId: string) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     invalidateInFlightPreview(true);
     setLoading(true);
     setError(null);
 
     try {
-      await deleteImportMapping(mappingId);
+      await deleteImportMapping(mappingId, expectedEpoch);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       await refreshImportMappings();
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setImportNotice(`Deleted saved column mapping '${mappingId}'.`);
       resetPreviewAndAnswers();
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
@@ -1868,6 +2518,7 @@ export default function App() {
       dstResolutions?: Record<string, DstResolutionChoice>;
     },
   ) {
+    const startWorkspaceGen = workspaceGenRef.current;
     const requestGen = ++previewRequestGenRef.current;
     setPreviewLoading(true);
     setError(null);
@@ -1921,52 +2572,93 @@ export default function App() {
     try {
       setImportNotice(null);
       const response = await previewCsvImport(requestPayload);
-      if (previewRequestGenRef.current !== requestGen) {
+      if (
+        previewRequestGenRef.current !== requestGen ||
+        isResponseStaleForWorkspace(startWorkspaceGen, response)
+      ) {
         return;
       }
       setCsvPreview(response.data);
       setCsvPreviewRequest(requestPayload);
     } catch (err) {
-      if (previewRequestGenRef.current !== requestGen) {
+      if (
+        previewRequestGenRef.current !== requestGen ||
+        workspaceGenRef.current !== startWorkspaceGen
+      ) {
         return;
       }
       setError(formatIpcError(err));
     } finally {
-      if (previewRequestGenRef.current === requestGen) {
+      if (
+        previewRequestGenRef.current === requestGen &&
+        workspaceGenRef.current === startWorkspaceGen
+      ) {
         setPreviewLoading(false);
       }
     }
   }
 
-  async function refreshImportBatches(showUndone = includeUndoneBatches) {
+  async function refreshImportBatches(
+    showUndone = includeUndoneBatchesRef.current,
+    expectedWorkspaceGen?: number,
+  ) {
+    const startWorkspaceGen = expectedWorkspaceGen ?? workspaceGenRef.current;
+    const batchesGen = ++importBatchesGenRef.current;
     const res = await listImportBatches(showUndone);
+    if (
+      importBatchesGenRef.current !== batchesGen ||
+      isResponseStaleForWorkspace(startWorkspaceGen, res)
+    ) {
+      return;
+    }
     setImportBatches(res.data);
   }
 
   async function handleLoadImportBatches() {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
     setLoading(true);
     setError(null);
     try {
-      await refreshImportBatches(includeUndoneBatches);
+      await refreshImportBatches(
+        includeUndoneBatchesRef.current,
+        startWorkspaceGen,
+      );
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setLoading(false);
+      }
     }
   }
 
   async function handleToggleShowUndoneBatches(checked: boolean) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    includeUndoneBatchesRef.current = checked;
     setIncludeUndoneBatches(checked);
     setError(null);
     try {
-      await refreshImportBatches(checked);
+      await refreshImportBatches(checked, startWorkspaceGen);
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     }
   }
 
   async function handleConfirmCsvImport() {
     if (
+      demoBusyRef.current ||
       !csvPreview ||
       !csvPreviewRequest ||
       !csvPreview.databaseStateFingerprint ||
@@ -1975,21 +2667,30 @@ export default function App() {
     ) {
       return;
     }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setConfirmLoading(true);
     setError(null);
     setImportNotice(null);
 
     try {
-      const response = await confirmCsvImport({
-        source: csvPreviewRequest.source,
-        mapping: csvPreviewRequest.mapping,
-        options: csvPreviewRequest.options,
-        expectation: {
-          expectedDatabaseStateFingerprint: csvPreview.databaseStateFingerprint,
-          expectedSourceSha256: csvPreview.sourceSha256,
-          expectedDecisionFingerprint: csvPreview.decisionFingerprint,
+      const response = await confirmCsvImport(
+        {
+          source: csvPreviewRequest.source,
+          mapping: csvPreviewRequest.mapping,
+          options: csvPreviewRequest.options,
+          expectation: {
+            expectedDatabaseStateFingerprint:
+              csvPreview.databaseStateFingerprint,
+            expectedSourceSha256: csvPreview.sourceSha256,
+            expectedDecisionFingerprint: csvPreview.decisionFingerprint,
+          },
         },
-      });
+        expectedEpoch,
+      );
+      if (isResponseStaleForWorkspace(startWorkspaceGen, response)) {
+        return;
+      }
       const result = response.data;
       if (result.status === "committed" && result.batch) {
         setImportNotice(
@@ -2001,88 +2702,165 @@ export default function App() {
         );
       }
       invalidateInFlightPreview(true);
-      const accountsRes = await listAccounts(includeArchived);
+      const accountsGen = ++accountsListGenRef.current;
+      const accountsRes = await listAccounts(includeArchivedRef.current);
+      if (
+        accountsListGenRef.current !== accountsGen ||
+        isResponseStaleForWorkspace(startWorkspaceGen, accountsRes)
+      ) {
+        return;
+      }
       applyAccountsList(accountsRes.data);
       const scopeAccountId = accountsRes.data.some(
         (account) => account.accountId === selectedAccountId,
       )
         ? selectedAccountId
         : null;
-      const scopedCalc = await recalculateTrades(scopeAccountId);
+      const scopedCalc = await recalculateTrades(scopeAccountId, expectedEpoch);
+      if (isResponseStaleForWorkspace(startWorkspaceGen, scopedCalc)) {
+        return;
+      }
       setCalculation(scopedCalc.data);
       const [infoRes] = await Promise.all([
         getJournalInfo(),
-        refreshImportBatches(includeUndoneBatches),
+        refreshImportBatches(
+          includeUndoneBatchesRef.current,
+          startWorkspaceGen,
+        ),
       ]);
+      if (isResponseStaleForWorkspace(startWorkspaceGen, infoRes)) {
+        return;
+      }
       setJournalInfo(infoRes.data);
-      await refreshOpenTradeViews();
+      await refreshOpenTradeViews(startWorkspaceGen);
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setConfirmLoading(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setConfirmLoading(false);
+      }
     }
   }
 
   async function handleUndoImportBatch(batchId: string) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setUndoingBatchId(batchId);
     setError(null);
     setImportNotice(null);
 
     try {
-      const response = await undoImportBatch(batchId);
+      const response = await undoImportBatch(batchId, expectedEpoch);
+      if (isResponseStaleForWorkspace(startWorkspaceGen, response)) {
+        return;
+      }
       const result = response.data;
       setImportNotice(
         `Undid batch ${result.batch.batchId}: removed ${result.removedExecutions} execution(s) and restored previous calculation state.`,
       );
       invalidateInFlightPreview(true);
-      const accountsRes = await listAccounts(includeArchived);
+      const accountsGen = ++accountsListGenRef.current;
+      const accountsRes = await listAccounts(includeArchivedRef.current);
+      if (
+        accountsListGenRef.current !== accountsGen ||
+        isResponseStaleForWorkspace(startWorkspaceGen, accountsRes)
+      ) {
+        return;
+      }
       applyAccountsList(accountsRes.data);
       const scopeAccountId = accountsRes.data.some(
         (account) => account.accountId === selectedAccountId,
       )
         ? selectedAccountId
         : null;
-      const scopedCalc = await recalculateTrades(scopeAccountId);
+      const scopedCalc = await recalculateTrades(scopeAccountId, expectedEpoch);
+      if (isResponseStaleForWorkspace(startWorkspaceGen, scopedCalc)) {
+        return;
+      }
       setCalculation(scopedCalc.data);
       const [infoRes] = await Promise.all([
         getJournalInfo(),
-        refreshImportBatches(includeUndoneBatches),
+        refreshImportBatches(
+          includeUndoneBatchesRef.current,
+          startWorkspaceGen,
+        ),
       ]);
+      if (isResponseStaleForWorkspace(startWorkspaceGen, infoRes)) {
+        return;
+      }
       setJournalInfo(infoRes.data);
-      await refreshOpenTradeViews();
+      await refreshOpenTradeViews(startWorkspaceGen);
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setError(formatIpcError(err));
     } finally {
-      setUndoingBatchId(null);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setUndoingBatchId(null);
+      }
     }
   }
 
-  async function refreshBackupsList() {
+  async function refreshBackupsList(expectedWorkspaceGen?: number) {
+    const startWorkspaceGen = expectedWorkspaceGen ?? workspaceGenRef.current;
     const res = await listBackups();
+    if (isResponseStaleForWorkspace(startWorkspaceGen, res)) {
+      return res.data;
+    }
     setBackups(res.data);
     return res.data;
   }
 
   async function handleRefreshBackups() {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
     setBackupBusy(true);
     setBackupError(null);
     try {
-      await refreshBackupsList();
+      await refreshBackupsList(startWorkspaceGen);
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setBackupError(formatIpcError(err));
     } finally {
-      setBackupBusy(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setBackupBusy(false);
+      }
     }
   }
 
   async function handleCreateBackup(downloadCopy: boolean) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setBackupBusy(true);
     setBackupError(null);
     setBackupNotice(null);
     try {
-      const res = await createBackup({ includeBytes: downloadCopy });
+      const res = await createBackup(
+        { includeBytes: downloadCopy },
+        expectedEpoch,
+      );
+      if (isResponseStaleForWorkspace(startWorkspaceGen, res)) {
+        return;
+      }
       const record = res.data.backup;
-      await refreshBackupsList();
+      await refreshBackupsList(startWorkspaceGen);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       if (downloadCopy && res.data.bytesBase64) {
         const bytes = base64ToBytes(res.data.bytesBase64);
         triggerBlobDownload(
@@ -2098,18 +2876,30 @@ export default function App() {
         );
       }
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setBackupError(formatIpcError(err));
     } finally {
-      setBackupBusy(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setBackupBusy(false);
+      }
     }
   }
 
   async function handleDownloadManagedBackup(backupId: string) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
     setBackupBusy(true);
     setBackupError(null);
     setBackupNotice(null);
     try {
       const res = await downloadBackup(backupId);
+      if (isResponseStaleForWorkspace(startWorkspaceGen, res)) {
+        return;
+      }
       if (res.data.bytesBase64) {
         const bytes = base64ToBytes(res.data.bytesBase64);
         triggerBlobDownload(
@@ -2121,13 +2911,22 @@ export default function App() {
         `Downloaded backup ${res.data.backup.backupId} (Schema v${res.data.backup.schemaVersion}).`,
       );
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setBackupError(formatIpcError(err));
     } finally {
-      setBackupBusy(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setBackupBusy(false);
+      }
     }
   }
 
   async function inspectCandidateBackup(source: BackupSource) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
     const gen = ++backupInspectGenRef.current;
     setBackupBusy(true);
     setBackupError(null);
@@ -2136,26 +2935,39 @@ export default function App() {
     setPendingBackupSource(null);
     try {
       const res = await inspectBackup({ source });
-      if (backupInspectGenRef.current !== gen) {
+      if (
+        backupInspectGenRef.current !== gen ||
+        isResponseStaleForWorkspace(startWorkspaceGen, res)
+      ) {
         return;
       }
       setBackupInspection(res.data);
       setPendingBackupSource(source);
     } catch (err) {
-      if (backupInspectGenRef.current !== gen) {
+      if (
+        backupInspectGenRef.current !== gen ||
+        workspaceGenRef.current !== startWorkspaceGen
+      ) {
         return;
       }
       setBackupInspection(null);
       setPendingBackupSource(null);
       setBackupError(formatIpcError(err));
     } finally {
-      if (backupInspectGenRef.current === gen) {
+      if (
+        backupInspectGenRef.current === gen &&
+        workspaceGenRef.current === startWorkspaceGen
+      ) {
         setBackupBusy(false);
       }
     }
   }
 
   async function handleBackupFileSelected(file: File) {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
     const gen = ++backupInspectGenRef.current;
     setBackupError(null);
     setBackupNotice(null);
@@ -2176,7 +2988,10 @@ export default function App() {
     setBackupBusy(true);
     try {
       const bytes = await readFileBytes(file);
-      if (backupInspectGenRef.current !== gen) {
+      if (
+        backupInspectGenRef.current !== gen ||
+        workspaceGenRef.current !== startWorkspaceGen
+      ) {
         return;
       }
       if (bytes.byteLength === 0) {
@@ -2199,20 +3014,29 @@ export default function App() {
         bytesBase64: bytesToBase64(bytes),
       };
       const res = await inspectBackup({ source });
-      if (backupInspectGenRef.current !== gen) {
+      if (
+        backupInspectGenRef.current !== gen ||
+        isResponseStaleForWorkspace(startWorkspaceGen, res)
+      ) {
         return;
       }
       setBackupInspection(res.data);
       setPendingBackupSource(source);
     } catch (err) {
-      if (backupInspectGenRef.current !== gen) {
+      if (
+        backupInspectGenRef.current !== gen ||
+        workspaceGenRef.current !== startWorkspaceGen
+      ) {
         return;
       }
       setBackupInspection(null);
       setPendingBackupSource(null);
       setBackupError(formatIpcError(err));
     } finally {
-      if (backupInspectGenRef.current === gen) {
+      if (
+        backupInspectGenRef.current === gen &&
+        workspaceGenRef.current === startWorkspaceGen
+      ) {
         setBackupBusy(false);
       }
     }
@@ -2228,20 +3052,28 @@ export default function App() {
   }
 
   async function handleConfirmRestore() {
-    if (!pendingBackupSource || !backupInspection) {
+    if (demoBusyRef.current || !pendingBackupSource || !backupInspection) {
       return;
     }
+    const startWorkspaceGen = workspaceGenRef.current;
+    const expectedEpoch = activeWorkspaceEpochRef.current;
     setRestoreBusy(true);
     setBackupError(null);
     setBackupNotice(null);
     setError(null);
     try {
-      const res = await restoreBackup({
-        source: pendingBackupSource,
-        options: {
-          expectedSha256: backupInspection.sha256,
+      const res = await restoreBackup(
+        {
+          source: pendingBackupSource,
+          options: {
+            expectedSha256: backupInspection.sha256,
+          },
         },
-      });
+        expectedEpoch,
+      );
+      if (isResponseStaleForWorkspace(startWorkspaceGen, res)) {
+        return;
+      }
       const result = res.data;
       setBackupInspection(null);
       setPendingBackupSource(null);
@@ -2255,9 +3087,15 @@ export default function App() {
       let backupListError: string | null = null;
       const backupsRefreshPromise = listBackups()
         .then((backupsRes) => {
+          if (isResponseStaleForWorkspace(startWorkspaceGen, backupsRes)) {
+            return;
+          }
           setBackups(backupsRes.data);
         })
         .catch((err) => {
+          if (workspaceGenRef.current !== startWorkspaceGen) {
+            return;
+          }
           setBackups([]);
           backupListError = formatIpcError(err);
         });
@@ -2269,12 +3107,21 @@ export default function App() {
         batchesRes,
         tagsRes,
       ] = await Promise.all([
-        listAccounts(includeArchived),
+        listAccounts(includeArchivedRef.current),
         listInstruments(),
         listImportMappings(),
-        listImportBatches(includeUndoneBatches),
+        listImportBatches(includeUndoneBatchesRef.current),
         listTags(),
       ]);
+      if (
+        isResponseStaleForWorkspace(startWorkspaceGen, accountsRes) ||
+        isResponseStaleForWorkspace(startWorkspaceGen, instrumentsRes) ||
+        isResponseStaleForWorkspace(startWorkspaceGen, mappingsRes) ||
+        isResponseStaleForWorkspace(startWorkspaceGen, batchesRes) ||
+        isResponseStaleForWorkspace(startWorkspaceGen, tagsRes)
+      ) {
+        return;
+      }
       setJournalInfo(result.journalInfo);
       applyAccountsList(accountsRes.data);
       applyInstrumentsList(instrumentsRes.data);
@@ -2300,7 +3147,7 @@ export default function App() {
       };
       tradeLogQueryRef.current = resetQuery;
       setTradeLogQuery(resetQuery);
-      const refreshTasks: Array<Promise<void>> = [backupsRefreshPromise];
+      const refreshTasks: Array<Promise<unknown>> = [backupsRefreshPromise];
       if (tradeLogLoadedRef.current) {
         refreshTasks.push(fetchTradeLog(resetQuery));
       }
@@ -2313,19 +3160,31 @@ export default function App() {
         refreshTasks.push(refreshInvalidatedTradeRisks());
       }
       await Promise.all(refreshTasks);
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
 
       setBackupError(backupListError);
       setBackupNotice(
         `Restored journal from Schema v${result.restoredFromSchemaVersion} (${result.journalInfo.tradeCount} trade(s)). Automatic pre-restore backup saved as ${result.preRestoreBackup.backupId}.`,
       );
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setBackupError(formatIpcError(err));
     } finally {
-      setRestoreBusy(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setRestoreBusy(false);
+      }
     }
   }
 
   async function handleExportCsv() {
+    if (demoBusyRef.current) {
+      return;
+    }
+    const startWorkspaceGen = workspaceGenRef.current;
     setExportBusy(true);
     setBackupError(null);
     setBackupNotice(null);
@@ -2344,6 +3203,9 @@ export default function App() {
         sortBy: current.sortBy,
         sortDirection: current.sortDirection,
       });
+      if (isResponseStaleForWorkspace(startWorkspaceGen, res)) {
+        return;
+      }
       setLastCsvExport(res.data);
       triggerBlobDownload(
         res.data.suggestedFileName,
@@ -2353,9 +3215,14 @@ export default function App() {
         `Exported ${res.data.rowCount} row(s) to ${res.data.suggestedFileName} (${res.data.sanitizedCellCount} formula cell(s) neutralized).`,
       );
     } catch (err) {
+      if (workspaceGenRef.current !== startWorkspaceGen) {
+        return;
+      }
       setBackupError(formatIpcError(err));
     } finally {
-      setExportBusy(false);
+      if (workspaceGenRef.current === startWorkspaceGen) {
+        setExportBusy(false);
+      }
     }
   }
 
@@ -2369,13 +3236,343 @@ export default function App() {
     );
   }
 
+  async function reloadWorkspaceAfterModeSwitch(
+    nextJournalInfo: JournalInfo | null,
+  ): Promise<boolean> {
+    // Invalidate all in-flight requests from the previous workspace and
+    // synchronously clear ALL workspace-specific data, busy flags, CSV
+    // buffers, previews, backup inspections, and child editor state BEFORE
+    // awaiting any backend load. That guarantees:
+    // 1. An interrupted backup inspection never leaves backup controls stuck
+    //    disabled across workspace switches.
+    // 2. If any refresh request for the new workspace fails, zero records from
+    //    the previous journal remain displayed under the new workspace banner.
+    // 3. Delayed responses from the previous workspace (accounts, Show archived,
+    //    import batches, tags, trades, reports, backups) are strictly discarded.
+    // 4. Switch initialization is bound strictly to this workspace epoch and
+    //    cannot be cancelled by unrelated UI state changes.
+    const switchGen = ++workspaceGenRef.current;
+    accountsListGenRef.current += 1;
+    instrumentsListGenRef.current += 1;
+    importMappingsGenRef.current += 1;
+    importBatchesGenRef.current += 1;
+    tagsListGenRef.current += 1;
+    invalidatedRisksGenRef.current += 1;
+    csvLoadGenRef.current += 1;
+    backupInspectGenRef.current += 1;
+    tradeLogGenRef.current += 1;
+    reportGenRef.current += 1;
+    tradeDetailGenRef.current += 1;
+    setWorkspaceEpoch((prev) => prev + 1);
+    setLoading(false);
+
+    setJournalInfo(nextJournalInfo);
+    setAccounts([]);
+    setInstruments([]);
+    setImportMappings([]);
+    setImportBatches([]);
+    setTags([]);
+    tagsLoadedRef.current = false;
+    setBackups([]);
+
+    const resetQuery: TradeLogFilterState = {
+      ...INITIAL_TRADE_LOG_QUERY,
+    };
+    tradeLogQueryRef.current = resetQuery;
+    setTradeLogQuery(resetQuery);
+    setTradeLogPage(null);
+    setTradeLogError(null);
+    setTradeLogLoading(false);
+    tradeLogLoadedRef.current = false;
+
+    setTradeReport(null);
+    setLoadedReportKey(null);
+    loadedReportKeyRef.current = null;
+    setReportError(null);
+    setReportLoading(false);
+    reportLoadedRef.current = false;
+
+    setCsvFileLoading(false);
+    setCsvLabel("synthetic.csv");
+    setCsvContent("");
+    setCsvRawBytesBase64(null);
+    setCsvByteLength(null);
+    setCsvHasInvalidUtf8(false);
+    setPreviewDefaultAccountId("");
+    setPreviewDefaultContract("");
+    setSelectedAccountId("");
+    setSelectedMappingId("generic-executions-iso");
+    setMappingJsonDraft("");
+    setUseInlineMappingJson(false);
+    setUndoingBatchId(null);
+    invalidateInFlightInspect(true);
+    resetPreviewAndAnswers();
+
+    setCalculation(null);
+    calculationRef.current = null;
+    setSelectedTradeIdentity(null);
+    selectedTradeIdentityRef.current = null;
+    setSelectedTrade(null);
+    setSelectedTradeAnnotations(null);
+    setTradeDetailLoading(false);
+    setAnnotationsLoading(false);
+    setSavingRisk(false);
+    setMutatingAnnotationCounts({});
+    setInvalidatedTradeRisks([]);
+    setInvalidatedRisksLoaded(false);
+    invalidatedRisksLoadedRef.current = false;
+    setRemovingInvalidatedRiskKey(null);
+
+    setBackupBusy(false);
+    setExportBusy(false);
+    setBackupInspection(null);
+    setPendingBackupSource(null);
+    setLastCsvExport(null);
+    setImportNotice(null);
+    setBackupNotice(null);
+    setBackupError(null);
+    setError(null);
+
+    const backupsRefreshPromise = listBackups()
+      .then((backupsRes) => {
+        if (isResponseStaleForWorkspace(switchGen, backupsRes)) {
+          return;
+        }
+        setBackups(backupsRes.data);
+        setBackupError(null);
+      })
+      .catch((err) => {
+        if (workspaceGenRef.current !== switchGen) {
+          return;
+        }
+        setBackups([]);
+        setBackupError(formatIpcError(err));
+      });
+
+    const accountsGen = ++accountsListGenRef.current;
+
+    const [accountsRes, instrumentsRes, mappingsRes, batchesRes, tagsRes] =
+      await Promise.all([
+        listAccounts(includeArchivedRef.current),
+        listInstruments(),
+        listImportMappings(),
+        listImportBatches(includeUndoneBatchesRef.current),
+        listTags(),
+      ]);
+
+    if (
+      isResponseStaleForWorkspace(switchGen, accountsRes) ||
+      isResponseStaleForWorkspace(switchGen, instrumentsRes) ||
+      isResponseStaleForWorkspace(switchGen, mappingsRes) ||
+      isResponseStaleForWorkspace(switchGen, batchesRes) ||
+      isResponseStaleForWorkspace(switchGen, tagsRes)
+    ) {
+      return false;
+    }
+
+    if (accountsListGenRef.current === accountsGen) {
+      applyAccountsList(accountsRes.data);
+    }
+    applyInstrumentsList(instrumentsRes.data);
+    setImportMappings(mappingsRes.data);
+    if (mappingsRes.data.length > 0) {
+      const defaultMapping =
+        mappingsRes.data.find(
+          (m) => m.mappingId === "generic-executions-iso",
+        ) ?? mappingsRes.data[0];
+      setSelectedMappingId(defaultMapping.mappingId);
+      setMappingJsonDraft(defaultMapping.mappingJson);
+      setUseInlineMappingJson(false);
+    }
+    setImportBatches(batchesRes.data);
+    tagsLoadedRef.current = true;
+    setTags(tagsRes.data);
+
+    const [tradeLogOk, reportOk] = await Promise.all([
+      fetchTradeLog(resetQuery),
+      fetchReport(resetQuery, separateSimulationRef.current),
+      backupsRefreshPromise,
+    ]);
+
+    return workspaceGenRef.current === switchGen && tradeLogOk && reportOk;
+  }
+
+  async function syncWorkspaceAfterDemoTransitionError(
+    expectedMode: WorkspaceMode,
+  ) {
+    try {
+      const statusRes = await getDemoStatus();
+      syncAuthoritativeWorkspaceEpoch(statusRes);
+      setDemoStatus(statusRes.data);
+      if (statusRes.data.activeMode !== expectedMode) {
+        let nextInfo: JournalInfo | null = null;
+        try {
+          const infoRes = await getJournalInfo();
+          syncAuthoritativeWorkspaceEpoch(infoRes);
+          nextInfo = infoRes.data;
+        } catch {
+          nextInfo = null;
+        }
+        await reloadWorkspaceAfterModeSwitch(nextInfo);
+      }
+    } catch {
+      // Preserve the original transition error if status reconciliation fails.
+    }
+  }
+
+  async function handleEnterDemoMode() {
+    let expectedMode: WorkspaceMode = demoStatus?.activeMode ?? "user";
+    demoBusyRef.current = true;
+    setDemoBusy(true);
+    setDemoError(null);
+    setDemoNotice(null);
+    try {
+      const res = await enterDemoMode();
+      syncAuthoritativeWorkspaceEpoch(res);
+      expectedMode = res.data.status.activeMode;
+      setDemoStatus(res.data.status);
+      const initialized = await reloadWorkspaceAfterModeSwitch(
+        res.data.journalInfo,
+      );
+      if (initialized) {
+        setDemoNotice(
+          res.data.seededFresh
+            ? `Entered Demo Mode with fresh synthetic data (seed ${res.data.status.demoSeed}, ${res.data.journalInfo.tradeCount} trade(s)). Your own journal is separate and untouched.`
+            : `Entered Demo Mode (seed ${res.data.status.demoSeed}, ${res.data.journalInfo.tradeCount} trade(s)). Your own journal is separate and untouched.`,
+        );
+      }
+    } catch (err) {
+      setDemoError(formatIpcError(err));
+      await syncWorkspaceAfterDemoTransitionError(expectedMode);
+    } finally {
+      demoBusyRef.current = false;
+      setDemoBusy(false);
+    }
+  }
+
+  async function handleExitDemoMode() {
+    let expectedMode: WorkspaceMode = demoStatus?.activeMode ?? "user";
+    demoBusyRef.current = true;
+    setDemoBusy(true);
+    setDemoError(null);
+    setDemoNotice(null);
+    try {
+      const res = await exitDemoMode();
+      syncAuthoritativeWorkspaceEpoch(res);
+      expectedMode = res.data.status.activeMode;
+      setDemoStatus(res.data.status);
+      const initialized = await reloadWorkspaceAfterModeSwitch(
+        res.data.journalInfo,
+      );
+      if (initialized) {
+        setDemoNotice(
+          `Returned to your journal (${res.data.journalInfo.tradeCount} trade(s)). Isolated demo data remains separate.`,
+        );
+      }
+    } catch (err) {
+      setDemoError(formatIpcError(err));
+      await syncWorkspaceAfterDemoTransitionError(expectedMode);
+    } finally {
+      demoBusyRef.current = false;
+      setDemoBusy(false);
+    }
+  }
+
+  async function handleResetDemoMode() {
+    let expectedMode: WorkspaceMode = demoStatus?.activeMode ?? "user";
+    demoBusyRef.current = true;
+    setDemoBusy(true);
+    setDemoError(null);
+    setDemoNotice(null);
+    try {
+      const res = await resetDemoMode();
+      syncAuthoritativeWorkspaceEpoch(res);
+      expectedMode = res.data.status.activeMode;
+      setDemoStatus(res.data.status);
+      const initialized = await reloadWorkspaceAfterModeSwitch(
+        res.data.journalInfo,
+      );
+      if (initialized) {
+        setDemoNotice(
+          `Reset Demo Mode to fresh synthetic data (seed ${res.data.status.demoSeed}, ${res.data.journalInfo.tradeCount} trade(s)). Your own journal was not touched.`,
+        );
+      }
+    } catch (err) {
+      setDemoError(formatIpcError(err));
+      await syncWorkspaceAfterDemoTransitionError(expectedMode);
+    } finally {
+      demoBusyRef.current = false;
+      setDemoBusy(false);
+    }
+  }
+
+  async function handleRemoveDemoData() {
+    let expectedMode: WorkspaceMode = demoStatus?.activeMode ?? "user";
+    demoBusyRef.current = true;
+    setDemoBusy(true);
+    setDemoError(null);
+    setDemoNotice(null);
+    try {
+      const res = await removeDemoData();
+      syncAuthoritativeWorkspaceEpoch(res);
+      expectedMode = res.data.status.activeMode;
+      setDemoStatus(res.data.status);
+      let initialized = true;
+      if (res.data.switchedToUserJournal) {
+        initialized = await reloadWorkspaceAfterModeSwitch(
+          res.data.journalInfo,
+        );
+      } else {
+        setJournalInfo(res.data.journalInfo);
+      }
+      if (initialized) {
+        setDemoNotice(
+          `Removed isolated demo data (${res.data.removedDemoDatabase ? "demo database removed" : "no demo database present"}, ${res.data.removedDemoBackups} demo backup(s) removed). Your own journal was not modified.`,
+        );
+      }
+    } catch (err) {
+      setDemoError(formatIpcError(err));
+      await syncWorkspaceAfterDemoTransitionError(expectedMode);
+    } finally {
+      demoBusyRef.current = false;
+      setDemoBusy(false);
+    }
+  }
+
   return (
     <main className="app-shell">
       <section className="card">
+        {demoBusy && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="workspace-switch-status"
+            className="panel workspace-switch-status"
+          >
+            Switching journal workspace and loading data...
+          </div>
+        )}
+        <div
+          data-testid="workspace-content-root"
+          className="workspace-content-root"
+          inert={demoBusy || undefined}
+          aria-busy={demoBusy || undefined}
+        >
+          <fieldset
+            className="workspace-content-fieldset"
+            disabled={demoBusy}
+          >
         <header className="card-header">
           <div className="header-top-row">
             <div>
-              <span className="badge">Local SQLite Storage</span>
+              <div className="header-badges">
+                <span className="badge">Local SQLite Storage</span>
+                {demoStatus?.activeMode === "demo" && (
+                  <span className="badge badge-demo">
+                    Demo Mode · Synthetic Data
+                  </span>
+                )}
+              </div>
               <h1>FillJournal</h1>
               <p className="subtitle">
                 Local-first desktop trading journal powered by Rust, SQLite WAL,
@@ -2399,6 +3596,7 @@ export default function App() {
           </div>
 
           <nav className="section-nav" aria-label="Workspace sections">
+            <a href="#demo-mode">Demo Mode</a>
             <a href="#trade-log">Trade Log</a>
             <a href="#reports">Reports</a>
             <a href="#tags">Tags</a>
@@ -2411,12 +3609,23 @@ export default function App() {
           </nav>
         </header>
 
+        <DemoModeBanner
+          demoStatus={demoStatus}
+          busy={demoBusy || loading || confirmLoading || restoreBusy}
+          notice={demoNotice}
+          error={demoError}
+          onEnterDemo={() => void handleEnterDemoMode()}
+          onExitDemo={() => void handleExitDemoMode()}
+          onResetDemo={() => void handleResetDemoMode()}
+          onRemoveDemo={() => void handleRemoveDemoData()}
+        />
+
         <div className="actions">
           <button
             type="button"
             className="primary-button"
             onClick={handleCheckBackend}
-            disabled={loading}
+            disabled={loading || demoBusy}
           >
             {loading ? "Working..." : "Check Rust Backend"}
           </button>
@@ -2424,7 +3633,7 @@ export default function App() {
             type="button"
             className="secondary-button"
             onClick={handleRecalculate}
-            disabled={loading}
+            disabled={loading || demoBusy}
           >
             Recalculate Trades
           </button>
@@ -2505,16 +3714,21 @@ export default function App() {
         )}
 
         <TradeLogView
+          key={`trade-log-${workspaceEpoch}`}
           accounts={accounts}
           instruments={instruments}
           tags={tags}
           query={tradeLogQuery}
           pageData={tradeLogPage}
           queryError={tradeLogError}
-          loading={tradeLogLoading}
+          loading={tradeLogLoading || demoBusy}
           selectedTradeIdentity={selectedTradeIdentity}
           onQueryChange={handleTradeLogQueryChange}
-          onRefresh={() => void fetchTradeLog(tradeLogQuery)}
+          onRefresh={() => {
+            if (!demoBusyRef.current) {
+              void fetchTradeLog(tradeLogQuery);
+            }
+          }}
           onResetFilters={handleResetTradeLogFilters}
           onSelectTrade={(identity) => void loadTradeDetail(identity)}
         />
@@ -2522,17 +3736,17 @@ export default function App() {
         <TradeDetailView
           key={
             selectedTradeIdentity
-              ? tradeIdentityKey(selectedTradeIdentity)
-              : "closed"
+              ? `${workspaceEpoch}:${tradeIdentityKey(selectedTradeIdentity)}`
+              : `closed-${workspaceEpoch}`
           }
           trade={selectedTrade}
           expectedIdentity={selectedTradeIdentity}
           annotations={selectedTradeAnnotations}
           annotationsLoading={annotationsLoading}
           availableTags={tags}
-          loading={tradeDetailLoading}
-          savingRisk={savingRisk}
-          mutatingAnnotations={mutatingSelectedAnnotations}
+          loading={tradeDetailLoading || demoBusy}
+          savingRisk={savingRisk || demoBusy}
+          mutatingAnnotations={mutatingSelectedAnnotations || demoBusy}
           onClose={handleCloseTradeDetail}
           onSetTradeRisk={handleSetTradeRisk}
           onDeleteTradeRisk={handleDeleteTradeRisk}
@@ -2543,6 +3757,7 @@ export default function App() {
         />
 
         <ReportsSection
+          key={`reports-${workspaceEpoch}`}
           report={
             loadedReportKey ===
             tradeReportQueryKey(tradeLogQuery, separateSimulationAccounts)
@@ -2550,7 +3765,7 @@ export default function App() {
               : null
           }
           reportError={reportError}
-          loading={reportLoading}
+          loading={reportLoading || demoBusy}
           separateSimulationAccounts={separateSimulationAccounts}
           activeFilters={{
             accountId: tradeLogQuery.accountId,
@@ -2563,18 +3778,21 @@ export default function App() {
           }}
           tags={tags}
           onToggleSeparateSimulation={handleToggleSeparateSimulation}
-          onRefresh={() =>
-            void fetchReport(
-              tradeLogQueryRef.current,
-              separateSimulationRef.current,
-            )
-          }
+          onRefresh={() => {
+            if (!demoBusyRef.current) {
+              void fetchReport(
+                tradeLogQueryRef.current,
+                separateSimulationRef.current,
+              );
+            }
+          }}
         />
 
         <TagManagementSection
+          key={`tags-${workspaceEpoch}`}
           tags={tags}
           activeFilterTagIds={tradeLogQuery.tagIds}
-          loading={loading || anyAnnotationMutating}
+          loading={loading || anyAnnotationMutating || demoBusy}
           onLoadTags={() => void handleLoadTags()}
           onCreateTag={handleCreateTag}
           onRenameTag={handleRenameTag}
@@ -2583,9 +3801,10 @@ export default function App() {
         />
 
         <AccountManagementSection
+          key={`accounts-${workspaceEpoch}`}
           accounts={accounts}
           includeArchived={includeArchived}
-          loading={loading}
+          loading={loading || demoBusy}
           onToggleShowArchived={(checked) =>
             void handleToggleShowArchived(checked)
           }
@@ -2596,11 +3815,12 @@ export default function App() {
         />
 
         <InstrumentManagementSection
+          key={`instruments-${workspaceEpoch}`}
           instruments={instruments}
           invalidatedRisks={invalidatedTradeRisks}
           invalidatedRisksLoaded={invalidatedRisksLoaded}
           removingInvalidatedRiskKey={removingInvalidatedRiskKey}
-          loading={loading}
+          loading={loading || demoBusy}
           onLoadInstruments={() => void handleLoadInstruments()}
           onLoadInvalidatedRisks={() => void handleLoadInvalidatedTradeRisks()}
           onCreateInstrument={handleCreateInstrument}
@@ -2612,6 +3832,7 @@ export default function App() {
         />
 
         <CsvImportSection
+          key={`csv-import-${workspaceEpoch}`}
           accounts={accounts}
           instruments={instruments}
           importMappings={importMappings}
@@ -2631,7 +3852,8 @@ export default function App() {
           abbreviationResolutions={abbreviationResolutions}
           dstResolutions={dstResolutions}
           csvPreview={csvPreview}
-          loading={loading}
+          loading={loading || demoBusy}
+          workspaceSwitching={demoBusy}
           previewLoading={previewLoading}
           confirmLoading={confirmLoading}
           csvFileLoading={csvFileLoading}
@@ -2704,9 +3926,10 @@ export default function App() {
         />
 
         <ImportHistorySection
+          key={`import-batches-${workspaceEpoch}`}
           batches={importBatches}
           includeUndone={includeUndoneBatches}
-          loading={loading}
+          loading={loading || demoBusy}
           confirmLoading={confirmLoading}
           undoingBatchId={undoingBatchId}
           onToggleShowUndone={(checked) =>
@@ -2717,11 +3940,13 @@ export default function App() {
         />
 
         <BackupRestoreExportSection
+          key={`backup-restore-export-${workspaceEpoch}`}
           backups={backups}
           backupInspection={backupInspection}
           backupBusy={backupBusy}
           restoreBusy={restoreBusy}
           exportBusy={exportBusy}
+          workspaceSwitching={demoBusy}
           csvExportDataset={csvExportDataset}
           lastCsvExport={lastCsvExport}
           backupNotice={backupNotice}
@@ -2757,8 +3982,14 @@ export default function App() {
             <select
               aria-label="Recalculate scope"
               value={effectiveSelectedAccountId}
-              onChange={(event) => setSelectedAccountId(event.target.value)}
-              disabled={loading || confirmLoading || undoingBatchId !== null}
+              onChange={(event) => {
+                if (!demoBusyRef.current) {
+                  setSelectedAccountId(event.target.value);
+                }
+              }}
+              disabled={
+                loading || confirmLoading || undoingBatchId !== null || demoBusy
+              }
             >
               <option value="">All accounts</option>
               {accounts.map((account) => (
@@ -2844,6 +4075,8 @@ export default function App() {
             </div>
           )}
         </section>
+          </fieldset>
+        </div>
       </section>
     </main>
   );

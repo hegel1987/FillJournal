@@ -672,6 +672,16 @@ impl JournalStore {
         })
     }
 
+    /// Returns `(tag_count, trade_note_count)` inside a strictly read-only
+    /// SQLite snapshot.
+    pub fn annotation_counts(&self) -> Result<(u64, u64), StorageError> {
+        let _query_only = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
+        let _snapshot = ReadSnapshotGuard::enter(&self.conn)?;
+        let tag_count = count_table(&self.conn, "tags")?;
+        let note_count = count_table(&self.conn, "trade_notes")?;
+        Ok((tag_count, note_count))
+    }
+
     /// Runs SQLite `PRAGMA integrity_check` and `PRAGMA foreign_key_check`.
     pub fn integrity_check(&self) -> Result<(), StorageError> {
         let mut stmt = self.conn.prepare("PRAGMA integrity_check;")?;

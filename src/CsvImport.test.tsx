@@ -879,7 +879,7 @@ describe("Phase 11 CSV Import UI End-to-End", () => {
           });
         }
         if (cmd === "v1_undo_import_batch") {
-          expect(args).toEqual({ batchId });
+          expect(args).toEqual({ batchId, expectedWorkspaceEpoch: 1 });
           batches = batches.map((b) =>
             b.batchId === batchId
               ? {
