@@ -921,6 +921,23 @@ describe("Phase 11 CSV Import UI End-to-End", () => {
             },
           });
         }
+        if (cmd === "v1_query_report") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              separateSimulationAccounts: true,
+              isEmpty: true,
+              totalTradeCount: 0,
+              liveTradeCount: 0,
+              simulationTradeCount: 0,
+              missingCostTradeCount: 0,
+              missingFeeTradeCount: 0,
+              currencies: [],
+              sections: [],
+            },
+          });
+        }
         if (cmd === "v1_get_trade_by_identity") {
           const expected = args?.expectedIdentity as TradeIdentity;
           const found = tradesInDb.find((t) =>
@@ -1547,6 +1564,23 @@ describe("Phase 11 CSV Import UI End-to-End", () => {
               hasNextPage: false,
               accountIds: [],
               instruments: [],
+            },
+          });
+        }
+        if (cmd === "v1_query_report") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              separateSimulationAccounts: true,
+              isEmpty: true,
+              totalTradeCount: 0,
+              liveTradeCount: 0,
+              simulationTradeCount: 0,
+              missingCostTradeCount: 0,
+              missingFeeTradeCount: 0,
+              currencies: [],
+              sections: [],
             },
           });
         }

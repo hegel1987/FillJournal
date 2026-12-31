@@ -5,9 +5,11 @@ use std::str::FromStr;
 
 use filljournal_calc::{
     calculate_positions_and_trades, calculate_positions_and_trades_with_risks,
-    parse_contract_multiplier, parse_fill_cost, parse_fill_price, parse_fill_quantity,
-    parse_initial_risk, CalculationOutput, ContractSpec, Decimal, Fill, LegRole, MonetaryAmount,
-    Position, PositionSide, RMultiple, Side, Trade, TradeLeg, TradeRisk, TradeStatus, UtcTimestamp,
+    calculate_trade_report, extract_realized_events_from_legs, parse_contract_multiplier,
+    parse_fill_cost, parse_fill_price, parse_fill_quantity, parse_initial_risk, CalculationOutput,
+    ContractSpec, Decimal, Fill, LegRole, MonetaryAmount, Position, PositionSide, RMultiple,
+    ReportLegInput, ReportOptions, ReportTag, ReportTradeInput, Side, Trade, TradeLeg, TradeReport,
+    TradeRisk, TradeStatus, UtcTimestamp,
 };
 use filljournal_import::{
     builtin_csv_mappings, get_builtin_csv_mapping, is_builtin_mapping_id, CsvImporter,
@@ -35,10 +37,12 @@ use crate::models::{
     ImportCommitStatus, ImportConfirmationExpectation, InstrumentRecord, JournalInfo, NewFillInput,
     RenameTagInput, SaveImportMappingInput, SetTradeNoteInput, SortDirection, StoredFill,
     StoredImportMapping, StoredTradeRisk, TagFilterMode, TagRecord, TagSummary, TradeAnnotations,
-    TradeIdentity, TradeLogEntry, TradeLogPage, TradeLogQuery, TradeNoteRecord, TradeRiskAnchor,
-    TradeRiskInput, TradeSortField, TradeTagMutationInput, UndoImportBatchResult,
+    TradeIdentity, TradeLogEntry, TradeLogPage, TradeLogQuery, TradeNoteRecord, TradeReportQuery,
+    TradeRiskAnchor, TradeRiskInput, TradeSortField, TradeTagMutationInput, UndoImportBatchResult,
     UpdateAccountInput, UpdateInstrumentInput, MAX_SAFE_SEQUENCE, MAX_TRADE_LOG_PAGE_SIZE,
 };
+
+type TradeAnchorKey = (String, String, String);
 
 /// Local SQLite journal store backed by WAL mode, foreign keys, versioned
 /// migrations, exact `TEXT` decimal storage, and `filljournal-calc` trade
@@ -1657,120 +1661,40 @@ impl JournalStore {
                 detail: format!("page_size must be between 1 and {MAX_TRADE_LOG_PAGE_SIZE}"),
             });
         }
-        if let Some(account_id) = query.account_id.as_deref() {
-            validate_identifier("account_id", account_id)?;
-        }
-        if let Some(instrument) = query.instrument.as_deref() {
-            validate_identifier("instrument", instrument)?;
-        }
-        let mut filter_tag_ids = BTreeSet::new();
-        for &tag_id in &query.tag_ids {
-            filter_tag_ids.insert(validate_tag_id("tag_ids", tag_id)?);
-        }
 
-        let from_ts = query
-            .date_from
-            .as_deref()
-            .map(|raw| parse_utc_date_bound("date_from", raw, false))
-            .transpose()?;
-        let to_ts = query
-            .date_to
-            .as_deref()
-            .map(|raw| parse_utc_date_bound("date_to", raw, true))
-            .transpose()?;
-        if let (Some(from), Some(to)) = (from_ts, to_ts) {
-            if from > to {
-                return Err(StorageError::Validation {
-                    field: "date_from",
-                    detail: "date_from must not be after date_to".to_string(),
-                });
-            }
-        }
-
-        let (from_secs, from_nanos) = match from_ts {
-            Some(ts) => (
-                Some(
-                    i64::try_from(ts.as_unix_secs()).map_err(|_| StorageError::Validation {
-                        field: "date_from",
-                        detail: "date_from seconds outside 64-bit signed integer range".to_string(),
-                    })?,
-                ),
-                Some(i64::from(ts.subsec_nanos())),
-            ),
-            None => (None, None),
-        };
-        let (to_secs, to_nanos) = match to_ts {
-            Some(ts) => (
-                Some(
-                    i64::try_from(ts.as_unix_secs()).map_err(|_| StorageError::Validation {
-                        field: "date_to",
-                        detail: "date_to seconds outside 64-bit signed integer range".to_string(),
-                    })?,
-                ),
-                Some(i64::from(ts.subsec_nanos())),
-            ),
-            None => (None, None),
-        };
-        let status_str = query.status.map(trade_status_as_str);
+        let filter = validate_trade_filter(
+            query.account_id.as_deref(),
+            query.instrument.as_deref(),
+            query.status,
+            query.date_from.as_deref(),
+            query.date_to.as_deref(),
+            &query.tag_ids,
+            query.tag_match_mode,
+        )?;
 
         let _query_only = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
         let _snapshot = ReadSnapshotGuard::enter(&self.conn)?;
 
-        let mut tags_by_anchor: BTreeMap<(String, String, String), Vec<TagSummary>> =
-            BTreeMap::new();
+        let mut tags_by_anchor = self.load_active_trade_tags()?;
         let mut notes_by_anchor: BTreeSet<(String, String, String)> = BTreeSet::new();
         if self.schema_version >= 4 {
-            {
-                let mut tag_stmt = self.conn.prepare(
-                    "SELECT tt.account_id, tt.contract, tt.opening_fill_id, tg.tag_id, tg.name
-                     FROM trade_tags tt
-                     INNER JOIN tags tg ON tg.tag_id = tt.tag_id
-                     INNER JOIN trades t
-                       ON t.account_id = tt.account_id
-                      AND t.contract = tt.contract
-                      AND t.opening_fill_id = tt.opening_fill_id
-                     ORDER BY tt.account_id ASC,
-                              tt.contract ASC,
-                              tt.opening_fill_id ASC,
-                              tg.normalized_name ASC,
-                              tg.tag_id ASC;",
-                )?;
-                let tag_rows = tag_stmt.query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
-                })?;
-                for row in tag_rows {
-                    let (account_id, contract, opening_fill_id, tag_id, name) = row?;
-                    tags_by_anchor
-                        .entry((account_id, contract, opening_fill_id))
-                        .or_default()
-                        .push(TagSummary { tag_id, name });
-                }
-            }
-            {
-                let mut note_stmt = self.conn.prepare(
-                    "SELECT tn.account_id, tn.contract, tn.opening_fill_id
-                     FROM trade_notes tn
-                     INNER JOIN trades t
-                       ON t.account_id = tn.account_id
-                      AND t.contract = tn.contract
-                      AND t.opening_fill_id = tn.opening_fill_id;",
-                )?;
-                let note_rows = note_stmt.query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?;
-                for row in note_rows {
-                    notes_by_anchor.insert(row?);
-                }
+            let mut note_stmt = self.conn.prepare(
+                "SELECT tn.account_id, tn.contract, tn.opening_fill_id
+                 FROM trade_notes tn
+                 INNER JOIN trades t
+                   ON t.account_id = tn.account_id
+                  AND t.contract = tn.contract
+                  AND t.opening_fill_id = tn.opening_fill_id;",
+            )?;
+            let note_rows = note_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in note_rows {
+                notes_by_anchor.insert(row?);
             }
         }
 
@@ -1805,13 +1729,13 @@ impl JournalStore {
 
         let rows = stmt.query_map(
             params![
-                query.account_id.as_deref(),
-                query.instrument.as_deref(),
-                status_str,
-                from_secs,
-                from_nanos,
-                to_secs,
-                to_nanos,
+                filter.account_id,
+                filter.instrument,
+                filter.status_str,
+                filter.from_secs,
+                filter.from_nanos,
+                filter.to_secs,
+                filter.to_nanos,
             ],
             read_trade_log_row,
         )?;
@@ -1827,18 +1751,8 @@ impl JournalStore {
                 item.entry.opening_fill_id.clone(),
             );
             let trade_tags = tags_by_anchor.remove(&anchor_key).unwrap_or_default();
-            if !filter_tag_ids.is_empty() {
-                let matches_tags = match query.tag_match_mode {
-                    TagFilterMode::All => filter_tag_ids
-                        .iter()
-                        .all(|req_id| trade_tags.iter().any(|tag| tag.tag_id == *req_id)),
-                    TagFilterMode::Any => filter_tag_ids
-                        .iter()
-                        .any(|req_id| trade_tags.iter().any(|tag| tag.tag_id == *req_id)),
-                };
-                if !matches_tags {
-                    continue;
-                }
+            if !trade_matches_tag_filter(&trade_tags, &filter.tag_ids, filter.tag_match_mode) {
+                continue;
             }
             item.entry.tags = trade_tags;
             item.entry.has_note = notes_by_anchor.contains(&anchor_key);
@@ -1883,6 +1797,207 @@ impl JournalStore {
             account_ids: account_ids.into_iter().collect(),
             instruments: instruments.into_iter().collect(),
         })
+    }
+
+    /// Calculates an aggregated performance report over persisted recalculated
+    /// trades matching `query` in strictly read-only mode, delegating all
+    /// numerical aggregation to `filljournal-calc`.
+    ///
+    /// Uses the exact same filter validation, SQL predicate, and tag-matching
+    /// logic as [`Self::query_trades`] so report totals match trade log totals
+    /// for the same filter. Simulation accounts are separated by default and
+    /// currencies are never summed together without conversion.
+    pub fn query_report(&self, query: &TradeReportQuery) -> Result<TradeReport, StorageError> {
+        let filter = validate_trade_filter(
+            query.account_id.as_deref(),
+            query.instrument.as_deref(),
+            query.status,
+            query.date_from.as_deref(),
+            query.date_to.as_deref(),
+            &query.tag_ids,
+            query.tag_match_mode,
+        )?;
+
+        let _query_only = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
+        let _snapshot = ReadSnapshotGuard::enter(&self.conn)?;
+
+        let mut tags_by_anchor = self.load_active_trade_tags()?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT t.trade_id, t.account_id, a.display_name, a.account_kind,
+                    t.contract, t.instrument, t.currency, t.status,
+                    t.opened_at_utc, t.closed_at_utc,
+                    (SELECT tl.timestamp_utc
+                     FROM trade_legs tl
+                     WHERE tl.trade_id = t.trade_id
+                       AND tl.role IN ('partialClose', 'close', 'reversalClose')
+                     ORDER BY tl.leg_index DESC
+                     LIMIT 1),
+                    t.exit_quantity, t.realized_gross_pnl,
+                    t.realized_commission_state, t.realized_commission,
+                    t.realized_fee_state, t.realized_fee,
+                    t.realized_cost_state, t.realized_cost,
+                    t.realized_net_pnl_state, t.realized_net_pnl,
+                    t.open_commission_state, t.open_commission,
+                    t.open_fee_state, t.open_fee,
+                    t.open_cost_state, t.open_cost,
+                    t.r_multiple_state, t.r_multiple,
+                    t.has_missing_fee, t.has_missing_cost,
+                    t.opening_fill_id
+             FROM trades t
+             INNER JOIN accounts a ON a.account_id = t.account_id
+             WHERE (?1 IS NULL OR t.account_id = ?1)
+               AND (?2 IS NULL OR t.contract = ?2 OR t.instrument = ?2)
+               AND (?3 IS NULL OR t.status = ?3)
+               AND (?4 IS NULL OR t.opened_at_secs > ?4
+                    OR (t.opened_at_secs = ?4 AND t.opened_at_subsec_nanos >= ?5))
+               AND (?6 IS NULL OR t.opened_at_secs < ?6
+                    OR (t.opened_at_secs = ?6 AND t.opened_at_subsec_nanos <= ?7));",
+        )?;
+
+        let rows = stmt.query_map(
+            params![
+                filter.account_id,
+                filter.instrument,
+                filter.status_str,
+                filter.from_secs,
+                filter.from_nanos,
+                filter.to_secs,
+                filter.to_nanos,
+            ],
+            read_report_trade_row,
+        )?;
+
+        let mut report_inputs = Vec::new();
+        for row in rows {
+            let (mut input, opening_fill_id) = row??;
+            let anchor_key = (
+                input.account_id.clone(),
+                input.contract.clone(),
+                opening_fill_id,
+            );
+            let trade_tags = tags_by_anchor.remove(&anchor_key).unwrap_or_default();
+            if !trade_matches_tag_filter(&trade_tags, &filter.tag_ids, filter.tag_match_mode) {
+                continue;
+            }
+            input.tags = trade_tags
+                .into_iter()
+                .map(|tag| ReportTag {
+                    tag_id: tag.tag_id,
+                    name: tag.name,
+                })
+                .collect();
+            report_inputs.push(input);
+        }
+
+        if !report_inputs.is_empty() {
+            let matched_ids: BTreeSet<&str> = report_inputs
+                .iter()
+                .map(|input| input.trade_id.as_str())
+                .collect();
+            let mut legs_by_trade: BTreeMap<String, Vec<ReportLegInput>> = BTreeMap::new();
+            let mut leg_stmt = self.conn.prepare(
+                "SELECT tl.trade_id, tl.leg_index, tl.fill_id, tl.sequence,
+                        tl.timestamp_utc, tl.role, tl.quantity,
+                        tl.allocated_commission_state, tl.allocated_commission,
+                        tl.allocated_fee_state, tl.allocated_fee,
+                        tl.realized_gross_pnl,
+                        tl.realized_cost_state, tl.realized_cost,
+                        tl.realized_net_pnl_state, tl.realized_net_pnl
+                 FROM trade_legs tl
+                 INNER JOIN trades t ON t.trade_id = tl.trade_id
+                 WHERE (?1 IS NULL OR t.account_id = ?1)
+                   AND (?2 IS NULL OR t.contract = ?2 OR t.instrument = ?2)
+                   AND (?3 IS NULL OR t.status = ?3)
+                   AND (?4 IS NULL OR t.opened_at_secs > ?4
+                        OR (t.opened_at_secs = ?4 AND t.opened_at_subsec_nanos >= ?5))
+                   AND (?6 IS NULL OR t.opened_at_secs < ?6
+                        OR (t.opened_at_secs = ?6 AND t.opened_at_subsec_nanos <= ?7))
+                 ORDER BY tl.trade_id ASC, tl.leg_index ASC;",
+            )?;
+            let leg_rows = leg_stmt.query_map(
+                params![
+                    filter.account_id,
+                    filter.instrument,
+                    filter.status_str,
+                    filter.from_secs,
+                    filter.from_nanos,
+                    filter.to_secs,
+                    filter.to_nanos,
+                ],
+                read_report_leg_row,
+            )?;
+            for leg_row in leg_rows {
+                let (trade_id, leg_input) = leg_row??;
+                if matched_ids.contains(trade_id.as_str()) {
+                    legs_by_trade.entry(trade_id).or_default().push(leg_input);
+                }
+            }
+
+            for input in &mut report_inputs {
+                if let Some(legs) = legs_by_trade.remove(&input.trade_id) {
+                    input.realized_events = extract_realized_events_from_legs(
+                        &input.account_id,
+                        &input.contract,
+                        &input.trade_id,
+                        &legs,
+                        input.realized_gross_pnl,
+                        input.realized_commission,
+                        input.realized_fee,
+                        input.realized_cost,
+                        input.realized_net_pnl,
+                    )?;
+                }
+            }
+        }
+
+        let report = calculate_trade_report(
+            &report_inputs,
+            &ReportOptions {
+                separate_simulation_accounts: query.separate_simulation_accounts,
+            },
+        )?;
+        Ok(report)
+    }
+
+    fn load_active_trade_tags(
+        &self,
+    ) -> Result<BTreeMap<TradeAnchorKey, Vec<TagSummary>>, StorageError> {
+        let mut tags_by_anchor: BTreeMap<TradeAnchorKey, Vec<TagSummary>> = BTreeMap::new();
+        if self.schema_version < 4 {
+            return Ok(tags_by_anchor);
+        }
+        let mut tag_stmt = self.conn.prepare(
+            "SELECT tt.account_id, tt.contract, tt.opening_fill_id, tg.tag_id, tg.name
+             FROM trade_tags tt
+             INNER JOIN tags tg ON tg.tag_id = tt.tag_id
+             INNER JOIN trades t
+               ON t.account_id = tt.account_id
+              AND t.contract = tt.contract
+              AND t.opening_fill_id = tt.opening_fill_id
+             ORDER BY tt.account_id ASC,
+                      tt.contract ASC,
+                      tt.opening_fill_id ASC,
+                      tg.normalized_name ASC,
+                      tg.tag_id ASC;",
+        )?;
+        let tag_rows = tag_stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in tag_rows {
+            let (account_id, contract, opening_fill_id, tag_id, name) = row?;
+            tags_by_anchor
+                .entry((account_id, contract, opening_fill_id))
+                .or_default()
+                .push(TagSummary { tag_id, name });
+        }
+        Ok(tags_by_anchor)
     }
 
     /// Reads persisted recalculated open positions from SQLite, optionally
@@ -4850,6 +4965,282 @@ fn compare_trade_log_rows(
         })
         .then_with(|| lhs.entry.opening_fill_id.cmp(&rhs.entry.opening_fill_id))
         .then_with(|| lhs.entry.trade_id.cmp(&rhs.entry.trade_id))
+}
+
+struct ValidatedTradeFilter<'a> {
+    account_id: Option<&'a str>,
+    instrument: Option<&'a str>,
+    status_str: Option<&'static str>,
+    from_secs: Option<i64>,
+    from_nanos: Option<i64>,
+    to_secs: Option<i64>,
+    to_nanos: Option<i64>,
+    tag_ids: BTreeSet<i64>,
+    tag_match_mode: TagFilterMode,
+}
+
+fn validate_trade_filter<'a>(
+    account_id: Option<&'a str>,
+    instrument: Option<&'a str>,
+    status: Option<TradeStatus>,
+    date_from: Option<&'a str>,
+    date_to: Option<&'a str>,
+    tag_ids: &[i64],
+    tag_match_mode: TagFilterMode,
+) -> Result<ValidatedTradeFilter<'a>, StorageError> {
+    if let Some(id) = account_id {
+        validate_identifier("account_id", id)?;
+    }
+    if let Some(inst) = instrument {
+        validate_identifier("instrument", inst)?;
+    }
+    let mut filter_tag_ids = BTreeSet::new();
+    for &tag_id in tag_ids {
+        filter_tag_ids.insert(validate_tag_id("tag_ids", tag_id)?);
+    }
+
+    let from_ts = date_from
+        .map(|raw| parse_utc_date_bound("date_from", raw, false))
+        .transpose()?;
+    let to_ts = date_to
+        .map(|raw| parse_utc_date_bound("date_to", raw, true))
+        .transpose()?;
+    if let (Some(from), Some(to)) = (from_ts, to_ts) {
+        if from > to {
+            return Err(StorageError::Validation {
+                field: "date_from",
+                detail: "date_from must not be after date_to".to_string(),
+            });
+        }
+    }
+
+    let (from_secs, from_nanos) = match from_ts {
+        Some(ts) => (
+            Some(
+                i64::try_from(ts.as_unix_secs()).map_err(|_| StorageError::Validation {
+                    field: "date_from",
+                    detail: "date_from seconds outside 64-bit signed integer range".to_string(),
+                })?,
+            ),
+            Some(i64::from(ts.subsec_nanos())),
+        ),
+        None => (None, None),
+    };
+    let (to_secs, to_nanos) = match to_ts {
+        Some(ts) => (
+            Some(
+                i64::try_from(ts.as_unix_secs()).map_err(|_| StorageError::Validation {
+                    field: "date_to",
+                    detail: "date_to seconds outside 64-bit signed integer range".to_string(),
+                })?,
+            ),
+            Some(i64::from(ts.subsec_nanos())),
+        ),
+        None => (None, None),
+    };
+
+    Ok(ValidatedTradeFilter {
+        account_id,
+        instrument,
+        status_str: status.map(trade_status_as_str),
+        from_secs,
+        from_nanos,
+        to_secs,
+        to_nanos,
+        tag_ids: filter_tag_ids,
+        tag_match_mode,
+    })
+}
+
+fn trade_matches_tag_filter(
+    trade_tags: &[TagSummary],
+    filter_tag_ids: &BTreeSet<i64>,
+    mode: TagFilterMode,
+) -> bool {
+    if filter_tag_ids.is_empty() {
+        return true;
+    }
+    match mode {
+        TagFilterMode::All => filter_tag_ids
+            .iter()
+            .all(|req_id| trade_tags.iter().any(|tag| tag.tag_id == *req_id)),
+        TagFilterMode::Any => filter_tag_ids
+            .iter()
+            .any(|req_id| trade_tags.iter().any(|tag| tag.tag_id == *req_id)),
+    }
+}
+
+fn read_report_trade_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<Result<(ReportTradeInput, String), StorageError>> {
+    let trade_id: String = row.get(0)?;
+    let account_id: String = row.get(1)?;
+    let account_display_name: String = row.get(2)?;
+    let account_kind_raw: String = row.get(3)?;
+    let contract: String = row.get(4)?;
+    let instrument: String = row.get(5)?;
+    let currency: String = row.get(6)?;
+    let status_raw: String = row.get(7)?;
+    let opened_at_raw: String = row.get(8)?;
+    let closed_at_raw: Option<String> = row.get(9)?;
+    let last_exit_at_raw: Option<String> = row.get(10)?;
+    let exit_qty_raw: String = row.get(11)?;
+    let realized_gross_raw: String = row.get(12)?;
+    let realized_comm_state: String = row.get(13)?;
+    let realized_comm_val: Option<String> = row.get(14)?;
+    let realized_fee_state: String = row.get(15)?;
+    let realized_fee_val: Option<String> = row.get(16)?;
+    let realized_cost_state: String = row.get(17)?;
+    let realized_cost_val: Option<String> = row.get(18)?;
+    let realized_net_state: String = row.get(19)?;
+    let realized_net_val: Option<String> = row.get(20)?;
+    let open_comm_state: String = row.get(21)?;
+    let open_comm_val: Option<String> = row.get(22)?;
+    let open_fee_state: String = row.get(23)?;
+    let open_fee_val: Option<String> = row.get(24)?;
+    let open_cost_state: String = row.get(25)?;
+    let open_cost_val: Option<String> = row.get(26)?;
+    let r_state: String = row.get(27)?;
+    let r_val: Option<String> = row.get(28)?;
+    let has_missing_fee: i64 = row.get(29)?;
+    let has_missing_cost: i64 = row.get(30)?;
+    let opening_fill_id: String = row.get(31)?;
+
+    Ok((|| {
+        let account_kind = AccountKind::from_str(&account_kind_raw)
+            .map_err(|_| StorageError::CorruptData {
+                context: "accounts.account_kind",
+                detail: format!("invalid stored account_kind '{account_kind_raw}'"),
+            })?
+            .to_report_account_kind();
+
+        let input = ReportTradeInput {
+            trade_id,
+            account_id,
+            account_display_name,
+            account_kind,
+            contract,
+            instrument,
+            currency,
+            status: parse_trade_status(&status_raw)?,
+            opened_at: parse_stored_ts("trades.opened_at_utc", &opened_at_raw)?,
+            closed_at: closed_at_raw
+                .as_deref()
+                .map(|raw| parse_stored_ts("trades.closed_at_utc", raw))
+                .transpose()?,
+            last_exit_at: last_exit_at_raw
+                .as_deref()
+                .map(|raw| parse_stored_ts("trade_legs.timestamp_utc", raw))
+                .transpose()?,
+            exit_quantity: parse_stored_decimal("trades.exit_quantity", &exit_qty_raw)?,
+            realized_gross_pnl: parse_stored_decimal(
+                "trades.realized_gross_pnl",
+                &realized_gross_raw,
+            )?,
+            realized_commission: decode_monetary_amount(
+                "trades.realized_commission",
+                &realized_comm_state,
+                realized_comm_val.as_deref(),
+            )?,
+            realized_fee: decode_monetary_amount(
+                "trades.realized_fee",
+                &realized_fee_state,
+                realized_fee_val.as_deref(),
+            )?,
+            realized_cost: decode_monetary_amount(
+                "trades.realized_cost",
+                &realized_cost_state,
+                realized_cost_val.as_deref(),
+            )?,
+            realized_net_pnl: decode_monetary_amount(
+                "trades.realized_net_pnl",
+                &realized_net_state,
+                realized_net_val.as_deref(),
+            )?,
+            open_commission: decode_monetary_amount(
+                "trades.open_commission",
+                &open_comm_state,
+                open_comm_val.as_deref(),
+            )?,
+            open_fee: decode_monetary_amount(
+                "trades.open_fee",
+                &open_fee_state,
+                open_fee_val.as_deref(),
+            )?,
+            open_cost: decode_monetary_amount(
+                "trades.open_cost",
+                &open_cost_state,
+                open_cost_val.as_deref(),
+            )?,
+            r_multiple: decode_r_multiple("trades.r_multiple", &r_state, r_val.as_deref())?,
+            has_missing_fee: has_missing_fee != 0,
+            has_missing_cost: has_missing_cost != 0,
+            tags: Vec::new(),
+            realized_events: Vec::new(),
+        };
+        Ok((input, opening_fill_id))
+    })())
+}
+
+fn read_report_leg_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<Result<(String, ReportLegInput), StorageError>> {
+    let trade_id: String = row.get(0)?;
+    let leg_index_raw: i64 = row.get(1)?;
+    let fill_id: String = row.get(2)?;
+    let sequence_raw: Option<i64> = row.get(3)?;
+    let timestamp_raw: String = row.get(4)?;
+    let role_raw: String = row.get(5)?;
+    let quantity_raw: String = row.get(6)?;
+    let alloc_comm_state: String = row.get(7)?;
+    let alloc_comm_val: Option<String> = row.get(8)?;
+    let alloc_fee_state: String = row.get(9)?;
+    let alloc_fee_val: Option<String> = row.get(10)?;
+    let realized_gross_raw: Option<String> = row.get(11)?;
+    let realized_cost_state: Option<String> = row.get(12)?;
+    let realized_cost_val: Option<String> = row.get(13)?;
+    let realized_net_state: Option<String> = row.get(14)?;
+    let realized_net_val: Option<String> = row.get(15)?;
+
+    Ok((|| {
+        let leg_index = u64::try_from(leg_index_raw).map_err(|_| StorageError::CorruptData {
+            context: "trade_legs.leg_index",
+            detail: format!("negative leg_index {leg_index_raw}"),
+        })?;
+        let leg = ReportLegInput {
+            leg_index,
+            fill_id,
+            sequence: decode_opt_sequence("trade_legs.sequence", sequence_raw)?,
+            timestamp_utc: parse_stored_ts("trade_legs.timestamp_utc", &timestamp_raw)?,
+            role: parse_leg_role(&role_raw)?,
+            quantity: parse_stored_decimal("trade_legs.quantity", &quantity_raw)?,
+            allocated_commission: decode_monetary_amount(
+                "trade_legs.allocated_commission",
+                &alloc_comm_state,
+                alloc_comm_val.as_deref(),
+            )?,
+            allocated_fee: decode_monetary_amount(
+                "trade_legs.allocated_fee",
+                &alloc_fee_state,
+                alloc_fee_val.as_deref(),
+            )?,
+            realized_gross_pnl: realized_gross_raw
+                .as_deref()
+                .map(|raw| parse_stored_decimal("trade_legs.realized_gross_pnl", raw))
+                .transpose()?,
+            realized_cost: decode_opt_monetary_amount(
+                "trade_legs.realized_cost",
+                realized_cost_state.as_deref(),
+                realized_cost_val.as_deref(),
+            )?,
+            realized_net_pnl: decode_opt_monetary_amount(
+                "trade_legs.realized_net_pnl",
+                realized_net_state.as_deref(),
+                realized_net_val.as_deref(),
+            )?,
+        };
+        Ok((trade_id, leg))
+    })())
 }
 
 fn read_trade_leg_row(row: &Row<'_>) -> rusqlite::Result<Result<(String, TradeLeg), StorageError>> {

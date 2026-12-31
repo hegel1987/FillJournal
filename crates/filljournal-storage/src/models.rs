@@ -4,8 +4,8 @@ use std::str::FromStr;
 use filljournal_calc::{
     parse_contract_multiplier, parse_exact_input_decimal, parse_fill_cost, parse_fill_price,
     parse_fill_quantity, parse_initial_risk, CalculationOutput, ContractSpec, Decimal,
-    DecimalParseError, Fill, LegRole, MonetaryAmount, PositionSide, RMultiple, Side, Trade,
-    TradeRisk, TradeStatus, UtcTimestamp, MAX_FILL_PRICE,
+    DecimalParseError, Fill, LegRole, MonetaryAmount, PositionSide, RMultiple, ReportAccountKind,
+    Side, Trade, TradeRisk, TradeStatus, UtcTimestamp, MAX_FILL_PRICE,
 };
 use filljournal_import::{ImportPreviewResult, RowMode};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,23 @@ impl AccountKind {
             Self::Demo => "demo",
             Self::Paper => "paper",
             Self::Other => "other",
+        }
+    }
+
+    /// Returns `true` for simulation/practice account kinds (`sim`, `demo`, `paper`).
+    pub const fn is_simulation(self) -> bool {
+        matches!(self, Self::Sim | Self::Demo | Self::Paper)
+    }
+
+    /// Converts this storage account classification into the pure report engine's
+    /// [`ReportAccountKind`].
+    pub const fn to_report_account_kind(self) -> ReportAccountKind {
+        match self {
+            Self::Live => ReportAccountKind::Live,
+            Self::Sim => ReportAccountKind::Sim,
+            Self::Demo => ReportAccountKind::Demo,
+            Self::Paper => ReportAccountKind::Paper,
+            Self::Other => ReportAccountKind::Other,
         }
     }
 }
@@ -890,6 +907,52 @@ impl Default for TradeLogQuery {
             sort_direction: SortDirection::default(),
             page: default_trade_log_page(),
             page_size: default_trade_log_page_size(),
+        }
+    }
+}
+
+fn default_separate_simulation_accounts() -> bool {
+    true
+}
+
+/// Filtered query parameters for [`crate::JournalStore::query_report`].
+///
+/// Shares the exact same filter fields (`account_id`, `instrument`, `status`,
+/// `date_from`, `date_to`, `tag_ids`, `tag_match_mode`) as [`TradeLogQuery`] so
+/// report totals match trade log totals for the same filter. Simulation
+/// accounts are separated by default (`separate_simulation_accounts = true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TradeReportQuery {
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub instrument: Option<String>,
+    #[serde(default)]
+    pub status: Option<TradeStatus>,
+    #[serde(default)]
+    pub date_from: Option<String>,
+    #[serde(default)]
+    pub date_to: Option<String>,
+    #[serde(default)]
+    pub tag_ids: Vec<i64>,
+    #[serde(default)]
+    pub tag_match_mode: TagFilterMode,
+    #[serde(default = "default_separate_simulation_accounts")]
+    pub separate_simulation_accounts: bool,
+}
+
+impl Default for TradeReportQuery {
+    fn default() -> Self {
+        Self {
+            account_id: None,
+            instrument: None,
+            status: None,
+            date_from: None,
+            date_to: None,
+            tag_ids: Vec::new(),
+            tag_match_mode: TagFilterMode::default(),
+            separate_simulation_accounts: default_separate_simulation_accounts(),
         }
     }
 }

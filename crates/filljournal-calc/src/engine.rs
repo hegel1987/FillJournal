@@ -1312,7 +1312,7 @@ fn evaluate_exit_slice(
     })
 }
 
-fn validate_currency(
+pub(crate) fn validate_currency(
     context: &'static str,
     identifier: &str,
     currency: &str,

@@ -28,6 +28,7 @@
 
 mod engine;
 mod rational;
+mod report;
 mod timestamp;
 mod types;
 
@@ -36,6 +37,13 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use engine::{calculate_positions_and_trades, calculate_positions_and_trades_with_risks};
+pub use report::{
+    calculate_trade_report, extract_realized_events_from_legs, AccountReportRow, CurrencyReport,
+    DayReportRow, GroupBarGeometry, InstrumentReportRow, RealizedCurvePoint, RealizedResultCurve,
+    ReportAccountKind, ReportAccountScope, ReportLegInput, ReportMetrics, ReportOptions,
+    ReportRealizedEvent, ReportSection, ReportTag, ReportTradeInput, TagReportRow, TradeReport,
+    WinRate,
+};
 pub use rust_decimal::Decimal;
 pub use timestamp::{TimestampError, UtcTimestamp};
 pub use types::{

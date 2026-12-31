@@ -255,6 +255,14 @@ impl UtcTimestamp {
     pub const fn subsec_nanos(self) -> u32 {
         self.unix_nanos.rem_euclid(NANOS_PER_SEC) as u32
     }
+
+    /// Formats the UTC calendar date as `YYYY-MM-DD` using pure Gregorian arithmetic.
+    pub fn utc_date_string(self) -> String {
+        let total_secs = self.unix_nanos.div_euclid(NANOS_PER_SEC);
+        let days = total_secs.div_euclid(SECS_PER_DAY);
+        let (year, month, day) = civil_from_days(days);
+        format!("{year:04}-{month:02}-{day:02}")
+    }
 }
 
 impl FromStr for UtcTimestamp {
@@ -407,6 +415,7 @@ mod tests {
             let ts = UtcTimestamp::parse_rfc3339_utc(text).expect("valid UTC timestamp");
             assert_eq!(ts.as_unix_nanos(), expected_nanos);
             assert_eq!(ts.to_string(), text);
+            assert_eq!(ts.utc_date_string(), &text[0..10]);
         }
     }
 

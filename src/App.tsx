@@ -3,6 +3,7 @@ import { AccountManagementSection } from "./components/AccountManagementSection"
 import { CsvImportSection } from "./components/CsvImportSection";
 import { ImportHistorySection } from "./components/ImportHistorySection";
 import { InstrumentManagementSection } from "./components/InstrumentManagementSection";
+import { ReportsSection } from "./components/ReportsSection";
 import { TagManagementSection } from "./components/TagManagementSection";
 import { TradeDetailView } from "./components/TradeDetailView";
 import { TradeLogView, TradeLogViewProps } from "./components/TradeLogView";
@@ -39,6 +40,8 @@ import {
   TradeIdentity,
   TradeLogPage,
   TradeLogQuery,
+  TradeReport,
+  TradeReportQuery,
   TradeRiskInput,
   TradeTagMutationInput,
   UpdateAccountInput,
@@ -73,6 +76,7 @@ import {
   listTags,
   listTradeRisks,
   previewCsvImport,
+  queryReport,
   queryTrades,
   recalculateTrades,
   renameTag,
@@ -119,6 +123,57 @@ function toIpcTradeLogQuery(state: TradeLogFilterState): TradeLogQuery {
     page: state.page,
     pageSize: state.pageSize,
   };
+}
+
+function toIpcTradeReportQuery(
+  state: TradeLogFilterState,
+  separateSimulationAccounts: boolean,
+): TradeReportQuery {
+  return {
+    accountId: state.accountId || null,
+    instrument: state.instrument || null,
+    status: state.status || null,
+    dateFrom: state.dateFrom || null,
+    dateTo: state.dateTo || null,
+    ...(state.tagIds.length > 0
+      ? { tagIds: state.tagIds, tagMatchMode: state.tagMatchMode }
+      : {}),
+    separateSimulationAccounts,
+  };
+}
+
+function tradeLogQueryKey(state: TradeLogFilterState): string {
+  const sortedTags = [...state.tagIds].sort((a, b) => a - b);
+  return JSON.stringify({
+    accountId: state.accountId,
+    instrument: state.instrument,
+    status: state.status,
+    dateFrom: state.dateFrom,
+    dateTo: state.dateTo,
+    tagIds: sortedTags,
+    tagMatchMode: sortedTags.length > 0 ? state.tagMatchMode : "all",
+    sortBy: state.sortBy,
+    sortDirection: state.sortDirection,
+    page: state.page,
+    pageSize: state.pageSize,
+  });
+}
+
+function tradeReportQueryKey(
+  state: TradeLogFilterState,
+  separateSimulationAccounts: boolean,
+): string {
+  const sortedTags = [...state.tagIds].sort((a, b) => a - b);
+  return JSON.stringify({
+    accountId: state.accountId,
+    instrument: state.instrument,
+    status: state.status,
+    dateFrom: state.dateFrom,
+    dateTo: state.dateTo,
+    tagIds: sortedTags,
+    tagMatchMode: sortedTags.length > 0 ? state.tagMatchMode : "all",
+    separateSimulationAccounts,
+  });
 }
 
 function isTradeIdentityInvalidError(err: unknown): boolean {
@@ -189,6 +244,19 @@ export default function App() {
   const [tradeLogPage, setTradeLogPage] = useState<TradeLogPage | null>(null);
   const [tradeLogError, setTradeLogError] = useState<string | null>(null);
   const [tradeLogLoading, setTradeLogLoading] = useState(false);
+
+  // Reports state (all summary metrics, groupings, realized curves, and chart
+  // scaling coordinates come strictly from the Rust backend)
+  const [separateSimulationAccounts, setSeparateSimulationAccounts] =
+    useState(true);
+  const [tradeReport, setTradeReport] = useState<TradeReport | null>(null);
+  const [loadedReportKey, setLoadedReportKey] = useState<string | null>(null);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [reportLoading, setReportLoading] = useState(false);
+  const reportGenRef = useRef(0);
+  const reportLoadedRef = useRef(false);
+  const loadedReportKeyRef = useRef<string | null>(null);
+  const separateSimulationRef = useRef(true);
   const [selectedTradeIdentity, setSelectedTradeIdentity] =
     useState<TradeIdentity | null>(null);
   const [selectedTrade, setSelectedTrade] = useState<Trade | null>(null);
@@ -263,6 +331,7 @@ export default function App() {
   const csvLoadGenRef = useRef(0);
 
   tradeLogQueryRef.current = tradeLogQuery;
+  separateSimulationRef.current = separateSimulationAccounts;
   selectedTradeIdentityRef.current = selectedTradeIdentity;
   calculationRef.current = calculation;
 
@@ -342,6 +411,7 @@ export default function App() {
       options?: { suppressError?: boolean },
     ) => {
       const requestGen = ++tradeLogGenRef.current;
+      const expectedQueryKey = tradeLogQueryKey(nextQuery);
       setTradeLogLoading(true);
       setTradeLogError(null);
       if (!options?.suppressError) {
@@ -350,7 +420,10 @@ export default function App() {
 
       try {
         const res = await queryTrades(toIpcTradeLogQuery(nextQuery));
-        if (tradeLogGenRef.current !== requestGen) {
+        if (
+          tradeLogGenRef.current !== requestGen ||
+          tradeLogQueryKey(tradeLogQueryRef.current) !== expectedQueryKey
+        ) {
           return;
         }
         if (res.data.totalPages > 0 && nextQuery.page > res.data.totalPages) {
@@ -358,11 +431,16 @@ export default function App() {
             ...nextQuery,
             page: res.data.totalPages,
           };
+          const clampedQueryKey = tradeLogQueryKey(clampedQuery);
+          tradeLogQueryRef.current = clampedQuery;
           setTradeLogQuery(clampedQuery);
           const clampedRes = await queryTrades(
             toIpcTradeLogQuery(clampedQuery),
           );
-          if (tradeLogGenRef.current !== requestGen) {
+          if (
+            tradeLogGenRef.current !== requestGen ||
+            tradeLogQueryKey(tradeLogQueryRef.current) !== clampedQueryKey
+          ) {
             return;
           }
           tradeLogLoadedRef.current = true;
@@ -374,7 +452,10 @@ export default function App() {
         setTradeLogError(null);
         setTradeLogPage(res.data);
       } catch (err) {
-        if (tradeLogGenRef.current !== requestGen) {
+        if (
+          tradeLogGenRef.current !== requestGen ||
+          tradeLogQueryKey(tradeLogQueryRef.current) !== expectedQueryKey
+        ) {
           return;
         }
         const formatted = formatIpcError(err);
@@ -388,6 +469,73 @@ export default function App() {
       } finally {
         if (tradeLogGenRef.current === requestGen) {
           setTradeLogLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const fetchReport = useCallback(
+    async (
+      nextQuery: TradeLogFilterState,
+      separateSimulation = separateSimulationRef.current,
+      options?: { suppressError?: boolean },
+    ) => {
+      const requestGen = ++reportGenRef.current;
+      const expectedReportKey = tradeReportQueryKey(
+        nextQuery,
+        separateSimulation,
+      );
+      reportLoadedRef.current = true;
+      if (loadedReportKeyRef.current !== expectedReportKey) {
+        setTradeReport(null);
+        setLoadedReportKey(null);
+        loadedReportKeyRef.current = null;
+      }
+      setReportLoading(true);
+      setReportError(null);
+      if (!options?.suppressError) {
+        setError(null);
+      }
+
+      try {
+        const res = await queryReport(
+          toIpcTradeReportQuery(nextQuery, separateSimulation),
+        );
+        if (
+          reportGenRef.current !== requestGen ||
+          tradeReportQueryKey(
+            tradeLogQueryRef.current,
+            separateSimulationRef.current,
+          ) !== expectedReportKey
+        ) {
+          return;
+        }
+        setReportError(null);
+        setTradeReport(res.data);
+        setLoadedReportKey(expectedReportKey);
+        loadedReportKeyRef.current = expectedReportKey;
+      } catch (err) {
+        if (
+          reportGenRef.current !== requestGen ||
+          tradeReportQueryKey(
+            tradeLogQueryRef.current,
+            separateSimulationRef.current,
+          ) !== expectedReportKey
+        ) {
+          return;
+        }
+        const formatted = formatIpcError(err);
+        setTradeReport(null);
+        setLoadedReportKey(null);
+        loadedReportKeyRef.current = null;
+        setReportError(formatted);
+        if (!options?.suppressError) {
+          setError(formatted);
+        }
+      } finally {
+        if (reportGenRef.current === requestGen) {
+          setReportLoading(false);
         }
       }
     },
@@ -522,6 +670,8 @@ export default function App() {
       return;
     }
     let cancelled = false;
+    const tradeLogGenAtStartup = tradeLogGenRef.current;
+    const reportGenAtStartup = reportGenRef.current;
     (async () => {
       try {
         const [
@@ -565,13 +715,27 @@ export default function App() {
         }
       }
       if (!cancelled) {
-        await fetchTradeLog(INITIAL_TRADE_LOG_QUERY);
+        const startupFetches: Array<Promise<void>> = [];
+        if (tradeLogGenRef.current === tradeLogGenAtStartup) {
+          startupFetches.push(fetchTradeLog(tradeLogQueryRef.current));
+        }
+        if (reportGenRef.current === reportGenAtStartup) {
+          startupFetches.push(
+            fetchReport(
+              tradeLogQueryRef.current,
+              separateSimulationRef.current,
+            ),
+          );
+        }
+        if (startupFetches.length > 0) {
+          await Promise.all(startupFetches);
+        }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [applyAccountsList, applyInstrumentsList, fetchTradeLog]);
+  }, [applyAccountsList, applyInstrumentsList, fetchReport, fetchTradeLog]);
 
   async function refreshJournal(
     showArchived = includeArchived,
@@ -588,6 +752,12 @@ export default function App() {
   async function refreshOpenTradeViews() {
     if (tradeLogLoadedRef.current) {
       await fetchTradeLog(tradeLogQueryRef.current);
+    }
+    if (reportLoadedRef.current) {
+      await fetchReport(
+        tradeLogQueryRef.current,
+        separateSimulationRef.current,
+      );
     }
     if (selectedTradeIdentityRef.current) {
       await loadTradeDetail(selectedTradeIdentityRef.current, {
@@ -666,6 +836,12 @@ export default function App() {
     try {
       await updateAccount(input);
       await refreshJournal(includeArchived);
+      if (reportLoadedRef.current) {
+        await fetchReport(
+          tradeLogQueryRef.current,
+          separateSimulationRef.current,
+        );
+      }
       return true;
     } catch (err) {
       setError(formatIpcError(err));
@@ -704,9 +880,13 @@ export default function App() {
           accountId: "",
           page: 1,
         };
+        tradeLogQueryRef.current = nextQuery;
         setTradeLogQuery(nextQuery);
         if (tradeLogLoadedRef.current) {
           await fetchTradeLog(nextQuery);
+        }
+        if (reportLoadedRef.current) {
+          await fetchReport(nextQuery, separateSimulationRef.current);
         }
       }
       await refreshJournal(includeArchived);
@@ -836,9 +1016,13 @@ export default function App() {
           instrument: "",
           page: 1,
         };
+        tradeLogQueryRef.current = nextQuery;
         setTradeLogQuery(nextQuery);
         if (tradeLogLoadedRef.current) {
           await fetchTradeLog(nextQuery);
+        }
+        if (reportLoadedRef.current) {
+          await fetchReport(nextQuery, separateSimulationRef.current);
         }
       }
       const [instRes, infoRes] = await Promise.all([
@@ -859,23 +1043,47 @@ export default function App() {
     resetPage = true,
   ) {
     const nextQuery: TradeLogFilterState = {
-      ...tradeLogQuery,
+      ...tradeLogQueryRef.current,
       ...patch,
-      page: resetPage ? 1 : (patch.page ?? tradeLogQuery.page),
+      page: resetPage ? 1 : (patch.page ?? tradeLogQueryRef.current.page),
     };
+    tradeLogQueryRef.current = nextQuery;
     setTradeLogQuery(nextQuery);
     void fetchTradeLog(nextQuery);
+    const filterChanged =
+      patch.accountId !== undefined ||
+      patch.instrument !== undefined ||
+      patch.status !== undefined ||
+      patch.dateFrom !== undefined ||
+      patch.dateTo !== undefined ||
+      patch.tagIds !== undefined ||
+      patch.tagMatchMode !== undefined;
+    if (filterChanged && (reportLoadedRef.current || reportError !== null)) {
+      void fetchReport(nextQuery, separateSimulationRef.current);
+    }
   }
 
   function handleResetTradeLogFilters() {
     const nextQuery: TradeLogFilterState = {
       ...INITIAL_TRADE_LOG_QUERY,
-      sortBy: tradeLogQuery.sortBy,
-      sortDirection: tradeLogQuery.sortDirection,
-      pageSize: tradeLogQuery.pageSize,
+      sortBy: tradeLogQueryRef.current.sortBy,
+      sortDirection: tradeLogQueryRef.current.sortDirection,
+      pageSize: tradeLogQueryRef.current.pageSize,
     };
+    tradeLogQueryRef.current = nextQuery;
     setTradeLogQuery(nextQuery);
     void fetchTradeLog(nextQuery);
+    if (reportLoadedRef.current || reportError !== null) {
+      void fetchReport(nextQuery, separateSimulationRef.current);
+    }
+  }
+
+  function handleToggleSeparateSimulation(separate: boolean) {
+    setSeparateSimulationAccounts(separate);
+    separateSimulationRef.current = separate;
+    if (reportLoadedRef.current || tradeReport !== null || reportError !== null) {
+      void fetchReport(tradeLogQueryRef.current, separate);
+    }
   }
 
   function handleCloseTradeDetail() {
@@ -924,6 +1132,12 @@ export default function App() {
       if (tradeLogLoadedRef.current) {
         await fetchTradeLog(tradeLogQueryRef.current);
       }
+      if (reportLoadedRef.current) {
+        await fetchReport(
+          tradeLogQueryRef.current,
+          separateSimulationRef.current,
+        );
+      }
       if (selectedTradeIdentityRef.current) {
         await loadTradeDetail(selectedTradeIdentityRef.current, {
           silentInvalidation: true,
@@ -951,10 +1165,14 @@ export default function App() {
           tagIds: queryToFetch.tagIds.filter((id) => id !== tagId),
           page: 1,
         };
+        tradeLogQueryRef.current = queryToFetch;
         setTradeLogQuery(queryToFetch);
       }
       if (tradeLogLoadedRef.current) {
         await fetchTradeLog(queryToFetch);
+      }
+      if (reportLoadedRef.current) {
+        await fetchReport(queryToFetch, separateSimulationRef.current);
       }
       if (selectedTradeIdentityRef.current) {
         await loadTradeDetail(selectedTradeIdentityRef.current, {
@@ -1010,6 +1228,12 @@ export default function App() {
       if (tradeLogLoadedRef.current) {
         await fetchTradeLog(tradeLogQueryRef.current);
       }
+      if (reportLoadedRef.current) {
+        await fetchReport(
+          tradeLogQueryRef.current,
+          separateSimulationRef.current,
+        );
+      }
     } catch (err) {
       const isStillDisplayedTrade =
         tradeDetailGenRef.current === detailGenAtStart &&
@@ -1058,6 +1282,12 @@ export default function App() {
       }
       if (tradeLogLoadedRef.current) {
         await fetchTradeLog(tradeLogQueryRef.current);
+      }
+      if (reportLoadedRef.current) {
+        await fetchReport(
+          tradeLogQueryRef.current,
+          separateSimulationRef.current,
+        );
       }
     } catch (err) {
       const isStillDisplayedTrade =
@@ -1772,6 +2002,7 @@ export default function App() {
 
           <nav className="section-nav" aria-label="Workspace sections">
             <a href="#trade-log">Trade Log</a>
+            <a href="#reports">Reports</a>
             <a href="#tags">Tags</a>
             <a href="#accounts">Accounts</a>
             <a href="#instruments">Instruments</a>
@@ -1910,6 +2141,35 @@ export default function App() {
           onDetachTag={handleDetachTag}
           onSaveNote={handleSaveNote}
           onDeleteNote={handleDeleteNote}
+        />
+
+        <ReportsSection
+          report={
+            loadedReportKey ===
+            tradeReportQueryKey(tradeLogQuery, separateSimulationAccounts)
+              ? tradeReport
+              : null
+          }
+          reportError={reportError}
+          loading={reportLoading}
+          separateSimulationAccounts={separateSimulationAccounts}
+          activeFilters={{
+            accountId: tradeLogQuery.accountId,
+            instrument: tradeLogQuery.instrument,
+            status: tradeLogQuery.status,
+            dateFrom: tradeLogQuery.dateFrom,
+            dateTo: tradeLogQuery.dateTo,
+            tagIds: tradeLogQuery.tagIds,
+            tagMatchMode: tradeLogQuery.tagMatchMode,
+          }}
+          tags={tags}
+          onToggleSeparateSimulation={handleToggleSeparateSimulation}
+          onRefresh={() =>
+            void fetchReport(
+              tradeLogQueryRef.current,
+              separateSimulationRef.current,
+            )
+          }
         />
 
         <TagManagementSection

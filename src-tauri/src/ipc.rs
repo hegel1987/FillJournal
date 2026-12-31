@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use filljournal_calc::{CalculationOutput, Position, Trade};
+use filljournal_calc::{CalculationOutput, Position, Trade, TradeReport};
 use filljournal_import::{
     inspect_csv_source, CsvInspectOptions, CsvInspectResult, CsvMappingProfile, ImportError,
     ImportInput, ImportPreviewOptions, ImportPreviewResult, DEFAULT_MAX_CSV_BYTES,
@@ -12,8 +12,9 @@ use filljournal_storage::{
     ImportCommitResult, ImportConfirmationExpectation, InstrumentRecord, JournalInfo, JournalStore,
     NewFillInput, RenameTagInput, SaveImportMappingInput, SetTradeNoteInput, StorageError,
     StoredFill, StoredImportMapping, StoredTradeRisk, TagRecord, TradeAnnotations, TradeIdentity,
-    TradeLogPage, TradeLogQuery, TradeNoteRecord, TradeRiskAnchor, TradeRiskInput,
-    TradeTagMutationInput, UndoImportBatchResult, UpdateAccountInput, UpdateInstrumentInput,
+    TradeLogPage, TradeLogQuery, TradeNoteRecord, TradeReportQuery, TradeRiskAnchor,
+    TradeRiskInput, TradeTagMutationInput, UndoImportBatchResult, UpdateAccountInput,
+    UpdateInstrumentInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -336,6 +337,14 @@ pub fn handle_v1_query_trades(
 ) -> Result<IpcResponse<TradeLogPage>, IpcError> {
     let effective = query.unwrap_or_default();
     state.with_store_readonly(|store| store.query_trades(&effective))
+}
+
+pub fn handle_v1_query_report(
+    state: &JournalState,
+    query: Option<TradeReportQuery>,
+) -> Result<IpcResponse<TradeReport>, IpcError> {
+    let effective = query.unwrap_or_default();
+    state.with_store_readonly(|store| store.query_report(&effective))
 }
 
 pub fn handle_v1_get_trade(

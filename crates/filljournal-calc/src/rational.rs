@@ -365,6 +365,36 @@ impl ExactRational {
         self.num.is_zero()
     }
 
+    /// Creates an exact non-negative rational from an unsigned 64-bit integer.
+    pub(crate) fn from_u64(value: u64) -> Self {
+        if value == 0 {
+            Self::zero()
+        } else {
+            Self {
+                num: BigUint::from_u128(u128::from(value)),
+                den: BigUint::one(),
+            }
+        }
+    }
+
+    /// Converts this non-negative rational to the nearest `u32` using exact
+    /// round-half-even on ties, returning `None` if it exceeds `u32::MAX`.
+    pub(crate) fn to_rounded_u32(&self) -> Option<u32> {
+        if self.is_zero() {
+            return Some(0);
+        }
+        let (q_big, rem) = self.num.checked_div_rem(&self.den)?;
+        let q = q_big.to_u128()?;
+        let twice_rem = rem.checked_mul_u32(2)?;
+        let round_up = match twice_rem.cmp(&self.den) {
+            Ordering::Greater => true,
+            Ordering::Equal => q % 2 == 1,
+            Ordering::Less => false,
+        };
+        let rounded = if round_up { q.checked_add(1)? } else { q };
+        u32::try_from(rounded).ok()
+    }
+
     /// Converts any non-negative [`Decimal`] into its exact reduced rational.
     pub(crate) fn from_non_negative_decimal(value: Decimal) -> Option<Self> {
         if value.is_sign_negative() {
@@ -672,6 +702,18 @@ impl SignedRational {
             negative: if magnitude.is_zero() { false } else { negative },
             magnitude,
         }
+    }
+
+    /// Converts any signed [`Decimal`] into its exact reduced rational.
+    pub(crate) fn from_decimal(value: Decimal) -> Option<Self> {
+        let negative = value.is_sign_negative();
+        let magnitude = ExactRational::from_non_negative_decimal(value.abs())?;
+        Some(Self::from_parts(negative, magnitude))
+    }
+
+    /// Returns the exact non-negative magnitude `|self|`.
+    pub(crate) fn abs_magnitude(&self) -> &ExactRational {
+        &self.magnitude
     }
 
     /// Computes exact `lhs - rhs` as a [`SignedRational`].

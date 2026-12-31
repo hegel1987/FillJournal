@@ -138,6 +138,22 @@ Phase 12 adds reusable tags and trade notes bound to each trade's stable opening
 - **Safe note rendering:** Trade notes render as React-escaped plain text by default, with an optional pure-React Safe Markdown view (`src/safeMarkdown.tsx`) that never parses raw HTML, never emits `<img>`/`<script>`/`<svg>`/`<iframe>`, and restricts links strictly to `http://` and `https://` URLs.
 - **Strict CSP & raw-HTML lint enforcement:** `src-tauri/tauri.conf.json` enforces a strict Content Security Policy (`default-src 'none'; script-src 'self'; style-src 'self'; ...` with zero `'unsafe-inline'` or `'unsafe-eval'`), and `eslint.config.js` (`npm run lint`) forbids `innerHTML`, `outerHTML`, `dangerouslySetInnerHTML`, `insertAdjacentHTML`, `setHTMLUnsafe`, and `document.write`/`document.writeln`.
 
+## Reports & Charts
+
+Phase 13 adds Rust-calculated performance reports (`v1_query_report`, `filljournal_calc::calculate_trade_report`, `JournalStore::query_report`) and summary/chart visualizations (`src/components/ReportsSection.tsx`) synchronized directly with the active Trade Log filters:
+
+- **Pure Rust report calculation (`filljournal-calc`):** Computes trade counts, closed-trade net win rate, realized gross P&L, commissions, fees, realized and open costs, realized net P&L, total and average R, realized result curves, and normalized chart plot coordinates using exact arbitrary-precision rational intermediates and `Decimal` strings—never parallel browser math or `REAL`/floating-point monetary storage.
+- **Four grouping dimensions:** Breaks down results by root instrument (listing constituent contracts), trade tag (including an explicit `Untagged` bucket when applicable), account, and UTC realization day (`YYYY-MM-DD`).
+- **Default simulation separation & strict currency isolation:** Separates simulation accounts (`sim`, `demo`, `paper`) from live / non-simulation accounts (`live`, `other`) by default (`separateSimulationAccounts: true`, with an opt-in toggle to combine), and never sums different currencies together without FX conversion.
+- **Trade log parity & missing-cost visibility:** Shares the exact same read-only SQLite snapshot filter validation and SQL predicate as `v1_query_trades` so report totals match trade log totals for the same filter, renders a clear empty state when no trades match, and explicitly reports missing costs while propagating `Unknown` to affected costs, net P&L, win rate, average R, and cumulative net curves.
+- **CSP-safe UI charts:** Summary cards, realized result curve SVG charts, and grouped horizontal P&L SVG bar charts render Rust-supplied values and geometry with zero inline CSS styles (`style-src 'self'`) and zero raw HTML sinks.
+
+```bash
+# Run pure report golden tests and storage/trade-log parity tests
+cargo test -p filljournal-calc --test golden_reports
+cargo test -p filljournal-storage --test reports
+```
+
 ## Synthetic Demo Data
 
 The `filljournal-demo` workspace crate generates completely invented, reproducible synthetic demo datasets for accounts `DEMO-A`, `DEMO-B`, and `PAPER-A` across fictional instruments (`SYN-IDX`, `SYN-TEC`, `SYN-MET`, `SYN-EQ`). Every generated dataset covers partial fills, position reversals, and missing fees using a fixed UTC starting timestamp (`2026-01-05T14:30:00Z`), deterministic ordering, and LF line endings so the same seed always produces byte-identical output across platforms (including Windows).

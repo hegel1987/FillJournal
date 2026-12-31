@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use filljournal_calc::{
     engine_status, summarize_fill, CalculationOutput, FillInput, FillSummary, Position, Trade,
+    TradeReport,
 };
 use filljournal_import::{CsvInspectResult, ImportPreviewResult};
 use filljournal_storage::{
@@ -11,8 +12,8 @@ use filljournal_storage::{
     ImportCommitResult, InstrumentRecord, JournalInfo, NewFillInput, RenameTagInput,
     SaveImportMappingInput, SetTradeNoteInput, StoredFill, StoredImportMapping, StoredTradeRisk,
     TagRecord, TradeAnnotations, TradeIdentity, TradeLogPage, TradeLogQuery, TradeNoteRecord,
-    TradeRiskAnchor, TradeRiskInput, TradeTagMutationInput, UndoImportBatchResult,
-    UpdateAccountInput, UpdateInstrumentInput, CURRENT_SCHEMA_VERSION,
+    TradeReportQuery, TradeRiskAnchor, TradeRiskInput, TradeTagMutationInput,
+    UndoImportBatchResult, UpdateAccountInput, UpdateInstrumentInput, CURRENT_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
@@ -240,6 +241,14 @@ fn v1_query_trades(
 }
 
 #[tauri::command]
+fn v1_query_report(
+    state: State<'_, JournalState>,
+    query: Option<TradeReportQuery>,
+) -> Result<IpcResponse<TradeReport>, IpcError> {
+    ipc::handle_v1_query_report(&state, query)
+}
+
+#[tauri::command]
 fn v1_get_trade(
     state: State<'_, JournalState>,
     trade_id: String,
@@ -444,6 +453,7 @@ pub fn run() {
             v1_recalculate_trades,
             v1_list_trades,
             v1_query_trades,
+            v1_query_report,
             v1_get_trade,
             v1_get_trade_by_anchor,
             v1_get_trade_by_identity,
@@ -3165,5 +3175,154 @@ mod tests {
                 "window must set dragDropEnabled=false so WebView2 delivers HTML5 drag-and-drop File objects without backend file-path IPC"
             );
         }
+    }
+
+    #[test]
+    fn v1_ipc_query_report_separates_simulation_and_currencies_and_matches_trade_log() {
+        let temp = temp_state();
+        let state = &temp.state;
+
+        // Empty database returns clean empty report envelope.
+        let empty = ipc::handle_v1_query_report(state, None).expect("empty report");
+        assert_eq!(empty.api_version, IPC_API_VERSION);
+        assert_eq!(empty.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(empty.data.is_empty);
+        assert!(empty.data.separate_simulation_accounts);
+        assert_eq!(empty.data.total_trade_count, 0);
+
+        ipc::handle_v1_create_account(
+            state,
+            CreateAccountInput {
+                account_id: "LIVE-A".to_string(),
+                display_name: "Live Alpha".to_string(),
+                account_kind: AccountKind::Live,
+                base_currency: "USD".to_string(),
+                broker: None,
+                notes: None,
+            },
+        )
+        .expect("create LIVE-A");
+        ipc::handle_v1_create_account(
+            state,
+            CreateAccountInput {
+                account_id: "SIM-A".to_string(),
+                display_name: "Sim Alpha".to_string(),
+                account_kind: AccountKind::Sim,
+                base_currency: "USD".to_string(),
+                broker: None,
+                notes: None,
+            },
+        )
+        .expect("create SIM-A");
+        ipc::handle_v1_create_instrument(
+            state,
+            CreateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: Some("SYN-IDX".to_string()),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("create SYN-IDX");
+
+        ipc::handle_v1_record_fills(
+            state,
+            vec![
+                NewFillInput {
+                    fill_id: "L-1".to_string(),
+                    order_id: None,
+                    sequence: Some(1),
+                    timestamp_utc: "2026-01-05T14:30:00Z".to_string(),
+                    account_id: "LIVE-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Buy,
+                    quantity: "2".to_string(),
+                    price: "4200".to_string(),
+                    commission: Some("1.00".to_string()),
+                    fee: Some("0.50".to_string()),
+                },
+                NewFillInput {
+                    fill_id: "L-2".to_string(),
+                    order_id: None,
+                    sequence: Some(2),
+                    timestamp_utc: "2026-01-05T14:35:00Z".to_string(),
+                    account_id: "LIVE-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Sell,
+                    quantity: "2".to_string(),
+                    price: "4205".to_string(),
+                    commission: Some("1.00".to_string()),
+                    fee: Some("0.50".to_string()),
+                },
+                NewFillInput {
+                    fill_id: "S-1".to_string(),
+                    order_id: None,
+                    sequence: Some(1),
+                    timestamp_utc: "2026-01-05T15:00:00Z".to_string(),
+                    account_id: "SIM-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Buy,
+                    quantity: "1".to_string(),
+                    price: "4200".to_string(),
+                    commission: Some("1.00".to_string()),
+                    fee: None,
+                },
+                NewFillInput {
+                    fill_id: "S-2".to_string(),
+                    order_id: None,
+                    sequence: Some(2),
+                    timestamp_utc: "2026-01-05T15:10:00Z".to_string(),
+                    account_id: "SIM-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Sell,
+                    quantity: "1".to_string(),
+                    price: "4202".to_string(),
+                    commission: Some("1.00".to_string()),
+                    fee: Some("0.50".to_string()),
+                },
+            ],
+        )
+        .expect("record fills");
+        ipc::handle_v1_recalculate_trades(state, None).expect("recalculate");
+
+        let report_res = ipc::handle_v1_query_report(state, None).expect("query report");
+        let log_res = ipc::handle_v1_query_trades(state, None).expect("query trades");
+        assert_eq!(report_res.data.total_trade_count, log_res.data.total_items);
+        assert_eq!(report_res.data.live_trade_count, 1);
+        assert_eq!(report_res.data.simulation_trade_count, 1);
+        assert_eq!(report_res.data.missing_cost_trade_count, 1);
+        assert_eq!(report_res.data.sections.len(), 2);
+
+        // Verify JSON serialization encodes exact decimals as strings
+        let json = serde_json::to_value(&report_res).expect("serialize report ipc response");
+        assert_eq!(json["apiVersion"], IPC_API_VERSION);
+        assert_eq!(json["schemaVersion"], CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            json["data"]["sections"][0]["currencies"][0]["summary"]["realizedGrossPnl"],
+            "50"
+        );
+        assert_eq!(
+            json["data"]["sections"][0]["currencies"][0]["summary"]["realizedNetPnl"]["value"],
+            "47"
+        );
+        assert_eq!(
+            json["data"]["sections"][1]["currencies"][0]["summary"]["realizedNetPnl"]["state"],
+            "unknown"
+        );
+
+        // Rejects invalid date range with structured IPC error
+        let err = ipc::handle_v1_query_report(
+            state,
+            Some(TradeReportQuery {
+                date_from: Some("2026-01-10".to_string()),
+                date_to: Some("2026-01-05".to_string()),
+                ..Default::default()
+            }),
+        )
+        .expect_err("invalid date range rejected");
+        assert_eq!(err.code, "VALIDATION_ERROR");
     }
 }

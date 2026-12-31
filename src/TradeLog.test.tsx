@@ -1015,6 +1015,23 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
           },
         });
       }
+      if (cmd === "v1_query_report") {
+        return Promise.resolve({
+          apiVersion: IPC_API_VERSION,
+          schemaVersion: 4,
+          data: {
+            separateSimulationAccounts: true,
+            isEmpty: true,
+            totalTradeCount: 0,
+            liveTradeCount: 0,
+            simulationTradeCount: 0,
+            missingCostTradeCount: 0,
+            missingFeeTradeCount: 0,
+            currencies: [],
+            sections: [],
+          },
+        });
+      }
       return Promise.reject(new Error(`unexpected command ${cmd}`));
     });
 
@@ -1034,6 +1051,7 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
       .map((el) => el.textContent);
     expect(navLinks).toEqual([
       "Trade Log",
+      "Reports",
       "Tags",
       "Accounts",
       "Instruments",

@@ -447,6 +447,151 @@ export interface TradeLogPage {
   instruments: string[];
 }
 
+export type ReportAccountScope = "live" | "simulation" | "combined";
+
+export type WinRate =
+  | { state: "calculated"; value: string }
+  | { state: "notCalculable" }
+  | { state: "unknown" };
+
+export interface TradeReportQuery {
+  accountId?: string | null;
+  instrument?: string | null;
+  status?: TradeStatus | null;
+  dateFrom?: string | null;
+  dateTo?: string | null;
+  tagIds?: number[];
+  tagMatchMode?: TagFilterMode;
+  separateSimulationAccounts?: boolean;
+}
+
+export interface ReportMetrics {
+  tradeCount: number;
+  closedTradeCount: number;
+  openTradeCount: number;
+  winningTradeCount: number;
+  losingTradeCount: number;
+  breakevenTradeCount: number;
+  unknownOutcomeTradeCount: number;
+  winRate: WinRate;
+  realizedGrossPnl: string;
+  realizedCommission: MonetaryAmount;
+  realizedFee: MonetaryAmount;
+  realizedCost: MonetaryAmount;
+  realizedNetPnl: MonetaryAmount;
+  openCommission: MonetaryAmount;
+  openFee: MonetaryAmount;
+  openCost: MonetaryAmount;
+  rCalculatedTradeCount: number;
+  rUnknownTradeCount: number;
+  rNotCalculableTradeCount: number;
+  totalR: RMultiple;
+  averageR: RMultiple;
+  missingCostTradeCount: number;
+  missingFeeTradeCount: number;
+  missingRealizedCostTradeCount: number;
+  missingOpenCostTradeCount: number;
+}
+
+export interface GroupBarGeometry {
+  grossMagnitudePermille: number;
+  netMagnitudePermille: number | null;
+}
+
+export interface InstrumentReportRow {
+  instrument: string;
+  contracts: string[];
+  metrics: ReportMetrics;
+  chart: GroupBarGeometry;
+}
+
+export interface TagReportRow {
+  tagId: number | null;
+  tagName: string;
+  isUntagged: boolean;
+  metrics: ReportMetrics;
+  chart: GroupBarGeometry;
+}
+
+export interface AccountReportRow {
+  accountId: string;
+  displayName: string;
+  accountKind: AccountKind;
+  isSimulation: boolean;
+  metrics: ReportMetrics;
+  chart: GroupBarGeometry;
+}
+
+export interface DayReportRow {
+  dayUtc: string;
+  metrics: ReportMetrics;
+  chart: GroupBarGeometry;
+}
+
+export interface RealizedCurvePoint {
+  pointIndex: number;
+  tradeId: string;
+  fillId?: string;
+  accountId: string;
+  contract: string;
+  instrument: string;
+  timestampUtc: string;
+  dayUtc: string;
+  tradeRealizedGrossPnl: string;
+  tradeRealizedCost: MonetaryAmount;
+  tradeRealizedNetPnl: MonetaryAmount;
+  cumulativeRealizedGrossPnl: string;
+  cumulativeRealizedCost: MonetaryAmount;
+  cumulativeRealizedNetPnl: MonetaryAmount;
+  hasMissingCost: boolean;
+  xPermille: number;
+  grossYPermille: number;
+  netYPermille: number | null;
+}
+
+export interface RealizedResultCurve {
+  points: RealizedCurvePoint[];
+  minValue: string;
+  maxValue: string;
+  zeroYPermille: number;
+  hasUnknownNetSegment: boolean;
+}
+
+export interface CurrencyReport {
+  currency: string;
+  summary: ReportMetrics;
+  realizedCurve: RealizedResultCurve;
+  byInstrument: InstrumentReportRow[];
+  byTag: TagReportRow[];
+  byAccount: AccountReportRow[];
+  byDay: DayReportRow[];
+  hasMultiTagOverlap: boolean;
+  hasMultiDayTradeOverlap?: boolean;
+}
+
+export interface ReportSection {
+  scope: ReportAccountScope;
+  label: string;
+  isSimulation: boolean;
+  tradeCount: number;
+  missingCostTradeCount: number;
+  missingFeeTradeCount: number;
+  accountIds: string[];
+  currencies: CurrencyReport[];
+}
+
+export interface TradeReport {
+  separateSimulationAccounts: boolean;
+  isEmpty: boolean;
+  totalTradeCount: number;
+  liveTradeCount: number;
+  simulationTradeCount: number;
+  missingCostTradeCount: number;
+  missingFeeTradeCount: number;
+  currencies: string[];
+  sections: ReportSection[];
+}
+
 export type RowMode = "execution" | "completedTrade";
 
 export type ColumnRef = { header: string } | { index: number };
@@ -1062,6 +1207,12 @@ export async function queryTrades(
   return invoke<IpcResponse<TradeLogPage>>("v1_query_trades", { query });
 }
 
+export async function queryReport(
+  query: TradeReportQuery = {},
+): Promise<IpcResponse<TradeReport>> {
+  return invoke<IpcResponse<TradeReport>>("v1_query_report", { query });
+}
+
 export async function getTrade(tradeId: string): Promise<IpcResponse<Trade>> {
   return invoke<IpcResponse<Trade>>("v1_get_trade", { tradeId });
 }
@@ -1394,6 +1545,16 @@ export function formatRMultiple(r: RMultiple): string {
     return `${r.value}R`;
   }
   if (r.state === "unknown") {
+    return "Unknown";
+  }
+  return "Not calculable";
+}
+
+export function formatWinRate(winRate: WinRate): string {
+  if (winRate.state === "calculated") {
+    return `${winRate.value}%`;
+  }
+  if (winRate.state === "unknown") {
     return "Unknown";
   }
   return "Not calculable";
