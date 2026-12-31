@@ -16,12 +16,25 @@
 //! - All trade, position, P&L, cost allocation, R-multiple, and summary
 //!   recalculations delegate strictly to [`filljournal_calc`].
 
+mod backup;
 mod error;
+mod export;
 mod migrations;
 mod models;
 mod store;
 
+pub use backup::{
+    resolve_backups_dir, validate_managed_backup_id, BackupExportArtifact, BackupInspection,
+    BackupReason, BackupRecord, BackupRestoreOptions, RestoreBackupResult,
+    DEFAULT_MAX_BACKUP_BYTES, MANAGED_BACKUPS_DIR_NAME, MAX_CONFIGURABLE_BACKUP_BYTES,
+    SQLITE_HEADER_MAGIC,
+};
 pub use error::StorageError;
+pub use export::{
+    is_strict_signed_decimal, needs_formula_neutralization, sanitize_csv_numeric_cell,
+    sanitize_csv_text_cell, CsvExportDataset, CsvExportQuery, CsvExportResult,
+    MAX_CSV_EXPORT_BYTES,
+};
 pub use migrations::{
     sha256_hex, AppliedMigration, Migration, BUILTIN_MIGRATIONS, CURRENT_SCHEMA_VERSION,
     FILLJOURNAL_APPLICATION_ID,

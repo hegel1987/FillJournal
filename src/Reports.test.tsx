@@ -846,6 +846,13 @@ function setupSyncedTauriMock(options?: {
           data: SYNTHETIC_TAGS,
         });
       }
+      if (cmd === "v1_list_backups") {
+        return Promise.resolve({
+          apiVersion: IPC_API_VERSION,
+          schemaVersion: 4,
+          data: [],
+        });
+      }
       if (cmd === "v1_query_trades") {
         const q = (args?.query ?? {}) as TradeLogQuery;
         options?.onTradeLogQuery?.(q);
@@ -1339,6 +1346,13 @@ describe("Phase 13 Reports UI, Trade Log Parity, and Charts", () => {
             apiVersion: IPC_API_VERSION,
             schemaVersion: 4,
             data: SYNTHETIC_TAGS,
+          });
+        }
+        if (cmd === "v1_list_backups") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: [],
           });
         }
         if (cmd === "v1_query_trades") {

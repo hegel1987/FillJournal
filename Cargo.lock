@@ -835,6 +835,7 @@ dependencies = [
 name = "filljournal-storage"
 version = "0.1.0"
 dependencies = [
+ "csv",
  "filljournal-calc",
  "filljournal-demo",
  "filljournal-import",

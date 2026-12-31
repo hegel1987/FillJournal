@@ -8,13 +8,14 @@ use filljournal_import::{
     MAX_CONFIGURABLE_CSV_BYTES,
 };
 use filljournal_storage::{
-    AccountRecord, CreateAccountInput, CreateInstrumentInput, CreateTagInput, ImportBatchRecord,
+    AccountRecord, BackupInspection, BackupRecord, BackupRestoreOptions, CreateAccountInput,
+    CreateInstrumentInput, CreateTagInput, CsvExportQuery, CsvExportResult, ImportBatchRecord,
     ImportCommitResult, ImportConfirmationExpectation, InstrumentRecord, JournalInfo, JournalStore,
-    NewFillInput, RenameTagInput, SaveImportMappingInput, SetTradeNoteInput, StorageError,
-    StoredFill, StoredImportMapping, StoredTradeRisk, TagRecord, TradeAnnotations, TradeIdentity,
-    TradeLogPage, TradeLogQuery, TradeNoteRecord, TradeReportQuery, TradeRiskAnchor,
+    NewFillInput, RenameTagInput, RestoreBackupResult, SaveImportMappingInput, SetTradeNoteInput,
+    StorageError, StoredFill, StoredImportMapping, StoredTradeRisk, TagRecord, TradeAnnotations,
+    TradeIdentity, TradeLogPage, TradeLogQuery, TradeNoteRecord, TradeReportQuery, TradeRiskAnchor,
     TradeRiskInput, TradeTagMutationInput, UndoImportBatchResult, UpdateAccountInput,
-    UpdateInstrumentInput,
+    UpdateInstrumentInput, DEFAULT_MAX_BACKUP_BYTES, MAX_CONFIGURABLE_BACKUP_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -118,6 +119,55 @@ pub struct CsvImportConfirmRequest {
     pub expectation: ImportConfirmationExpectation,
 }
 
+/// Backup source provided to `v1_inspect_backup` and `v1_restore_backup`.
+///
+/// The renderer may either supply bounded inline bytes read from a user-chosen
+/// file in the UI, or reference an existing backend-managed backup by its safe
+/// plain filename (`backupId`). Arbitrary host filesystem paths are strictly
+/// rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum BackupSource {
+    #[serde(rename_all = "camelCase")]
+    InlineBytes { label: String, bytes_base64: String },
+    #[serde(rename_all = "camelCase")]
+    ManagedBackup { backup_id: String },
+}
+
+/// Optional parameters for `v1_create_backup`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateBackupRequest {
+    #[serde(default)]
+    pub include_bytes: bool,
+}
+
+/// Backup creation or download payload returned over versioned IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupDownloadPayload {
+    pub backup: BackupRecord,
+    pub bytes_base64: Option<String>,
+}
+
+/// Request payload for `v1_inspect_backup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InspectBackupRequest {
+    pub source: BackupSource,
+    #[serde(default)]
+    pub options: BackupRestoreOptions,
+}
+
+/// Request payload for `v1_restore_backup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestoreBackupRequest {
+    pub source: BackupSource,
+    #[serde(default)]
+    pub options: BackupRestoreOptions,
+}
+
 /// Thread-safe Tauri-managed state holding the local SQLite [`JournalStore`].
 pub struct JournalState {
     store: Mutex<JournalStore>,
@@ -143,8 +193,8 @@ impl JournalState {
             code: "STORAGE_LOCK_POISONED".to_string(),
             message: "internal storage lock was poisoned".to_string(),
         })?;
-        let schema_version = guard.schema_version();
         let data = op(&mut guard).map_err(IpcError::from)?;
+        let schema_version = guard.schema_version();
         Ok(IpcResponse {
             api_version: IPC_API_VERSION,
             schema_version,
@@ -626,6 +676,219 @@ pub fn handle_v1_delete_trade_note(
     })
 }
 
+pub fn handle_v1_list_backups(
+    state: &JournalState,
+) -> Result<IpcResponse<Vec<BackupRecord>>, IpcError> {
+    state.with_store_readonly(|store| store.list_managed_backups())
+}
+
+pub fn handle_v1_create_backup(
+    state: &JournalState,
+    request: Option<CreateBackupRequest>,
+) -> Result<IpcResponse<BackupDownloadPayload>, IpcError> {
+    let include_bytes = request.map(|req| req.include_bytes).unwrap_or(false);
+    state.with_store_readonly(|store| {
+        if include_bytes {
+            let artifact = store.create_managed_backup_with_bytes(None)?;
+            Ok(BackupDownloadPayload {
+                backup: artifact.backup,
+                bytes_base64: Some(encode_base64(&artifact.bytes)),
+            })
+        } else {
+            let backup = store.create_managed_backup()?;
+            Ok(BackupDownloadPayload {
+                backup,
+                bytes_base64: None,
+            })
+        }
+    })
+}
+
+pub fn handle_v1_download_backup(
+    state: &JournalState,
+    backup_id: String,
+) -> Result<IpcResponse<BackupDownloadPayload>, IpcError> {
+    state.with_store_readonly(|store| {
+        let artifact = store.read_managed_backup_bytes(&backup_id, None)?;
+        Ok(BackupDownloadPayload {
+            backup: artifact.backup,
+            bytes_base64: Some(encode_base64(&artifact.bytes)),
+        })
+    })
+}
+
+fn decode_backup_source_bytes(
+    source: &BackupSource,
+    max_file_bytes: Option<u64>,
+) -> Result<Option<Vec<u8>>, IpcError> {
+    match source {
+        BackupSource::ManagedBackup { .. } => {
+            if let Some(limit) = max_file_bytes {
+                if limit == 0 || limit > MAX_CONFIGURABLE_BACKUP_BYTES {
+                    return Err(IpcError::from(StorageError::InvalidBackupSizeLimit {
+                        detail: format!(
+                            "maxFileBytes ({limit}) must be between 1 and {MAX_CONFIGURABLE_BACKUP_BYTES} bytes"
+                        ),
+                    }));
+                }
+            }
+            Ok(None)
+        }
+        BackupSource::InlineBytes { bytes_base64, .. } => {
+            let max_bytes = max_file_bytes.unwrap_or(DEFAULT_MAX_BACKUP_BYTES);
+            Ok(Some(decode_backup_base64_bounded(bytes_base64, max_bytes)?))
+        }
+    }
+}
+
+pub fn handle_v1_inspect_backup(
+    state: &JournalState,
+    request: InspectBackupRequest,
+) -> Result<IpcResponse<BackupInspection>, IpcError> {
+    let owned_bytes = decode_backup_source_bytes(&request.source, request.options.max_file_bytes)?;
+    state.with_store_readonly(|store| match &request.source {
+        BackupSource::InlineBytes { label, .. } => store.inspect_backup_bytes(
+            label,
+            owned_bytes.as_deref().unwrap_or(&[]),
+            &request.options,
+        ),
+        BackupSource::ManagedBackup { backup_id } => {
+            store.inspect_managed_backup(backup_id, &request.options)
+        }
+    })
+}
+
+pub fn handle_v1_restore_backup(
+    state: &JournalState,
+    request: RestoreBackupRequest,
+) -> Result<IpcResponse<RestoreBackupResult>, IpcError> {
+    let owned_bytes = decode_backup_source_bytes(&request.source, request.options.max_file_bytes)?;
+    state.with_store(|store| match &request.source {
+        BackupSource::InlineBytes { label, .. } => store.restore_from_bytes(
+            label,
+            owned_bytes.as_deref().unwrap_or(&[]),
+            &request.options,
+        ),
+        BackupSource::ManagedBackup { backup_id } => {
+            store.restore_managed_backup(backup_id, &request.options)
+        }
+    })
+}
+
+pub fn handle_v1_export_csv(
+    state: &JournalState,
+    query: Option<CsvExportQuery>,
+) -> Result<IpcResponse<CsvExportResult>, IpcError> {
+    let effective = query.unwrap_or_default();
+    state.with_store_readonly(|store| store.export_csv(&effective))
+}
+
+fn decode_backup_base64_bounded(input: &str, max_bytes: u64) -> Result<Vec<u8>, IpcError> {
+    if max_bytes == 0 || max_bytes > MAX_CONFIGURABLE_BACKUP_BYTES {
+        return Err(IpcError::from(StorageError::InvalidBackupSizeLimit {
+            detail: format!(
+                "maxFileBytes ({max_bytes}) must be between 1 and {MAX_CONFIGURABLE_BACKUP_BYTES} bytes"
+            ),
+        }));
+    }
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = input.as_bytes();
+    let max_b64_len = max_bytes.div_ceil(3).saturating_mul(4);
+    if (bytes.len() as u64) > max_b64_len {
+        let est_decoded = ((bytes.len() as u64) / 4).saturating_mul(3);
+        return Err(IpcError::from(StorageError::BackupFileTooLarge {
+            actual_bytes: est_decoded.max(max_bytes.saturating_add(1)),
+            max_bytes,
+        }));
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(IpcError {
+            api_version: IPC_API_VERSION,
+            code: "INVALID_BASE64".to_string(),
+            message: "inlineBytes payload has invalid base64 length".to_string(),
+        });
+    }
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let decoded_len = (bytes.len() / 4) * 3 - pad;
+    if (decoded_len as u64) > max_bytes {
+        return Err(IpcError::from(StorageError::BackupFileTooLarge {
+            actual_bytes: decoded_len as u64,
+            max_bytes,
+        }));
+    }
+    decode_base64_chunks(bytes, decoded_len)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn decode_base64_chunks(bytes: &[u8], decoded_len: usize) -> Result<Vec<u8>, IpcError> {
+    let mut out = Vec::with_capacity(decoded_len);
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_last = i + 4 == bytes.len();
+        let a = decode_b64_char(bytes[i])?;
+        let b = decode_b64_char(bytes[i + 1])?;
+        let c_byte = bytes[i + 2];
+        let d_byte = bytes[i + 3];
+        if c_byte == b'=' {
+            if !is_last || d_byte != b'=' || (b & 0x0f) != 0 {
+                return Err(invalid_base64_error());
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if d_byte == b'=' {
+            if !is_last {
+                return Err(invalid_base64_error());
+            }
+            let c = decode_b64_char(c_byte)?;
+            if (c & 0x03) != 0 {
+                return Err(invalid_base64_error());
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = decode_b64_char(c_byte)?;
+            let d = decode_b64_char(d_byte)?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
 fn decode_base64_bounded(input: &str, max_bytes: u64) -> Result<Vec<u8>, IpcError> {
     if max_bytes == 0 {
         return Err(IpcError::from(StorageError::Import(
@@ -663,39 +926,7 @@ fn decode_base64_bounded(input: &str, max_bytes: u64) -> Result<Vec<u8>, IpcErro
         )));
     }
 
-    let mut out = Vec::with_capacity(decoded_len);
-    let mut i = 0;
-    while i < bytes.len() {
-        let is_last = i + 4 == bytes.len();
-        let a = decode_b64_char(bytes[i])?;
-        let b = decode_b64_char(bytes[i + 1])?;
-        let c_byte = bytes[i + 2];
-        let d_byte = bytes[i + 3];
-        if c_byte == b'=' {
-            if !is_last || d_byte != b'=' || (b & 0x0f) != 0 {
-                return Err(invalid_base64_error());
-            }
-            out.push((a << 2) | (b >> 4));
-        } else if d_byte == b'=' {
-            if !is_last {
-                return Err(invalid_base64_error());
-            }
-            let c = decode_b64_char(c_byte)?;
-            if (c & 0x03) != 0 {
-                return Err(invalid_base64_error());
-            }
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-        } else {
-            let c = decode_b64_char(c_byte)?;
-            let d = decode_b64_char(d_byte)?;
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-            out.push((c << 6) | d);
-        }
-        i += 4;
-    }
-    Ok(out)
+    decode_base64_chunks(bytes, decoded_len)
 }
 
 fn decode_b64_char(b: u8) -> Result<u8, IpcError> {

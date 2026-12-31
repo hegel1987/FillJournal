@@ -154,6 +154,20 @@ cargo test -p filljournal-calc --test golden_reports
 cargo test -p filljournal-storage --test reports
 ```
 
+## Backup, Restore, & Safe CSV Export
+
+Phase 14 adds WAL-compatible SQLite backup, integrity- and schema-checked restore, automatic safety backups, bounded import sizes, and spreadsheet-safe CSV export:
+
+- **WAL-compatible SQLite backups with schema version (`v1_create_backup`, `v1_list_backups`, `v1_download_backup`):** Uses SQLite's Online Backup API (`sqlite3_backup`) to snapshot all committed pages—including active uncheckpointed `-wal` frames—into a self-contained single-file SQLite database (`PRAGMA journal_mode = DELETE`, compacted via `VACUUM`) that preserves `PRAGMA application_id`, `PRAGMA user_version` (schema version), `schema_migrations`, accounts, instruments, fills, trade risks, trades, positions, import mappings, import batches, tags, and trade notes. Managed backups are stored strictly inside the backend-owned `backups/` directory next to the journal database; the renderer cannot request arbitrary filesystem paths for reads or writes.
+- **Automatic safety backups:** Before any schema upgrade (`v1`/`v2`/`v3` -> current or future migrations) and before any restore operation, FillJournal automatically writes a verified WAL-compatible backup of the current database into `backups/`.
+- **Integrity- and schema-checked restore (`v1_inspect_backup`, `v1_restore_backup`):** Enforces bounded file size limits on user-imported files (`100 MiB` for imported backup files and `10 MiB` default for CSV imports) before decoding or loading bytes while allowing existing valid journals and app-managed backups (including automatic pre-upgrade and pre-restore backups) to open, upgrade, list, download, and restore cleanly regardless of size. Checks the SQLite 3 magic header, verifies Phase 7 `PRAGMA application_id` identification strictly in read-only immutable mode (`?mode=ro&immutable=1` so foreign SQLite databases are never modified), verifies `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, `schema_migrations` SHA-256 checksums, full migration-derived schema equivalence (tables, `STRICT` status, exact column types, indexes, `UNIQUE`/`PRIMARY KEY` constraints, foreign keys, `CHECK` constraints, and zero triggers/views), timestamp consistency between RFC 3339 UTC strings and split integer columns, and absence of floating-point `REAL` values. Staging copies into a writable temporary file without altering read-only source files, finishes all upgrades and checks before replacing the live database, and keeps an already-open rollback snapshot independent of `backups/` so any post-replacement failure automatically restores the original journal; corrupted, wrong-type, foreign, newer-schema, tampered, or oversized imported files are rejected without modifying the current database.
+- **Formula-safe CSV export (`v1_export_csv`):** Exports filtered Trades (with tags and notes) or Execution Fills in a strictly read-only SQLite snapshot using exact base-10 `TEXT` decimals and OWASP CSV formula-injection neutralization (prefixing `'` on text cells starting with `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, or leading whitespace/BOM before formula triggers) so Excel, Calc, and Sheets never execute exported cells as formulas.
+
+```bash
+# Run temporary-database backup, restore, rejection, and CSV export tests
+cargo test -p filljournal-storage --test backup_restore_export
+```
+
 ## Synthetic Demo Data
 
 The `filljournal-demo` workspace crate generates completely invented, reproducible synthetic demo datasets for accounts `DEMO-A`, `DEMO-B`, and `PAPER-A` across fictional instruments (`SYN-IDX`, `SYN-TEC`, `SYN-MET`, `SYN-EQ`). Every generated dataset covers partial fills, position reversals, and missing fees using a fixed UTC starting timestamp (`2026-01-05T14:30:00Z`), deterministic ordering, and LF line endings so the same seed always produces byte-identical output across platforms (including Windows).

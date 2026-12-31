@@ -871,6 +871,13 @@ describe("Phase 11 CSV Import UI End-to-End", () => {
             data: [],
           });
         }
+        if (cmd === "v1_list_backups") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: [],
+          });
+        }
         if (cmd === "v1_undo_import_batch") {
           expect(args).toEqual({ batchId });
           batches = batches.map((b) =>
@@ -1544,6 +1551,13 @@ describe("Phase 11 CSV Import UI End-to-End", () => {
           });
         }
         if (cmd === "v1_list_tags") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: [],
+          });
+        }
+        if (cmd === "v1_list_backups") {
           return Promise.resolve({
             apiVersion: IPC_API_VERSION,
             schemaVersion: 4,

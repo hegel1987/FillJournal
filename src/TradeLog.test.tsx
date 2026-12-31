@@ -995,6 +995,13 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
           data: [],
         });
       }
+      if (cmd === "v1_list_backups") {
+        return Promise.resolve({
+          apiVersion: IPC_API_VERSION,
+          schemaVersion: 4,
+          data: [],
+        });
+      }
       if (cmd === "v1_query_trades") {
         return Promise.resolve({
           apiVersion: IPC_API_VERSION,
@@ -1057,6 +1064,7 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
       "Instruments",
       "CSV Import",
       "Import Batches",
+      "Backup & Export",
       "Recalculate",
     ]);
   });

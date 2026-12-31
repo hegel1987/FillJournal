@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use filljournal_calc::{
@@ -21,7 +23,19 @@ use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
 
+use crate::backup::{
+    create_managed_backup_in_dir, create_wal_safe_backup_to_path, list_managed_backups_in_dir,
+    managed_backup_size_policy, read_managed_backup_artifact, resolve_backup_size_limit,
+    resolve_backups_dir, resolve_managed_backup_path, restore_validated_file_into_live_connection,
+    validate_and_inspect_backup_bytes, validate_and_inspect_backup_file_readonly,
+    validate_and_inspect_backup_file_readonly_with_policy, validate_sqlite_header_bytes,
+    BackupExportArtifact, BackupInspection, BackupReason, BackupRecord, BackupRestoreOptions,
+    BackupSizePolicy, RestoreBackupResult, TempStagingDir,
+};
 use crate::error::StorageError;
+use crate::export::{
+    export_csv_in_readonly_snapshot, CsvExportDataset, CsvExportQuery, CsvExportResult,
+};
 use crate::migrations::{
     apply_pending_migrations, build_readonly_immutable_uri, configure_and_verify_pragmas,
     current_utc_timestamp_string, inspect_database_state, probe_active_wal_readonly_if_present,
@@ -50,8 +64,11 @@ type TradeAnchorKey = (String, String, String);
 #[derive(Debug)]
 pub struct JournalStore {
     conn: Connection,
+    db_path: PathBuf,
+    backups_dir: PathBuf,
     schema_version: u32,
     read_only: bool,
+    last_automatic_backup: Option<BackupRecord>,
 }
 
 struct QueryOnlyGuard<'a> {
@@ -171,15 +188,33 @@ impl JournalStore {
             // WAL state so an uncheckpointed newer schema version in `-wal` is
             // rejected without modifying the main database file.
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-            inspect_database_state(&conn, migrations, max_supported, false)?;
+            let live_probe = inspect_database_state(&conn, migrations, max_supported, false)?;
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
 
             configure_and_verify_pragmas(&conn, true)?;
+            let backups_dir = resolve_backups_dir(path);
+            let mut last_automatic_backup = None;
+            if live_probe.detected_version > 0 && live_probe.detected_version < max_supported {
+                let auto_backup = create_managed_backup_in_dir(
+                    &conn,
+                    live_probe.detected_version,
+                    migrations,
+                    &backups_dir,
+                    BackupReason::PreSchemaUpgrade {
+                        from_version: live_probe.detected_version,
+                        to_version: max_supported,
+                    },
+                )?;
+                last_automatic_backup = Some(auto_backup);
+            }
             let schema_version = apply_pending_migrations(&mut conn, migrations, false)?;
             return Ok(Self {
                 conn,
+                db_path: path.to_path_buf(),
+                backups_dir,
                 schema_version,
                 read_only: false,
+                last_automatic_backup,
             });
         }
 
@@ -204,8 +239,11 @@ impl JournalStore {
 
         Ok(Self {
             conn,
+            db_path: path.to_path_buf(),
+            backups_dir: resolve_backups_dir(path),
             schema_version,
             read_only: false,
+            last_automatic_backup: None,
         })
     }
 
@@ -273,8 +311,11 @@ impl JournalStore {
 
         Ok(Self {
             conn,
+            db_path: path.to_path_buf(),
+            backups_dir: resolve_backups_dir(path),
             schema_version,
             read_only: true,
+            last_automatic_backup: None,
         })
     }
 
@@ -293,6 +334,281 @@ impl JournalStore {
     /// Returns the active schema version of this database.
     pub const fn schema_version(&self) -> u32 {
         self.schema_version
+    }
+
+    /// Returns the backend-managed backups directory associated with this database.
+    pub fn backups_dir(&self) -> &Path {
+        &self.backups_dir
+    }
+
+    /// Returns metadata for the most recent automatic backup taken during
+    /// schema upgrade or before restore on this store handle, if any.
+    pub fn last_automatic_backup(&self) -> Option<&BackupRecord> {
+        self.last_automatic_backup.as_ref()
+    }
+
+    fn db_parent_dir(&self) -> &Path {
+        self.db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    /// Creates a WAL-compatible standalone SQLite backup of this journal at
+    /// `dest_path`, capturing all committed WAL frames and preserving
+    /// `PRAGMA application_id` and `PRAGMA user_version` (schema version).
+    ///
+    /// Fails without modifying `dest_path` if a file or symlink already exists
+    /// at that location. Does not impose the external import size ceiling so
+    /// large valid journals can always be backed up cleanly.
+    pub fn create_backup_to_path(
+        &self,
+        dest_path: impl AsRef<Path>,
+    ) -> Result<BackupRecord, StorageError> {
+        create_wal_safe_backup_to_path(
+            &self.conn,
+            self.schema_version,
+            BUILTIN_MIGRATIONS,
+            dest_path.as_ref(),
+            BackupReason::Manual,
+            None,
+        )
+    }
+
+    /// Creates a WAL-compatible SQLite backup inside the backend-managed
+    /// `backups/` directory alongside this database.
+    pub fn create_managed_backup(&self) -> Result<BackupRecord, StorageError> {
+        create_managed_backup_in_dir(
+            &self.conn,
+            self.schema_version,
+            BUILTIN_MIGRATIONS,
+            &self.backups_dir,
+            BackupReason::Manual,
+        )
+    }
+
+    /// Creates a managed WAL-compatible SQLite backup and also returns its
+    /// standalone `.sqlite3` bytes (bounded by `max_file_bytes`) for portable
+    /// download.
+    pub fn create_managed_backup_with_bytes(
+        &self,
+        max_file_bytes: Option<u64>,
+    ) -> Result<BackupExportArtifact, StorageError> {
+        let record = self.create_managed_backup()?;
+        let mut artifact =
+            read_managed_backup_artifact(&self.backups_dir, &record.backup_id, max_file_bytes)?;
+        artifact.backup = record;
+        Ok(artifact)
+    }
+
+    /// Lists valid backups stored in the backend-managed `backups/` directory
+    /// ordered newest-first, inspecting every candidate strictly read-only.
+    pub fn list_managed_backups(&self) -> Result<Vec<BackupRecord>, StorageError> {
+        list_managed_backups_in_dir(&self.backups_dir)
+    }
+
+    /// Reads a validated backup from the backend-managed `backups/` directory
+    /// by its safe `backup_id` filename (rejecting traversal and symlinks).
+    pub fn read_managed_backup_bytes(
+        &self,
+        backup_id: &str,
+        max_file_bytes: Option<u64>,
+    ) -> Result<BackupExportArtifact, StorageError> {
+        read_managed_backup_artifact(&self.backups_dir, backup_id, max_file_bytes)
+    }
+
+    /// Inspects a candidate SQLite backup file strictly in read-only immutable
+    /// mode (verifying size limit, SQLite magic header, Phase 7 `application_id`,
+    /// schema version, migration checksums, `PRAGMA integrity_check`,
+    /// `PRAGMA foreign_key_check`, `STRICT` schema, and exact `TEXT` decimals).
+    ///
+    /// Never modifies the inspected file or the current database.
+    pub fn inspect_backup_file(
+        &self,
+        path: impl AsRef<Path>,
+        options: &BackupRestoreOptions,
+    ) -> Result<BackupInspection, StorageError> {
+        let path = path.as_ref();
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup.sqlite3");
+        validate_and_inspect_backup_file_readonly(path, label, options)
+    }
+
+    /// Inspects candidate SQLite backup bytes strictly in read-only mode
+    /// without modifying the current database.
+    pub fn inspect_backup_bytes(
+        &self,
+        source_label: &str,
+        bytes: &[u8],
+        options: &BackupRestoreOptions,
+    ) -> Result<BackupInspection, StorageError> {
+        let staging_parent = if self.read_only {
+            std::env::temp_dir()
+        } else {
+            self.db_parent_dir().to_path_buf()
+        };
+        validate_and_inspect_backup_bytes(&staging_parent, source_label, bytes, options)
+    }
+
+    /// Inspects a backup stored inside the backend-managed `backups/` directory
+    /// by its safe `backup_id` filename strictly in read-only mode.
+    ///
+    /// When `options.max_file_bytes` is `None`, any valid managed backup
+    /// created by the app can be inspected regardless of the external import
+    /// size ceiling.
+    pub fn inspect_managed_backup(
+        &self,
+        backup_id: &str,
+        options: &BackupRestoreOptions,
+    ) -> Result<BackupInspection, StorageError> {
+        let size_policy = managed_backup_size_policy(options.max_file_bytes)?;
+        let path = resolve_managed_backup_path(&self.backups_dir, backup_id)?;
+        validate_and_inspect_backup_file_readonly_with_policy(
+            &path,
+            backup_id,
+            options,
+            size_policy,
+        )
+    }
+
+    /// Validates a backup file on disk (never mutating it), takes an automatic
+    /// WAL-compatible backup of the current database, and atomically restores
+    /// the backup into this journal.
+    pub fn restore_from_path(
+        &mut self,
+        path: impl AsRef<Path>,
+        options: &BackupRestoreOptions,
+    ) -> Result<RestoreBackupResult, StorageError> {
+        if self.read_only {
+            return Err(StorageError::ReadOnlyDatabase {
+                operation: "restore_from_path",
+            });
+        }
+        let max_bytes = resolve_backup_size_limit(options.max_file_bytes)?;
+        let path = path.as_ref();
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup.sqlite3");
+        let db_parent = self.db_parent_dir().to_path_buf();
+        let (result, new_version) = restore_validated_file_into_live_connection(
+            &mut self.conn,
+            self.schema_version,
+            &db_parent,
+            &self.backups_dir,
+            path,
+            label,
+            options,
+            BackupSizePolicy::EnforceLimit(max_bytes),
+        )?;
+        self.schema_version = new_version;
+        self.last_automatic_backup = Some(result.pre_restore_backup.clone());
+        Ok(result)
+    }
+
+    /// Validates candidate backup bytes (enforcing size limits before staging),
+    /// takes an automatic WAL-compatible backup of the current database, and
+    /// atomically restores the backup into this journal.
+    pub fn restore_from_bytes(
+        &mut self,
+        source_label: &str,
+        bytes: &[u8],
+        options: &BackupRestoreOptions,
+    ) -> Result<RestoreBackupResult, StorageError> {
+        if self.read_only {
+            return Err(StorageError::ReadOnlyDatabase {
+                operation: "restore_from_bytes",
+            });
+        }
+        let max_bytes = resolve_backup_size_limit(options.max_file_bytes)?;
+        let actual_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if actual_bytes == 0 {
+            return Err(StorageError::InvalidBackupFile {
+                reason: "backup file is empty (0 bytes)".to_string(),
+            });
+        }
+        if actual_bytes > max_bytes {
+            return Err(StorageError::BackupFileTooLarge {
+                actual_bytes,
+                max_bytes,
+            });
+        }
+        validate_sqlite_header_bytes(bytes, actual_bytes)?;
+
+        let db_parent = self.db_parent_dir().to_path_buf();
+        let staging = TempStagingDir::new_in(&db_parent)?;
+        let staged_input_path = staging.path().join("uploaded_backup.sqlite3");
+        {
+            let mut file = File::create(&staged_input_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+
+        let (result, new_version) = restore_validated_file_into_live_connection(
+            &mut self.conn,
+            self.schema_version,
+            &db_parent,
+            &self.backups_dir,
+            &staged_input_path,
+            source_label,
+            options,
+            BackupSizePolicy::EnforceLimit(max_bytes),
+        )?;
+        drop(staging);
+        self.schema_version = new_version;
+        self.last_automatic_backup = Some(result.pre_restore_backup.clone());
+        Ok(result)
+    }
+
+    /// Validates and restores a backup stored in the backend-managed `backups/`
+    /// directory by its safe `backup_id` filename after taking an automatic
+    /// pre-restore backup of the current database.
+    ///
+    /// When `options.max_file_bytes` is `None`, any valid managed backup
+    /// created by the app can be restored regardless of the external import
+    /// size ceiling.
+    pub fn restore_managed_backup(
+        &mut self,
+        backup_id: &str,
+        options: &BackupRestoreOptions,
+    ) -> Result<RestoreBackupResult, StorageError> {
+        if self.read_only {
+            return Err(StorageError::ReadOnlyDatabase {
+                operation: "restore_managed_backup",
+            });
+        }
+        let size_policy = managed_backup_size_policy(options.max_file_bytes)?;
+        let path = resolve_managed_backup_path(&self.backups_dir, backup_id)?;
+        let db_parent = self.db_parent_dir().to_path_buf();
+        let (result, new_version) = restore_validated_file_into_live_connection(
+            &mut self.conn,
+            self.schema_version,
+            &db_parent,
+            &self.backups_dir,
+            &path,
+            backup_id,
+            options,
+            size_policy,
+        )?;
+        self.schema_version = new_version;
+        self.last_automatic_backup = Some(result.pre_restore_backup.clone());
+        Ok(result)
+    }
+
+    /// Exports filtered trades or execution fills into an RFC 4180 UTF-8 CSV
+    /// payload in strictly read-only mode, neutralizing spreadsheet formula
+    /// injection payloads and preserving exact `TEXT` decimals.
+    pub fn export_csv(&self, query: &CsvExportQuery) -> Result<CsvExportResult, StorageError> {
+        let _query_only = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
+        let _snapshot = ReadSnapshotGuard::enter(&self.conn)?;
+        let tags_by_anchor = if query.dataset == CsvExportDataset::Trades {
+            self.load_active_trade_tags()?
+        } else {
+            BTreeMap::new()
+        };
+        export_csv_in_readonly_snapshot(&self.conn, self.schema_version, query, tags_by_anchor)
     }
 
     /// Returns all migration records stored in `schema_migrations` ordered by
@@ -3442,7 +3758,7 @@ fn load_import_batch_conn(
     Ok(Some(record))
 }
 
-fn read_import_batch_row(
+pub(crate) fn read_import_batch_row(
     row: &Row<'_>,
 ) -> rusqlite::Result<Result<ImportBatchRecord, StorageError>> {
     let batch_id: String = row.get(0)?;
@@ -3500,7 +3816,7 @@ fn read_import_batch_row(
     })())
 }
 
-fn read_import_batch_account_row(
+pub(crate) fn read_import_batch_account_row(
     row: &Row<'_>,
 ) -> rusqlite::Result<Result<(String, ImportBatchAccountSummary), StorageError>> {
     let batch_id: String = row.get(0)?;
@@ -3519,7 +3835,10 @@ fn read_import_batch_account_row(
     })())
 }
 
-fn decode_non_negative_u64(context: &'static str, value: i64) -> Result<u64, StorageError> {
+pub(crate) fn decode_non_negative_u64(
+    context: &'static str,
+    value: i64,
+) -> Result<u64, StorageError> {
     u64::try_from(value).map_err(|_| StorageError::CorruptData {
         context,
         detail: format!("negative integer value {value}"),
@@ -3567,7 +3886,7 @@ fn hash_table_rows(
 /// Computes a deterministic SHA-256 fingerprint over all persisted journal
 /// tables and columns using O(1) streaming memory so confirmation can guarantee
 /// the database did not change between preview and confirmation.
-fn compute_database_state_fingerprint_conn(
+pub(crate) fn compute_database_state_fingerprint_conn(
     conn: &Connection,
     schema_version: u32,
 ) -> Result<String, StorageError> {
@@ -3710,7 +4029,7 @@ fn parse_row_mode(raw: &str) -> Result<RowMode, StorageError> {
     }
 }
 
-fn read_import_mapping_row(
+pub(crate) fn read_import_mapping_row(
     row: &Row<'_>,
 ) -> rusqlite::Result<Result<StoredImportMapping, StorageError>> {
     let mapping_id: String = row.get(0)?;
@@ -3844,7 +4163,7 @@ enum RecalcScope<'a> {
     Accounts(&'a BTreeSet<String>),
 }
 
-fn recalculate_all_in_tx(
+pub(crate) fn recalculate_all_in_tx(
     tx: &Transaction<'_>,
     schema_version: u32,
 ) -> Result<CalculationOutput, StorageError> {
@@ -4082,7 +4401,7 @@ fn read_tag_record_row(row: &Row<'_>) -> rusqlite::Result<Result<TagRecord, Stor
     })())
 }
 
-fn read_trade_note_row(row: &Row<'_>) -> rusqlite::Result<TradeNoteRecord> {
+pub(crate) fn read_trade_note_row(row: &Row<'_>) -> rusqlite::Result<TradeNoteRecord> {
     Ok(TradeNoteRecord {
         account_id: row.get(0)?,
         contract: row.get(1)?,
@@ -4205,7 +4524,7 @@ fn load_calc_fills_tx(
     Ok(fills)
 }
 
-fn read_stored_trade_risk_row(
+pub(crate) fn read_stored_trade_risk_row(
     row: &Row<'_>,
 ) -> rusqlite::Result<Result<StoredTradeRisk, StorageError>> {
     let trade_id: Option<String> = row.get(0)?;
@@ -4539,7 +4858,7 @@ fn persist_output_in_tx(
     Ok(())
 }
 
-fn count_table(conn: &Connection, table: &str) -> Result<u64, StorageError> {
+pub(crate) fn count_table(conn: &Connection, table: &str) -> Result<u64, StorageError> {
     let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table};"), [], |row| {
         row.get(0)
     })?;
@@ -4549,7 +4868,9 @@ fn count_table(conn: &Connection, table: &str) -> Result<u64, StorageError> {
     })
 }
 
-fn read_account_row(row: &Row<'_>) -> rusqlite::Result<Result<AccountRecord, StorageError>> {
+pub(crate) fn read_account_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<Result<AccountRecord, StorageError>> {
     let account_id: String = row.get(0)?;
     let display_name: String = row.get(1)?;
     let kind_raw: String = row.get(2)?;
@@ -4576,7 +4897,9 @@ fn read_account_row(row: &Row<'_>) -> rusqlite::Result<Result<AccountRecord, Sto
     })())
 }
 
-fn read_instrument_row(row: &Row<'_>) -> rusqlite::Result<Result<InstrumentRecord, StorageError>> {
+pub(crate) fn read_instrument_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<Result<InstrumentRecord, StorageError>> {
     let symbol: String = row.get(0)?;
     let root_symbol: String = row.get(1)?;
     let name: String = row.get(2)?;
@@ -4603,7 +4926,7 @@ fn read_instrument_row(row: &Row<'_>) -> rusqlite::Result<Result<InstrumentRecor
     })())
 }
 
-fn read_fill_row(row: &Row<'_>) -> rusqlite::Result<Result<StoredFill, StorageError>> {
+pub(crate) fn read_fill_row(row: &Row<'_>) -> rusqlite::Result<Result<StoredFill, StorageError>> {
     let id: i64 = row.get(0)?;
     let fill_id: String = row.get(1)?;
     let order_id: Option<String> = row.get(2)?;
@@ -4641,7 +4964,7 @@ fn read_fill_row(row: &Row<'_>) -> rusqlite::Result<Result<StoredFill, StorageEr
     })())
 }
 
-fn read_trade_row(row: &Row<'_>) -> rusqlite::Result<Result<Trade, StorageError>> {
+pub(crate) fn read_trade_row(row: &Row<'_>) -> rusqlite::Result<Result<Trade, StorageError>> {
     let trade_id: String = row.get(0)?;
     let account_id: String = row.get(1)?;
     let contract: String = row.get(2)?;
@@ -4769,12 +5092,12 @@ fn read_trade_row(row: &Row<'_>) -> rusqlite::Result<Result<Trade, StorageError>
     })())
 }
 
-struct SortableTradeLogRow {
-    entry: TradeLogEntry,
-    opening_sequence: Option<u64>,
+pub(crate) struct SortableTradeLogRow {
+    pub(crate) entry: TradeLogEntry,
+    pub(crate) opening_sequence: Option<u64>,
 }
 
-fn read_trade_log_row(
+pub(crate) fn read_trade_log_row(
     row: &Row<'_>,
 ) -> rusqlite::Result<Result<SortableTradeLogRow, StorageError>> {
     let trade_res = read_trade_row(row)?;
@@ -4899,7 +5222,7 @@ fn compare_r_multiple(lhs: RMultiple, rhs: RMultiple, direction: SortDirection) 
     }
 }
 
-fn compare_trade_log_rows(
+pub(crate) fn compare_trade_log_rows(
     lhs: &SortableTradeLogRow,
     rhs: &SortableTradeLogRow,
     sort_by: TradeSortField,
@@ -4967,19 +5290,19 @@ fn compare_trade_log_rows(
         .then_with(|| lhs.entry.trade_id.cmp(&rhs.entry.trade_id))
 }
 
-struct ValidatedTradeFilter<'a> {
-    account_id: Option<&'a str>,
-    instrument: Option<&'a str>,
-    status_str: Option<&'static str>,
-    from_secs: Option<i64>,
-    from_nanos: Option<i64>,
-    to_secs: Option<i64>,
-    to_nanos: Option<i64>,
-    tag_ids: BTreeSet<i64>,
-    tag_match_mode: TagFilterMode,
+pub(crate) struct ValidatedTradeFilter<'a> {
+    pub(crate) account_id: Option<&'a str>,
+    pub(crate) instrument: Option<&'a str>,
+    pub(crate) status_str: Option<&'static str>,
+    pub(crate) from_secs: Option<i64>,
+    pub(crate) from_nanos: Option<i64>,
+    pub(crate) to_secs: Option<i64>,
+    pub(crate) to_nanos: Option<i64>,
+    pub(crate) tag_ids: BTreeSet<i64>,
+    pub(crate) tag_match_mode: TagFilterMode,
 }
 
-fn validate_trade_filter<'a>(
+pub(crate) fn validate_trade_filter<'a>(
     account_id: Option<&'a str>,
     instrument: Option<&'a str>,
     status: Option<TradeStatus>,
@@ -5052,7 +5375,7 @@ fn validate_trade_filter<'a>(
     })
 }
 
-fn trade_matches_tag_filter(
+pub(crate) fn trade_matches_tag_filter(
     trade_tags: &[TagSummary],
     filter_tag_ids: &BTreeSet<i64>,
     mode: TagFilterMode,
@@ -5243,7 +5566,9 @@ fn read_report_leg_row(
     })())
 }
 
-fn read_trade_leg_row(row: &Row<'_>) -> rusqlite::Result<Result<(String, TradeLeg), StorageError>> {
+pub(crate) fn read_trade_leg_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<Result<(String, TradeLeg), StorageError>> {
     let trade_id: String = row.get(0)?;
     let fill_id: String = row.get(1)?;
     let order_id: Option<String> = row.get(2)?;
@@ -5347,7 +5672,7 @@ fn read_trade_leg_row(row: &Row<'_>) -> rusqlite::Result<Result<(String, TradeLe
     })())
 }
 
-fn read_position_row(row: &Row<'_>) -> rusqlite::Result<Result<Position, StorageError>> {
+pub(crate) fn read_position_row(row: &Row<'_>) -> rusqlite::Result<Result<Position, StorageError>> {
     let account_id: String = row.get(0)?;
     let contract: String = row.get(1)?;
     let instrument: String = row.get(2)?;

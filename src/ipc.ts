@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 export const IPC_API_VERSION = 1 as const;
 export const MAX_SAFE_SEQUENCE = Number.MAX_SAFE_INTEGER;
 export const DEFAULT_MAX_CSV_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_MAX_BACKUP_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_TRADE_LOG_PAGE_SIZE = 25;
 export const MAX_TRADE_LOG_PAGE_SIZE = 200;
 
@@ -40,6 +41,110 @@ export interface IpcErrorPayload {
 
 export interface DeleteResult {
   deleted: boolean;
+}
+
+export type BackupReason =
+  | { kind: "manual" }
+  | { kind: "preRestore" }
+  | { kind: "preSchemaUpgrade"; fromVersion: number; toVersion: number };
+
+export interface BackupRecord {
+  backupId: string;
+  reason: BackupReason;
+  schemaVersion: number;
+  createdAtUtc: string;
+  sizeBytes: number;
+  sha256: string;
+  databaseStateFingerprint: string;
+  accountCount: number;
+  instrumentCount: number;
+  fillCount: number;
+  tradeCount: number;
+  openPositionCount: number;
+  tagCount: number;
+  noteCount: number;
+}
+
+export interface CreateBackupRequest {
+  includeBytes?: boolean;
+}
+
+export interface BackupDownloadPayload {
+  backup: BackupRecord;
+  bytesBase64: string | null;
+}
+
+export type BackupSource =
+  | { kind: "inlineBytes"; label: string; bytesBase64: string }
+  | { kind: "managedBackup"; backupId: string };
+
+export interface BackupRestoreOptions {
+  maxFileBytes?: number | null;
+  expectedSha256?: string | null;
+}
+
+export interface InspectBackupRequest {
+  source: BackupSource;
+  options?: BackupRestoreOptions;
+}
+
+export interface RestoreBackupRequest {
+  source: BackupSource;
+  options?: BackupRestoreOptions;
+}
+
+export interface BackupInspection {
+  sourceLabel: string;
+  schemaVersion: number;
+  currentSchemaVersion: number;
+  willUpgradeSchema: boolean;
+  sizeBytes: number;
+  sha256: string;
+  databaseStateFingerprint: string;
+  accountCount: number;
+  instrumentCount: number;
+  fillCount: number;
+  tradeCount: number;
+  openPositionCount: number;
+  tagCount: number;
+  noteCount: number;
+  importBatchCount: number;
+}
+
+export interface RestoreBackupResult {
+  restoredFromSchemaVersion: number;
+  activeSchemaVersion: number;
+  upgradedDuringRestore: boolean;
+  restoredBackupSha256: string;
+  preRestoreBackup: BackupRecord;
+  journalInfo: JournalInfo;
+  databaseStateFingerprint: string;
+}
+
+export type CsvExportDataset = "trades" | "fills";
+
+export interface CsvExportQuery {
+  dataset?: CsvExportDataset;
+  accountId?: string | null;
+  instrument?: string | null;
+  status?: TradeStatus | null;
+  dateFrom?: string | null;
+  dateTo?: string | null;
+  tagIds?: number[];
+  tagMatchMode?: TagFilterMode;
+  sortBy?: TradeSortField;
+  sortDirection?: SortDirection;
+}
+
+export interface CsvExportResult {
+  dataset: CsvExportDataset;
+  suggestedFileName: string;
+  schemaVersion: number;
+  rowCount: number;
+  sanitizedCellCount: number;
+  sizeBytes: number;
+  sha256: string;
+  csvContent: string;
 }
 
 export interface JournalInfo {
@@ -1437,6 +1542,59 @@ export async function deleteTradeNote(
   return invoke<IpcResponse<DeleteResult>>("v1_delete_trade_note", {
     expectedIdentity,
   });
+}
+
+export async function listBackups(): Promise<IpcResponse<BackupRecord[]>> {
+  return invoke<IpcResponse<BackupRecord[]>>("v1_list_backups");
+}
+
+export async function createBackup(
+  request: CreateBackupRequest = {},
+): Promise<IpcResponse<BackupDownloadPayload>> {
+  return invoke<IpcResponse<BackupDownloadPayload>>("v1_create_backup", {
+    request,
+  });
+}
+
+export async function downloadBackup(
+  backupId: string,
+): Promise<IpcResponse<BackupDownloadPayload>> {
+  return invoke<IpcResponse<BackupDownloadPayload>>("v1_download_backup", {
+    backupId,
+  });
+}
+
+export async function inspectBackup(
+  request: InspectBackupRequest,
+): Promise<IpcResponse<BackupInspection>> {
+  return invoke<IpcResponse<BackupInspection>>("v1_inspect_backup", {
+    request,
+  });
+}
+
+export async function restoreBackup(
+  request: RestoreBackupRequest,
+): Promise<IpcResponse<RestoreBackupResult>> {
+  return invoke<IpcResponse<RestoreBackupResult>>("v1_restore_backup", {
+    request,
+  });
+}
+
+export async function exportCsv(
+  query: CsvExportQuery = {},
+): Promise<IpcResponse<CsvExportResult>> {
+  return invoke<IpcResponse<CsvExportResult>>("v1_export_csv", { query });
+}
+
+export function formatBackupReason(reason: BackupReason): string {
+  switch (reason.kind) {
+    case "manual":
+      return "Manual backup";
+    case "preRestore":
+      return "Auto (before restore)";
+    case "preSchemaUpgrade":
+      return `Auto (before upgrade v${reason.fromVersion} -> v${reason.toVersion})`;
+  }
 }
 
 export function formatDuplicateStatus(status: DuplicateStatus): string {

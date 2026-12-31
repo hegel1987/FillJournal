@@ -403,6 +403,13 @@ describe("Phase 12 Tags, Notes, and Safe Rendering", () => {
             data: storedTags,
           });
         }
+        if (cmd === "v1_list_backups") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: [],
+          });
+        }
         if (cmd === "v1_create_tag") {
           const input = args?.input as { name: string };
           const created: TagRecord = {
@@ -1111,6 +1118,13 @@ describe("Phase 12 Tags, Notes, and Safe Rendering", () => {
             apiVersion: IPC_API_VERSION,
             schemaVersion: 4,
             data: storedTags,
+          });
+        }
+        if (cmd === "v1_list_backups") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: [],
           });
         }
         if (cmd === "v1_query_trades") {

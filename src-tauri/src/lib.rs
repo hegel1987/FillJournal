@@ -8,8 +8,9 @@ use filljournal_calc::{
 };
 use filljournal_import::{CsvInspectResult, ImportPreviewResult};
 use filljournal_storage::{
-    AccountRecord, CreateAccountInput, CreateInstrumentInput, CreateTagInput, ImportBatchRecord,
-    ImportCommitResult, InstrumentRecord, JournalInfo, NewFillInput, RenameTagInput,
+    AccountRecord, BackupInspection, BackupRecord, CreateAccountInput, CreateInstrumentInput,
+    CreateTagInput, CsvExportQuery, CsvExportResult, ImportBatchRecord, ImportCommitResult,
+    InstrumentRecord, JournalInfo, NewFillInput, RenameTagInput, RestoreBackupResult,
     SaveImportMappingInput, SetTradeNoteInput, StoredFill, StoredImportMapping, StoredTradeRisk,
     TagRecord, TradeAnnotations, TradeIdentity, TradeLogPage, TradeLogQuery, TradeNoteRecord,
     TradeReportQuery, TradeRiskAnchor, TradeRiskInput, TradeTagMutationInput,
@@ -19,8 +20,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
 pub use ipc::{
-    CsvImportConfirmRequest, CsvImportPreviewRequest, CsvInspectRequest, CsvPreviewMapping,
-    CsvPreviewSource, DeleteResult, IpcError, IpcResponse, JournalState, IPC_API_VERSION,
+    BackupDownloadPayload, BackupSource, CreateBackupRequest, CsvImportConfirmRequest,
+    CsvImportPreviewRequest, CsvInspectRequest, CsvPreviewMapping, CsvPreviewSource, DeleteResult,
+    InspectBackupRequest, IpcError, IpcResponse, JournalState, RestoreBackupRequest,
+    IPC_API_VERSION,
 };
 
 /// Dedicated filename for FillJournal's local SQLite database inside the
@@ -412,6 +415,53 @@ fn v1_delete_trade_note(
     ipc::handle_v1_delete_trade_note(&state, expected_identity)
 }
 
+#[tauri::command]
+fn v1_list_backups(
+    state: State<'_, JournalState>,
+) -> Result<IpcResponse<Vec<BackupRecord>>, IpcError> {
+    ipc::handle_v1_list_backups(&state)
+}
+
+#[tauri::command]
+fn v1_create_backup(
+    state: State<'_, JournalState>,
+    request: Option<CreateBackupRequest>,
+) -> Result<IpcResponse<BackupDownloadPayload>, IpcError> {
+    ipc::handle_v1_create_backup(&state, request)
+}
+
+#[tauri::command]
+fn v1_download_backup(
+    state: State<'_, JournalState>,
+    backup_id: String,
+) -> Result<IpcResponse<BackupDownloadPayload>, IpcError> {
+    ipc::handle_v1_download_backup(&state, backup_id)
+}
+
+#[tauri::command]
+fn v1_inspect_backup(
+    state: State<'_, JournalState>,
+    request: InspectBackupRequest,
+) -> Result<IpcResponse<BackupInspection>, IpcError> {
+    ipc::handle_v1_inspect_backup(&state, request)
+}
+
+#[tauri::command]
+fn v1_restore_backup(
+    state: State<'_, JournalState>,
+    request: RestoreBackupRequest,
+) -> Result<IpcResponse<RestoreBackupResult>, IpcError> {
+    ipc::handle_v1_restore_backup(&state, request)
+}
+
+#[tauri::command]
+fn v1_export_csv(
+    state: State<'_, JournalState>,
+    query: Option<CsvExportQuery>,
+) -> Result<IpcResponse<CsvExportResult>, IpcError> {
+    ipc::handle_v1_export_csv(&state, query)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -475,6 +525,12 @@ pub fn run() {
             v1_detach_trade_tag,
             v1_set_trade_note,
             v1_delete_trade_note,
+            v1_list_backups,
+            v1_create_backup,
+            v1_download_backup,
+            v1_inspect_backup,
+            v1_restore_backup,
+            v1_export_csv,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FillJournal desktop application");
@@ -3324,5 +3380,313 @@ mod tests {
         )
         .expect_err("invalid date range rejected");
         assert_eq!(err.code, "VALIDATION_ERROR");
+    }
+
+    #[test]
+    fn v1_ipc_backup_restore_into_empty_profile_preserves_journal_tags_and_notes() {
+        let source_temp = temp_state();
+        let source = &source_temp.state;
+
+        ipc::handle_v1_create_account(
+            source,
+            CreateAccountInput {
+                account_id: "DEMO-A".to_string(),
+                display_name: "Demo Alpha".to_string(),
+                account_kind: AccountKind::Demo,
+                base_currency: "USD".to_string(),
+                broker: Some("Synthetic Broker".to_string()),
+                notes: None,
+            },
+        )
+        .expect("create account");
+        ipc::handle_v1_create_instrument(
+            source,
+            CreateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: Some("SYN-IDX".to_string()),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("create instrument");
+        ipc::handle_v1_record_fills(
+            source,
+            vec![
+                NewFillInput {
+                    fill_id: "B-1".to_string(),
+                    order_id: Some("ORD-1".to_string()),
+                    sequence: Some(1),
+                    timestamp_utc: "2026-01-05T14:30:00Z".to_string(),
+                    account_id: "DEMO-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Buy,
+                    quantity: "2".to_string(),
+                    price: "4200.25".to_string(),
+                    commission: Some("1.25".to_string()),
+                    fee: Some("0.50".to_string()),
+                },
+                NewFillInput {
+                    fill_id: "B-2".to_string(),
+                    order_id: Some("ORD-2".to_string()),
+                    sequence: Some(2),
+                    timestamp_utc: "2026-01-05T14:40:00Z".to_string(),
+                    account_id: "DEMO-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Sell,
+                    quantity: "2".to_string(),
+                    price: "4204.25".to_string(),
+                    commission: Some("1.25".to_string()),
+                    fee: Some("0.50".to_string()),
+                },
+            ],
+        )
+        .expect("record fills");
+        let recalc = ipc::handle_v1_recalculate_trades(source, None).expect("recalculate");
+        let identity = TradeIdentity::from_trade(&recalc.data.trades[0]).expect("identity");
+        ipc::handle_v1_set_trade_risk(
+            source,
+            TradeRiskInput {
+                expected_identity: identity.clone(),
+                initial_risk: Some("18.25".to_string()),
+            },
+        )
+        .expect("set risk");
+        let tag = ipc::handle_v1_create_tag(
+            source,
+            CreateTagInput {
+                name: "=FormulaTag".to_string(),
+            },
+        )
+        .expect("create tag");
+        ipc::handle_v1_attach_trade_tag(
+            source,
+            TradeTagMutationInput {
+                expected_identity: identity.clone(),
+                tag_id: tag.data.tag_id,
+            },
+        )
+        .expect("attach tag");
+        ipc::handle_v1_set_trade_note(
+            source,
+            SetTradeNoteInput {
+                expected_identity: identity.clone(),
+                body: "+cmd|'/C calc'!A0\nClean synthetic entry.".to_string(),
+            },
+        )
+        .expect("set note");
+
+        let created = ipc::handle_v1_create_backup(
+            source,
+            Some(CreateBackupRequest {
+                include_bytes: true,
+            }),
+        )
+        .expect("create backup");
+        assert_eq!(created.api_version, IPC_API_VERSION);
+        assert_eq!(created.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(created.data.backup.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(created.data.backup.tag_count, 1);
+        assert_eq!(created.data.backup.note_count, 1);
+        let backup_b64 = created
+            .data
+            .bytes_base64
+            .clone()
+            .expect("include_bytes should return base64 backup");
+
+        // Verify safe CSV export neutralizes spreadsheet formula payloads while preserving exact TEXT decimals.
+        let csv_res = ipc::handle_v1_export_csv(
+            source,
+            Some(CsvExportQuery {
+                dataset: filljournal_storage::CsvExportDataset::Trades,
+                ..Default::default()
+            }),
+        )
+        .expect("export safe csv");
+        assert_eq!(csv_res.data.row_count, 1);
+        assert!(
+            csv_res.data.sanitized_cell_count >= 2,
+            "formula tag and formula note must both be neutralized"
+        );
+        assert!(csv_res.data.csv_content.contains("'=FormulaTag"));
+        assert!(csv_res.data.csv_content.contains("'+cmd|'/C calc'!A0"));
+        assert!(csv_res.data.csv_content.contains("4200.25"));
+
+        // Restore into a completely empty profile via IPC.
+        let empty_temp = temp_state();
+        let target = &empty_temp.state;
+        assert_eq!(
+            ipc::handle_v1_get_journal_info(target)
+                .expect("empty info")
+                .data
+                .trade_count,
+            0
+        );
+
+        let inspected = ipc::handle_v1_inspect_backup(
+            target,
+            InspectBackupRequest {
+                source: BackupSource::InlineBytes {
+                    label: created.data.backup.backup_id.clone(),
+                    bytes_base64: backup_b64.clone(),
+                },
+                options: filljournal_storage::BackupRestoreOptions::default(),
+            },
+        )
+        .expect("inspect backup");
+        assert_eq!(inspected.data.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(inspected.data.trade_count, 1);
+        assert_eq!(inspected.data.tag_count, 1);
+        assert_eq!(inspected.data.note_count, 1);
+
+        let restored = ipc::handle_v1_restore_backup(
+            target,
+            RestoreBackupRequest {
+                source: BackupSource::InlineBytes {
+                    label: created.data.backup.backup_id.clone(),
+                    bytes_base64: backup_b64,
+                },
+                options: filljournal_storage::BackupRestoreOptions {
+                    max_file_bytes: None,
+                    expected_sha256: Some(inspected.data.sha256.clone()),
+                },
+            },
+        )
+        .expect("restore backup");
+        assert_eq!(restored.data.active_schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            restored.data.database_state_fingerprint,
+            created.data.backup.database_state_fingerprint
+        );
+        assert_eq!(restored.data.journal_info.trade_count, 1);
+        assert_eq!(
+            restored.data.pre_restore_backup.reason,
+            filljournal_storage::BackupReason::PreRestore
+        );
+
+        // Verify restored journal has exact same trades, tags, and notes.
+        assert_eq!(
+            ipc::handle_v1_list_trades(target, None)
+                .expect("target trades")
+                .data,
+            ipc::handle_v1_list_trades(source, None)
+                .expect("source trades")
+                .data
+        );
+        assert_eq!(
+            ipc::handle_v1_get_trade_annotations(target, identity.clone())
+                .expect("target annotations")
+                .data,
+            ipc::handle_v1_get_trade_annotations(source, identity)
+                .expect("source annotations")
+                .data
+        );
+        assert_eq!(
+            ipc::handle_v1_list_backups(target)
+                .expect("target backups")
+                .data
+                .len(),
+            1,
+            "automatic pre-restore backup must be listed in managed backups"
+        );
+    }
+
+    #[test]
+    fn v1_ipc_backup_commands_reject_arbitrary_paths_traversal_and_oversized_or_corrupt_files() {
+        let temp = temp_state();
+        let state = &temp.state;
+
+        // 1. Renderer cannot supply arbitrary filePath variants in inspect or restore.
+        let secret_dir = TempDir::new().expect("temp dir");
+        let secret_file = secret_dir.path().join("synthetic-secret.sqlite3");
+        std::fs::write(&secret_file, b"SECRET-SYNTHETIC-CONTENT").expect("write secret");
+
+        let inspect_path_payload = serde_json::json!({
+            "source": {
+                "kind": "filePath",
+                "path": secret_file.to_string_lossy(),
+            }
+        });
+        let inspect_err = serde_json::from_value::<InspectBackupRequest>(inspect_path_payload)
+            .expect_err("inspect IPC must reject arbitrary filePath source");
+        assert!(!inspect_err.to_string().contains("SECRET-SYNTHETIC-CONTENT"));
+
+        let restore_path_payload = serde_json::json!({
+            "source": {
+                "kind": "filePath",
+                "path": secret_file.to_string_lossy(),
+            }
+        });
+        let restore_err = serde_json::from_value::<RestoreBackupRequest>(restore_path_payload)
+            .expect_err("restore IPC must reject arbitrary filePath source");
+        assert!(!restore_err.to_string().contains("SECRET-SYNTHETIC-CONTENT"));
+
+        // 2. Managed backup IDs reject path traversal and absolute paths.
+        for bad_id in [
+            "../filljournal.sqlite3",
+            "..\\filljournal.sqlite3",
+            "/etc/passwd.sqlite3",
+            "sub/backup.sqlite3",
+            ".hidden.sqlite3",
+            "not-sqlite.txt",
+        ] {
+            let err = ipc::handle_v1_download_backup(state, bad_id.to_string())
+                .expect_err("download must reject invalid backupId");
+            assert_eq!(err.code, "INVALID_BACKUP_ID", "bad_id={bad_id}");
+
+            let err = ipc::handle_v1_restore_backup(
+                state,
+                RestoreBackupRequest {
+                    source: BackupSource::ManagedBackup {
+                        backup_id: bad_id.to_string(),
+                    },
+                    options: filljournal_storage::BackupRestoreOptions::default(),
+                },
+            )
+            .expect_err("restore must reject invalid managed backupId");
+            assert_eq!(err.code, "INVALID_BACKUP_ID", "bad_id={bad_id}");
+        }
+
+        // 3. Oversized inlineBytes backup is rejected before decoding.
+        let oversized_bytes = vec![0x41_u8; 256];
+        let oversized_b64 = encode_test_base64(&oversized_bytes);
+        let size_err = ipc::handle_v1_restore_backup(
+            state,
+            RestoreBackupRequest {
+                source: BackupSource::InlineBytes {
+                    label: "too-big.sqlite3".to_string(),
+                    bytes_base64: oversized_b64,
+                },
+                options: filljournal_storage::BackupRestoreOptions {
+                    max_file_bytes: Some(128),
+                    expected_sha256: None,
+                },
+            },
+        )
+        .expect_err("oversized backup must be rejected");
+        assert_eq!(size_err.code, "BACKUP_FILE_TOO_LARGE");
+
+        // 4. Wrong file type (plain text) is rejected without altering live DB or creating pre-restore backup.
+        let text_err = ipc::handle_v1_restore_backup(
+            state,
+            RestoreBackupRequest {
+                source: BackupSource::InlineBytes {
+                    label: "notes.txt".to_string(),
+                    bytes_base64: encode_test_base64(b"plain text not a sqlite database"),
+                },
+                options: filljournal_storage::BackupRestoreOptions::default(),
+            },
+        )
+        .expect_err("wrong file type must be rejected");
+        assert_eq!(text_err.code, "INVALID_BACKUP_FILE");
+        assert!(
+            ipc::handle_v1_list_backups(state)
+                .expect("list backups")
+                .data
+                .is_empty(),
+            "rejected restore must not create spurious pre-restore backup"
+        );
     }
 }

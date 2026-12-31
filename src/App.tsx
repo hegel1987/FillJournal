@@ -1,5 +1,6 @@
 import { ChangeEvent, useCallback, useEffect, useRef, useState } from "react";
 import { AccountManagementSection } from "./components/AccountManagementSection";
+import { BackupRestoreExportSection } from "./components/BackupRestoreExportSection";
 import { CsvImportSection } from "./components/CsvImportSection";
 import { ImportHistorySection } from "./components/ImportHistorySection";
 import { InstrumentManagementSection } from "./components/InstrumentManagementSection";
@@ -15,13 +16,19 @@ import {
 import {
   AccountRecord,
   AppStatus,
+  BackupInspection,
+  BackupRecord,
+  BackupSource,
   CalculationOutput,
   CreateAccountInput,
   CreateInstrumentInput,
   CreateTagInput,
+  CsvExportDataset,
+  CsvExportResult,
   CsvFormatConfig,
   CsvImportPreviewRequest,
   CsvInspectResult,
+  DEFAULT_MAX_BACKUP_BYTES,
   DEFAULT_MAX_CSV_BYTES,
   DEFAULT_TRADE_LOG_PAGE_SIZE,
   DstResolutionChoice,
@@ -49,6 +56,7 @@ import {
   attachTradeTag,
   confirmCsvImport,
   createAccount,
+  createBackup,
   createInstrument,
   createTag,
   deleteAccount,
@@ -59,6 +67,8 @@ import {
   deleteTradeNote,
   deleteTradeRisk,
   detachTradeTag,
+  downloadBackup,
+  exportCsv,
   fetchAppStatus,
   formatCents,
   formatIpcError,
@@ -68,8 +78,10 @@ import {
   getTradeAnnotations,
   getTradeByIdentity,
   hasTauriRuntime,
+  inspectBackup,
   inspectCsvSource,
   listAccounts,
+  listBackups,
   listImportBatches,
   listImportMappings,
   listInstruments,
@@ -80,6 +92,7 @@ import {
   queryTrades,
   recalculateTrades,
   renameTag,
+  restoreBackup,
   saveImportMapping,
   setAccountArchived,
   setTradeNote,
@@ -201,6 +214,37 @@ function bytesToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...chunk);
   }
   return btoa(binary);
+}
+
+function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const buffer = new ArrayBuffer(binary.length);
+  const out = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function triggerBlobDownload(fileName: string, blob: Blob) {
+  if (
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    return;
+  }
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = fileName;
+  anchor.rel = "noopener";
+  anchor.className = "sr-only-download-link";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  if (typeof URL.revokeObjectURL === "function") {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 async function readFileBytes(file: File): Promise<Uint8Array> {
@@ -329,6 +373,26 @@ export default function App() {
   const previewRequestGenRef = useRef(0);
   const inspectRequestGenRef = useRef(0);
   const csvLoadGenRef = useRef(0);
+
+  // Backup, restore, and safe CSV export state (all backup snapshots,
+  // integrity/schema verification, automatic pre-restore backups, and
+  // formula-neutralized CSV generation run strictly in Rust)
+  const [backups, setBackups] = useState<BackupRecord[]>([]);
+  const [backupInspection, setBackupInspection] =
+    useState<BackupInspection | null>(null);
+  const [pendingBackupSource, setPendingBackupSource] =
+    useState<BackupSource | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [csvExportDataset, setCsvExportDataset] =
+    useState<CsvExportDataset>("trades");
+  const [lastCsvExport, setLastCsvExport] = useState<CsvExportResult | null>(
+    null,
+  );
+  const [backupNotice, setBackupNotice] = useState<string | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const backupInspectGenRef = useRef(0);
 
   tradeLogQueryRef.current = tradeLogQuery;
   separateSimulationRef.current = separateSimulationAccounts;
@@ -673,6 +737,20 @@ export default function App() {
     const tradeLogGenAtStartup = tradeLogGenRef.current;
     const reportGenAtStartup = reportGenRef.current;
     (async () => {
+      const backupsPromise = listBackups()
+        .then((backupsRes) => {
+          if (!cancelled) {
+            setBackups(backupsRes.data);
+            setBackupError(null);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setBackups([]);
+            setBackupError(formatIpcError(err));
+          }
+        });
+
       try {
         const [
           infoRes,
@@ -715,7 +793,7 @@ export default function App() {
         }
       }
       if (!cancelled) {
-        const startupFetches: Array<Promise<void>> = [];
+        const startupFetches: Array<Promise<void>> = [backupsPromise];
         if (tradeLogGenRef.current === tradeLogGenAtStartup) {
           startupFetches.push(fetchTradeLog(tradeLogQueryRef.current));
         }
@@ -727,9 +805,7 @@ export default function App() {
             ),
           );
         }
-        if (startupFetches.length > 0) {
-          await Promise.all(startupFetches);
-        }
+        await Promise.all(startupFetches);
       }
     })();
     return () => {
@@ -1714,6 +1790,16 @@ export default function App() {
       if (csvLoadGenRef.current !== loadGen) {
         return;
       }
+      if (bytes.byteLength === 0) {
+        setError("[EMPTY_INPUT] Selected CSV file is empty (0 bytes).");
+        return;
+      }
+      if (bytes.byteLength > DEFAULT_MAX_CSV_BYTES) {
+        setError(
+          `[FILE_TOO_LARGE] Selected CSV (${bytes.byteLength} bytes) exceeds the ${DEFAULT_MAX_CSV_BYTES}-byte limit.`,
+        );
+        return;
+      }
       const rawBase64 = bytesToBase64(bytes);
       setCsvLabel(file.name);
       setCsvRawBytesBase64(rawBase64);
@@ -1971,6 +2057,318 @@ export default function App() {
     }
   }
 
+  async function refreshBackupsList() {
+    const res = await listBackups();
+    setBackups(res.data);
+    return res.data;
+  }
+
+  async function handleRefreshBackups() {
+    setBackupBusy(true);
+    setBackupError(null);
+    try {
+      await refreshBackupsList();
+    } catch (err) {
+      setBackupError(formatIpcError(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function handleCreateBackup(downloadCopy: boolean) {
+    setBackupBusy(true);
+    setBackupError(null);
+    setBackupNotice(null);
+    try {
+      const res = await createBackup({ includeBytes: downloadCopy });
+      const record = res.data.backup;
+      await refreshBackupsList();
+      if (downloadCopy && res.data.bytesBase64) {
+        const bytes = base64ToBytes(res.data.bytesBase64);
+        triggerBlobDownload(
+          record.backupId,
+          new Blob([bytes], { type: "application/vnd.sqlite3" }),
+        );
+        setBackupNotice(
+          `Created backup ${record.backupId} (Schema v${record.schemaVersion}) and started download.`,
+        );
+      } else {
+        setBackupNotice(
+          `Created managed backup ${record.backupId} (Schema v${record.schemaVersion}, ${record.tradeCount} trade(s), ${record.tagCount} tag(s), ${record.noteCount} note(s)).`,
+        );
+      }
+    } catch (err) {
+      setBackupError(formatIpcError(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function handleDownloadManagedBackup(backupId: string) {
+    setBackupBusy(true);
+    setBackupError(null);
+    setBackupNotice(null);
+    try {
+      const res = await downloadBackup(backupId);
+      if (res.data.bytesBase64) {
+        const bytes = base64ToBytes(res.data.bytesBase64);
+        triggerBlobDownload(
+          res.data.backup.backupId,
+          new Blob([bytes], { type: "application/vnd.sqlite3" }),
+        );
+      }
+      setBackupNotice(
+        `Downloaded backup ${res.data.backup.backupId} (Schema v${res.data.backup.schemaVersion}).`,
+      );
+    } catch (err) {
+      setBackupError(formatIpcError(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function inspectCandidateBackup(source: BackupSource) {
+    const gen = ++backupInspectGenRef.current;
+    setBackupBusy(true);
+    setBackupError(null);
+    setBackupNotice(null);
+    setBackupInspection(null);
+    setPendingBackupSource(null);
+    try {
+      const res = await inspectBackup({ source });
+      if (backupInspectGenRef.current !== gen) {
+        return;
+      }
+      setBackupInspection(res.data);
+      setPendingBackupSource(source);
+    } catch (err) {
+      if (backupInspectGenRef.current !== gen) {
+        return;
+      }
+      setBackupInspection(null);
+      setPendingBackupSource(null);
+      setBackupError(formatIpcError(err));
+    } finally {
+      if (backupInspectGenRef.current === gen) {
+        setBackupBusy(false);
+      }
+    }
+  }
+
+  async function handleBackupFileSelected(file: File) {
+    const gen = ++backupInspectGenRef.current;
+    setBackupError(null);
+    setBackupNotice(null);
+    setBackupInspection(null);
+    setPendingBackupSource(null);
+    if (file.size === 0) {
+      setBackupError(
+        "[INVALID_BACKUP_FILE] Selected backup file is empty (0 bytes).",
+      );
+      return;
+    }
+    if (file.size > DEFAULT_MAX_BACKUP_BYTES) {
+      setBackupError(
+        `[BACKUP_FILE_TOO_LARGE] Selected backup (${file.size} bytes) exceeds the ${DEFAULT_MAX_BACKUP_BYTES}-byte limit.`,
+      );
+      return;
+    }
+    setBackupBusy(true);
+    try {
+      const bytes = await readFileBytes(file);
+      if (backupInspectGenRef.current !== gen) {
+        return;
+      }
+      if (bytes.byteLength === 0) {
+        setBackupError(
+          "[INVALID_BACKUP_FILE] Selected backup file is empty (0 bytes).",
+        );
+        setBackupBusy(false);
+        return;
+      }
+      if (bytes.byteLength > DEFAULT_MAX_BACKUP_BYTES) {
+        setBackupError(
+          `[BACKUP_FILE_TOO_LARGE] Selected backup (${bytes.byteLength} bytes) exceeds the ${DEFAULT_MAX_BACKUP_BYTES}-byte limit.`,
+        );
+        setBackupBusy(false);
+        return;
+      }
+      const source: BackupSource = {
+        kind: "inlineBytes",
+        label: file.name || "backup.sqlite3",
+        bytesBase64: bytesToBase64(bytes),
+      };
+      const res = await inspectBackup({ source });
+      if (backupInspectGenRef.current !== gen) {
+        return;
+      }
+      setBackupInspection(res.data);
+      setPendingBackupSource(source);
+    } catch (err) {
+      if (backupInspectGenRef.current !== gen) {
+        return;
+      }
+      setBackupInspection(null);
+      setPendingBackupSource(null);
+      setBackupError(formatIpcError(err));
+    } finally {
+      if (backupInspectGenRef.current === gen) {
+        setBackupBusy(false);
+      }
+    }
+  }
+
+  function handleDiscardBackupInspection() {
+    backupInspectGenRef.current += 1;
+    setBackupBusy(false);
+    setBackupInspection(null);
+    setPendingBackupSource(null);
+    setBackupError(null);
+    setBackupNotice("Backup selection discarded. Current database was not modified.");
+  }
+
+  async function handleConfirmRestore() {
+    if (!pendingBackupSource || !backupInspection) {
+      return;
+    }
+    setRestoreBusy(true);
+    setBackupError(null);
+    setBackupNotice(null);
+    setError(null);
+    try {
+      const res = await restoreBackup({
+        source: pendingBackupSource,
+        options: {
+          expectedSha256: backupInspection.sha256,
+        },
+      });
+      const result = res.data;
+      setBackupInspection(null);
+      setPendingBackupSource(null);
+      invalidateInFlightPreview(true);
+      setCalculation(null);
+      setSelectedTradeIdentity(null);
+      selectedTradeIdentityRef.current = null;
+      setSelectedTrade(null);
+      setSelectedTradeAnnotations(null);
+
+      let backupListError: string | null = null;
+      const backupsRefreshPromise = listBackups()
+        .then((backupsRes) => {
+          setBackups(backupsRes.data);
+        })
+        .catch((err) => {
+          setBackups([]);
+          backupListError = formatIpcError(err);
+        });
+
+      const [
+        accountsRes,
+        instrumentsRes,
+        mappingsRes,
+        batchesRes,
+        tagsRes,
+      ] = await Promise.all([
+        listAccounts(includeArchived),
+        listInstruments(),
+        listImportMappings(),
+        listImportBatches(includeUndoneBatches),
+        listTags(),
+      ]);
+      setJournalInfo(result.journalInfo);
+      applyAccountsList(accountsRes.data);
+      applyInstrumentsList(instrumentsRes.data);
+      setImportMappings(mappingsRes.data);
+      if (
+        mappingsRes.data.length > 0 &&
+        !mappingsRes.data.some((m) => m.mappingId === selectedMappingId)
+      ) {
+        const fallbackMapping =
+          mappingsRes.data.find(
+            (m) => m.mappingId === "generic-executions-iso",
+          ) ?? mappingsRes.data[0];
+        setSelectedMappingId(fallbackMapping.mappingId);
+        setMappingJsonDraft(fallbackMapping.mappingJson);
+        setUseInlineMappingJson(false);
+      }
+      setImportBatches(batchesRes.data);
+      tagsLoadedRef.current = true;
+      setTags(tagsRes.data);
+
+      const resetQuery: TradeLogFilterState = {
+        ...INITIAL_TRADE_LOG_QUERY,
+      };
+      tradeLogQueryRef.current = resetQuery;
+      setTradeLogQuery(resetQuery);
+      const refreshTasks: Array<Promise<void>> = [backupsRefreshPromise];
+      if (tradeLogLoadedRef.current) {
+        refreshTasks.push(fetchTradeLog(resetQuery));
+      }
+      if (reportLoadedRef.current) {
+        refreshTasks.push(
+          fetchReport(resetQuery, separateSimulationRef.current),
+        );
+      }
+      if (invalidatedRisksLoadedRef.current) {
+        refreshTasks.push(refreshInvalidatedTradeRisks());
+      }
+      await Promise.all(refreshTasks);
+
+      setBackupError(backupListError);
+      setBackupNotice(
+        `Restored journal from Schema v${result.restoredFromSchemaVersion} (${result.journalInfo.tradeCount} trade(s)). Automatic pre-restore backup saved as ${result.preRestoreBackup.backupId}.`,
+      );
+    } catch (err) {
+      setBackupError(formatIpcError(err));
+    } finally {
+      setRestoreBusy(false);
+    }
+  }
+
+  async function handleExportCsv() {
+    setExportBusy(true);
+    setBackupError(null);
+    setBackupNotice(null);
+    try {
+      const current = tradeLogQueryRef.current;
+      const res = await exportCsv({
+        dataset: csvExportDataset,
+        accountId: current.accountId || null,
+        instrument: current.instrument || null,
+        status: current.status || null,
+        dateFrom: current.dateFrom || null,
+        dateTo: current.dateTo || null,
+        ...(current.tagIds.length > 0
+          ? { tagIds: current.tagIds, tagMatchMode: current.tagMatchMode }
+          : {}),
+        sortBy: current.sortBy,
+        sortDirection: current.sortDirection,
+      });
+      setLastCsvExport(res.data);
+      triggerBlobDownload(
+        res.data.suggestedFileName,
+        new Blob([res.data.csvContent], { type: "text/csv;charset=utf-8" }),
+      );
+      setBackupNotice(
+        `Exported ${res.data.rowCount} row(s) to ${res.data.suggestedFileName} (${res.data.sanitizedCellCount} formula cell(s) neutralized).`,
+      );
+    } catch (err) {
+      setBackupError(formatIpcError(err));
+    } finally {
+      setExportBusy(false);
+    }
+  }
+
+  function handleDownloadLastCsvExport() {
+    if (!lastCsvExport) {
+      return;
+    }
+    triggerBlobDownload(
+      lastCsvExport.suggestedFileName,
+      new Blob([lastCsvExport.csvContent], { type: "text/csv;charset=utf-8" }),
+    );
+  }
+
   return (
     <main className="app-shell">
       <section className="card">
@@ -2008,6 +2406,7 @@ export default function App() {
             <a href="#instruments">Instruments</a>
             <a href="#csv-import">CSV Import</a>
             <a href="#import-batches">Import Batches</a>
+            <a href="#backup-restore-export">Backup &amp; Export</a>
             <a href="#recalculated-trades">Recalculate</a>
           </nav>
         </header>
@@ -2315,6 +2714,37 @@ export default function App() {
           }
           onLoadBatches={() => void handleLoadImportBatches()}
           onUndoBatch={(batchId) => void handleUndoImportBatch(batchId)}
+        />
+
+        <BackupRestoreExportSection
+          backups={backups}
+          backupInspection={backupInspection}
+          backupBusy={backupBusy}
+          restoreBusy={restoreBusy}
+          exportBusy={exportBusy}
+          csvExportDataset={csvExportDataset}
+          lastCsvExport={lastCsvExport}
+          backupNotice={backupNotice}
+          backupError={backupError}
+          onRefreshBackups={() => void handleRefreshBackups()}
+          onCreateBackup={(downloadCopy) =>
+            void handleCreateBackup(downloadCopy)
+          }
+          onDownloadManagedBackup={(backupId) =>
+            void handleDownloadManagedBackup(backupId)
+          }
+          onInspectManagedBackup={(backupId) =>
+            void inspectCandidateBackup({
+              kind: "managedBackup",
+              backupId,
+            })
+          }
+          onBackupFileSelected={(file) => void handleBackupFileSelected(file)}
+          onDiscardBackupInspection={handleDiscardBackupInspection}
+          onConfirmRestore={() => void handleConfirmRestore()}
+          onCsvExportDatasetChange={setCsvExportDataset}
+          onExportCsv={() => void handleExportCsv()}
+          onDownloadLastCsvExport={handleDownloadLastCsvExport}
         />
 
         <section

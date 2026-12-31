@@ -148,6 +148,36 @@ pub enum StorageError {
         batch_id: String,
     },
     Import(ImportError),
+    BackupFileTooLarge {
+        actual_bytes: u64,
+        max_bytes: u64,
+    },
+    BackupDestinationExists {
+        path: String,
+    },
+    InvalidBackupSizeLimit {
+        detail: String,
+    },
+    InvalidBackupFile {
+        reason: String,
+    },
+    BackupSchemaMismatch {
+        detail: String,
+    },
+    BackupNotFound {
+        backup_id: String,
+    },
+    InvalidBackupId {
+        backup_id: String,
+        detail: String,
+    },
+    ReadOnlyDatabase {
+        operation: &'static str,
+    },
+    CsvExportTooLarge {
+        actual_bytes: u64,
+        max_bytes: u64,
+    },
     ForeignKeyViolation {
         detail: String,
     },
@@ -205,6 +235,15 @@ impl StorageError {
             Self::ImportBatchNotFound { .. } => "IMPORT_BATCH_NOT_FOUND",
             Self::ImportBatchAlreadyUndone { .. } => "IMPORT_BATCH_ALREADY_UNDONE",
             Self::Import(err) => err.code(),
+            Self::BackupFileTooLarge { .. } => "BACKUP_FILE_TOO_LARGE",
+            Self::BackupDestinationExists { .. } => "BACKUP_DESTINATION_EXISTS",
+            Self::InvalidBackupSizeLimit { .. } => "INVALID_BACKUP_SIZE_LIMIT",
+            Self::InvalidBackupFile { .. } => "INVALID_BACKUP_FILE",
+            Self::BackupSchemaMismatch { .. } => "BACKUP_SCHEMA_MISMATCH",
+            Self::BackupNotFound { .. } => "BACKUP_NOT_FOUND",
+            Self::InvalidBackupId { .. } => "INVALID_BACKUP_ID",
+            Self::ReadOnlyDatabase { .. } => "READ_ONLY_DATABASE",
+            Self::CsvExportTooLarge { .. } => "CSV_EXPORT_TOO_LARGE",
             Self::ForeignKeyViolation { .. } => "FOREIGN_KEY_VIOLATION",
             Self::Calculation(_) => "CALCULATION_ERROR",
             Self::CorruptData { .. } => "CORRUPT_DATA",
@@ -413,6 +452,45 @@ impl fmt::Display for StorageError {
                 write!(f, "import batch '{batch_id}' has already been undone")
             }
             Self::Import(err) => write!(f, "{err}"),
+            Self::BackupFileTooLarge {
+                actual_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "backup file size ({actual_bytes} bytes) exceeds maximum allowed limit of {max_bytes} bytes"
+            ),
+            Self::BackupDestinationExists { path } => write!(
+                f,
+                "backup destination '{path}' already exists; refusing to delete or overwrite it"
+            ),
+            Self::InvalidBackupSizeLimit { detail } => {
+                write!(f, "invalid backup size limit: {detail}")
+            }
+            Self::InvalidBackupFile { reason } => {
+                write!(f, "invalid or corrupted backup file: {reason}")
+            }
+            Self::BackupSchemaMismatch { detail } => {
+                write!(f, "backup schema validation failed: {detail}")
+            }
+            Self::BackupNotFound { backup_id } => {
+                write!(f, "managed backup '{backup_id}' was not found")
+            }
+            Self::InvalidBackupId { backup_id, detail } => {
+                write!(f, "invalid managed backup identifier '{backup_id}': {detail}")
+            }
+            Self::ReadOnlyDatabase { operation } => {
+                write!(
+                    f,
+                    "cannot execute '{operation}' because the journal database is open in read-only mode"
+                )
+            }
+            Self::CsvExportTooLarge {
+                actual_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "CSV export size ({actual_bytes} bytes) exceeds maximum allowed limit of {max_bytes} bytes"
+            ),
             Self::ForeignKeyViolation { detail } => {
                 write!(f, "foreign key constraint violated: {detail}")
             }

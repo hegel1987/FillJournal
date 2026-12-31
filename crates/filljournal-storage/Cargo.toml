@@ -6,9 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+csv = "1"
 filljournal-calc = { path = "../filljournal-calc" }
 filljournal-import = { path = "../filljournal-import" }
-rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks", "backup"] }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
