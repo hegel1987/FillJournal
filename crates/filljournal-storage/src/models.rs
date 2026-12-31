@@ -19,6 +19,12 @@ use crate::error::StorageError;
 /// payloads, so storage rejects them explicitly rather than rounding.
 pub const MAX_SAFE_SEQUENCE: u64 = (1_u64 << 53) - 1;
 
+/// Maximum length in Unicode scalar values for a trade tag name.
+pub const MAX_TAG_NAME_CHARS: usize = 100;
+
+/// Maximum byte length for a single trade note body (64 KiB).
+pub const MAX_TRADE_NOTE_BYTES: usize = 64 * 1024;
+
 /// Classification of a local trading account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -754,6 +760,91 @@ pub enum SortDirection {
     Desc,
 }
 
+/// Lightweight tag descriptor attached to trades.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagSummary {
+    pub tag_id: i64,
+    pub name: String,
+}
+
+/// Persisted reusable tag record together with the count of active trades
+/// currently carrying this tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagRecord {
+    pub tag_id: i64,
+    pub name: String,
+    pub trade_count: u64,
+    pub created_at_utc: String,
+    pub updated_at_utc: String,
+}
+
+/// Input payload for creating a reusable trade tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateTagInput {
+    pub name: String,
+}
+
+/// Input payload for renaming an existing trade tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenameTagInput {
+    pub tag_id: i64,
+    pub name: String,
+}
+
+/// Input payload for attaching or detaching a tag on a trade verified by its
+/// full canonical [`TradeIdentity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TradeTagMutationInput {
+    pub expected_identity: TradeIdentity,
+    pub tag_id: i64,
+}
+
+/// Persisted trade note anchored to a trade's stable opening-fill identity
+/// `(account_id, contract, opening_fill_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradeNoteRecord {
+    pub account_id: String,
+    pub contract: String,
+    pub opening_fill_id: String,
+    pub body: String,
+    pub created_at_utc: String,
+    pub updated_at_utc: String,
+}
+
+/// Input payload for creating or updating a note on a trade verified by its
+/// full canonical [`TradeIdentity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetTradeNoteInput {
+    pub expected_identity: TradeIdentity,
+    pub body: String,
+}
+
+/// Complete tags and note annotations bound to a live trade verified by its
+/// canonical [`TradeIdentity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradeAnnotations {
+    pub trade_identity: TradeIdentity,
+    pub tags: Vec<TagSummary>,
+    pub note: Option<TradeNoteRecord>,
+}
+
+/// Multi-tag filter matching semantics for [`TradeLogQuery`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TagFilterMode {
+    #[default]
+    All,
+    Any,
+}
+
 /// Paginated, sorted, and filtered query parameters for stored trades.
 ///
 /// Date bounds accept either a UTC calendar date (`YYYY-MM-DD`, inclusive of
@@ -772,6 +863,10 @@ pub struct TradeLogQuery {
     #[serde(default)]
     pub date_to: Option<String>,
     #[serde(default)]
+    pub tag_ids: Vec<i64>,
+    #[serde(default)]
+    pub tag_match_mode: TagFilterMode,
+    #[serde(default)]
     pub sort_by: TradeSortField,
     #[serde(default)]
     pub sort_direction: SortDirection,
@@ -789,6 +884,8 @@ impl Default for TradeLogQuery {
             status: None,
             date_from: None,
             date_to: None,
+            tag_ids: Vec::new(),
+            tag_match_mode: TagFilterMode::default(),
             sort_by: TradeSortField::default(),
             sort_direction: SortDirection::default(),
             page: default_trade_log_page(),
@@ -838,6 +935,10 @@ pub struct TradeLogEntry {
     pub has_missing_fee: bool,
     pub has_missing_cost: bool,
     pub execution_count: u64,
+    #[serde(default)]
+    pub tags: Vec<TagSummary>,
+    #[serde(default)]
+    pub has_note: bool,
 }
 
 /// Paginated response returned by [`crate::JournalStore::query_trades`].
@@ -949,6 +1050,74 @@ pub(crate) fn validate_non_empty_text(
         });
     }
     Ok(trimmed.to_string())
+}
+
+/// Validates a tag ID as a positive safe integer across SQLite and JS IPC.
+pub(crate) fn validate_tag_id(field: &'static str, tag_id: i64) -> Result<i64, StorageError> {
+    if tag_id <= 0 {
+        return Err(StorageError::Validation {
+            field,
+            detail: "tag_id must be a positive integer".to_string(),
+        });
+    }
+    if (tag_id as u64) > MAX_SAFE_SEQUENCE {
+        return Err(StorageError::Validation {
+            field,
+            detail: format!("tag_id {tag_id} exceeds maximum safe IPC integer {MAX_SAFE_SEQUENCE}"),
+        });
+    }
+    Ok(tag_id)
+}
+
+/// Validates and trims a trade tag name, returning `(display_name, normalized_name)`.
+pub(crate) fn validate_tag_name(
+    field: &'static str,
+    raw: &str,
+) -> Result<(String, String), StorageError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StorageError::Validation {
+            field,
+            detail: "tag name must not be empty".to_string(),
+        });
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(StorageError::Validation {
+            field,
+            detail: "tag name must not contain ASCII control characters".to_string(),
+        });
+    }
+    if trimmed.chars().count() > MAX_TAG_NAME_CHARS {
+        return Err(StorageError::Validation {
+            field,
+            detail: format!("tag name must be at most {MAX_TAG_NAME_CHARS} characters"),
+        });
+    }
+    let normalized = trimmed.to_lowercase();
+    Ok((trimmed.to_string(), normalized))
+}
+
+/// Validates a trade note body without altering formatting or escaping content.
+pub(crate) fn validate_trade_note_body(field: &'static str, raw: &str) -> Result<(), StorageError> {
+    if raw.trim().is_empty() {
+        return Err(StorageError::Validation {
+            field,
+            detail: "trade note must not be empty; use delete_trade_note to clear it".to_string(),
+        });
+    }
+    if raw.as_bytes().contains(&0) {
+        return Err(StorageError::Validation {
+            field,
+            detail: "trade note must not contain NUL bytes".to_string(),
+        });
+    }
+    if raw.len() > MAX_TRADE_NOTE_BYTES {
+        return Err(StorageError::Validation {
+            field,
+            detail: format!("trade note exceeds maximum length of {MAX_TRADE_NOTE_BYTES} bytes"),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn normalize_optional_text(value: Option<&str>) -> Option<String> {

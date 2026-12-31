@@ -29,12 +29,14 @@ use crate::migrations::{
 use crate::models::{
     canonical_decimal_string, normalize_optional_text, parse_tick_size, parse_trade_id_parts,
     parse_utc_date_bound, validate_currency, validate_identifier, validate_non_empty_text,
-    validate_sequence, AccountKind, AccountRecord, AssetClass, CreateAccountInput,
-    CreateInstrumentInput, ImportBatchAccountSummary, ImportBatchRecord, ImportBatchStatus,
-    ImportCommitResult, ImportCommitStatus, ImportConfirmationExpectation, InstrumentRecord,
-    JournalInfo, NewFillInput, SaveImportMappingInput, SortDirection, StoredFill,
-    StoredImportMapping, StoredTradeRisk, TradeIdentity, TradeLogEntry, TradeLogPage,
-    TradeLogQuery, TradeRiskAnchor, TradeRiskInput, TradeSortField, UndoImportBatchResult,
+    validate_sequence, validate_tag_id, validate_tag_name, validate_trade_note_body, AccountKind,
+    AccountRecord, AssetClass, CreateAccountInput, CreateInstrumentInput, CreateTagInput,
+    ImportBatchAccountSummary, ImportBatchRecord, ImportBatchStatus, ImportCommitResult,
+    ImportCommitStatus, ImportConfirmationExpectation, InstrumentRecord, JournalInfo, NewFillInput,
+    RenameTagInput, SaveImportMappingInput, SetTradeNoteInput, SortDirection, StoredFill,
+    StoredImportMapping, StoredTradeRisk, TagFilterMode, TagRecord, TagSummary, TradeAnnotations,
+    TradeIdentity, TradeLogEntry, TradeLogPage, TradeLogQuery, TradeNoteRecord, TradeRiskAnchor,
+    TradeRiskInput, TradeSortField, TradeTagMutationInput, UndoImportBatchResult,
     UpdateAccountInput, UpdateInstrumentInput, MAX_SAFE_SEQUENCE, MAX_TRADE_LOG_PAGE_SIZE,
 };
 
@@ -550,6 +552,16 @@ impl JournalStore {
             "DELETE FROM trade_risks WHERE account_id = ?1;",
             params![account_id],
         )?;
+        if self.schema_version >= 4 {
+            tx.execute(
+                "DELETE FROM trade_tags WHERE account_id = ?1;",
+                params![account_id],
+            )?;
+            tx.execute(
+                "DELETE FROM trade_notes WHERE account_id = ?1;",
+                params![account_id],
+            )?;
+        }
         tx.execute(
             "DELETE FROM accounts WHERE account_id = ?1;",
             params![account_id],
@@ -838,6 +850,16 @@ impl JournalStore {
             params![symbol],
         )?;
         tx.execute("DELETE FROM trades WHERE contract = ?1;", params![symbol])?;
+        if self.schema_version >= 4 {
+            tx.execute(
+                "DELETE FROM trade_tags WHERE contract = ?1;",
+                params![symbol],
+            )?;
+            tx.execute(
+                "DELETE FROM trade_notes WHERE contract = ?1;",
+                params![symbol],
+            )?;
+        }
         tx.execute(
             "DELETE FROM instruments WHERE symbol = ?1;",
             params![symbol],
@@ -1122,38 +1144,8 @@ impl JournalStore {
             });
         }
 
-        // Resolve the opening fill strictly within `expected.account_id`'s live fills
-        // so cross-account anchors, missing fills, and non-opening fills are rejected.
-        let contracts = load_contract_specs_tx(&tx)?;
-        let account_fills =
-            load_calc_fills_tx(&tx, self.schema_version, Some(&expected.account_id))?;
-        let account_calc = calculate_positions_and_trades(&account_fills, &contracts)?;
-        let trade = account_calc
-            .trades
-            .iter()
-            .find(|trade| {
-                trade.account_id == expected.account_id
-                    && trade.contract == expected.contract
-                    && trade
-                        .legs
-                        .first()
-                        .is_some_and(|leg| leg.fill_id == expected.opening_fill_id)
-            })
-            .ok_or_else(|| StorageError::TradeNotFound {
-                trade_id: format!(
-                    "{}:{}:{}",
-                    expected.account_id, expected.contract, expected.opening_fill_id
-                ),
-                account_id: expected.account_id.clone(),
-            })?;
-
-        let live_identity = TradeIdentity::from_trade(trade)?;
-        if !live_identity.matches(expected)? {
-            return Err(StorageError::TradeIdentityMismatch {
-                expected: Box::new(expected.clone()),
-                actual: Box::new(live_identity),
-            });
-        }
+        let (trade, live_identity) =
+            verify_live_trade_identity_tx(&tx, self.schema_version, expected)?;
 
         let opening_side = position_side_as_str(live_identity.opening_side);
         let opening_role = leg_role_as_str(live_identity.opening_role);
@@ -1240,41 +1232,7 @@ impl JournalStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let contracts = load_contract_specs_tx(&tx)?;
-        let account_fills = load_calc_fills_tx(
-            &tx,
-            self.schema_version,
-            Some(&expected_identity.account_id),
-        )?;
-        let account_calc = calculate_positions_and_trades(&account_fills, &contracts)?;
-        let live_trade = account_calc
-            .trades
-            .iter()
-            .find(|trade| {
-                trade.account_id == expected_identity.account_id
-                    && trade.contract == expected_identity.contract
-                    && trade
-                        .legs
-                        .first()
-                        .is_some_and(|leg| leg.fill_id == expected_identity.opening_fill_id)
-            })
-            .ok_or_else(|| StorageError::TradeNotFound {
-                trade_id: format!(
-                    "{}:{}:{}",
-                    expected_identity.account_id,
-                    expected_identity.contract,
-                    expected_identity.opening_fill_id
-                ),
-                account_id: expected_identity.account_id.clone(),
-            })?;
-
-        let live_identity = TradeIdentity::from_trade(live_trade)?;
-        if !live_identity.matches(expected_identity)? {
-            return Err(StorageError::TradeIdentityMismatch {
-                expected: Box::new(expected_identity.clone()),
-                actual: Box::new(live_identity),
-            });
-        }
+        let (_, _) = verify_live_trade_identity_tx(&tx, self.schema_version, expected_identity)?;
 
         let Some(stored_identity) = load_single_trade_risk_identity_tx(
             &tx,
@@ -1705,6 +1663,10 @@ impl JournalStore {
         if let Some(instrument) = query.instrument.as_deref() {
             validate_identifier("instrument", instrument)?;
         }
+        let mut filter_tag_ids = BTreeSet::new();
+        for &tag_id in &query.tag_ids {
+            filter_tag_ids.insert(validate_tag_id("tag_ids", tag_id)?);
+        }
 
         let from_ts = query
             .date_from
@@ -1754,6 +1716,64 @@ impl JournalStore {
         let _query_only = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
         let _snapshot = ReadSnapshotGuard::enter(&self.conn)?;
 
+        let mut tags_by_anchor: BTreeMap<(String, String, String), Vec<TagSummary>> =
+            BTreeMap::new();
+        let mut notes_by_anchor: BTreeSet<(String, String, String)> = BTreeSet::new();
+        if self.schema_version >= 4 {
+            {
+                let mut tag_stmt = self.conn.prepare(
+                    "SELECT tt.account_id, tt.contract, tt.opening_fill_id, tg.tag_id, tg.name
+                     FROM trade_tags tt
+                     INNER JOIN tags tg ON tg.tag_id = tt.tag_id
+                     INNER JOIN trades t
+                       ON t.account_id = tt.account_id
+                      AND t.contract = tt.contract
+                      AND t.opening_fill_id = tt.opening_fill_id
+                     ORDER BY tt.account_id ASC,
+                              tt.contract ASC,
+                              tt.opening_fill_id ASC,
+                              tg.normalized_name ASC,
+                              tg.tag_id ASC;",
+                )?;
+                let tag_rows = tag_stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?;
+                for row in tag_rows {
+                    let (account_id, contract, opening_fill_id, tag_id, name) = row?;
+                    tags_by_anchor
+                        .entry((account_id, contract, opening_fill_id))
+                        .or_default()
+                        .push(TagSummary { tag_id, name });
+                }
+            }
+            {
+                let mut note_stmt = self.conn.prepare(
+                    "SELECT tn.account_id, tn.contract, tn.opening_fill_id
+                     FROM trade_notes tn
+                     INNER JOIN trades t
+                       ON t.account_id = tn.account_id
+                      AND t.contract = tn.contract
+                      AND t.opening_fill_id = tn.opening_fill_id;",
+                )?;
+                let note_rows = note_stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in note_rows {
+                    notes_by_anchor.insert(row?);
+                }
+            }
+        }
+
         let mut stmt = self.conn.prepare(
             "SELECT t.trade_id, t.account_id, t.contract, t.instrument, t.currency,
                     t.contract_multiplier, t.side, t.status, t.opened_at_utc, t.closed_at_utc,
@@ -1800,7 +1820,28 @@ impl JournalStore {
         let mut account_ids = BTreeSet::new();
         let mut instruments = BTreeSet::new();
         for row in rows {
-            let item = row??;
+            let mut item = row??;
+            let anchor_key = (
+                item.entry.account_id.clone(),
+                item.entry.contract.clone(),
+                item.entry.opening_fill_id.clone(),
+            );
+            let trade_tags = tags_by_anchor.remove(&anchor_key).unwrap_or_default();
+            if !filter_tag_ids.is_empty() {
+                let matches_tags = match query.tag_match_mode {
+                    TagFilterMode::All => filter_tag_ids
+                        .iter()
+                        .all(|req_id| trade_tags.iter().any(|tag| tag.tag_id == *req_id)),
+                    TagFilterMode::Any => filter_tag_ids
+                        .iter()
+                        .any(|req_id| trade_tags.iter().any(|tag| tag.tag_id == *req_id)),
+                };
+                if !matches_tags {
+                    continue;
+                }
+            }
+            item.entry.tags = trade_tags;
+            item.entry.has_note = notes_by_anchor.contains(&anchor_key);
             account_ids.insert(item.entry.account_id.clone());
             instruments.insert(item.entry.contract.clone());
             sortable_rows.push(item);
@@ -2573,6 +2614,451 @@ impl JournalStore {
             database_state_fingerprint: new_db_fingerprint,
         })
     }
+
+    /// Lists all reusable trade tags ordered deterministically by
+    /// `normalized_name ASC, tag_id ASC` together with active trade counts,
+    /// strictly in read-only mode.
+    pub fn list_tags(&self) -> Result<Vec<TagRecord>, StorageError> {
+        let _query_only = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
+        let _snapshot = ReadSnapshotGuard::enter(&self.conn)?;
+        if self.schema_version < 4 {
+            return Ok(Vec::new());
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT tg.tag_id, tg.name, tg.created_at_utc, tg.updated_at_utc,
+                    COUNT(t.trade_id) AS trade_count
+             FROM tags tg
+             LEFT JOIN trade_tags tt ON tt.tag_id = tg.tag_id
+             LEFT JOIN trades t
+               ON t.account_id = tt.account_id
+              AND t.contract = tt.contract
+              AND t.opening_fill_id = tt.opening_fill_id
+             GROUP BY tg.tag_id, tg.name, tg.created_at_utc, tg.updated_at_utc
+             ORDER BY tg.normalized_name ASC, tg.tag_id ASC;",
+        )?;
+        let rows = stmt.query_map([], read_tag_record_row)?;
+        let mut tags = Vec::new();
+        for row in rows {
+            tags.push(row??);
+        }
+        Ok(tags)
+    }
+
+    /// Creates a new reusable trade tag (case-insensitively unique by name).
+    pub fn create_tag(&mut self, input: &CreateTagInput) -> Result<TagRecord, StorageError> {
+        if self.schema_version < 4 {
+            return Err(StorageError::CorruptMigrationState {
+                detail: format!(
+                    "tags require schema v4 or newer (current schema is v{})",
+                    self.schema_version
+                ),
+            });
+        }
+        let (name, normalized_name) = validate_tag_name("name", &input.name)?;
+        let now = current_utc_timestamp_string();
+
+        let result = self.conn.execute(
+            "INSERT INTO tags (name, normalized_name, created_at_utc, updated_at_utc)
+             VALUES (?1, ?2, ?3, ?4);",
+            params![name, normalized_name, now, now],
+        );
+        if let Err(err) = result {
+            if is_unique_or_pk_violation(&err) {
+                return Err(StorageError::DuplicateTag { name });
+            }
+            return Err(map_sqlite_error(err));
+        }
+
+        let tag_id = self.conn.last_insert_rowid();
+        Ok(TagRecord {
+            tag_id,
+            name,
+            trade_count: 0,
+            created_at_utc: now.clone(),
+            updated_at_utc: now,
+        })
+    }
+
+    /// Renames an existing trade tag while keeping all trade attachments intact.
+    pub fn rename_tag(&mut self, input: &RenameTagInput) -> Result<TagRecord, StorageError> {
+        if self.schema_version < 4 {
+            return Err(StorageError::CorruptMigrationState {
+                detail: format!(
+                    "tags require schema v4 or newer (current schema is v{})",
+                    self.schema_version
+                ),
+            });
+        }
+        let tag_id = validate_tag_id("tag_id", input.tag_id)?;
+        let (name, normalized_name) = validate_tag_name("name", &input.name)?;
+        let now = current_utc_timestamp_string();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tags WHERE tag_id = ?1);",
+            params![tag_id],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if !exists {
+            return Err(StorageError::TagNotFound { tag_id });
+        }
+
+        let result = tx.execute(
+            "UPDATE tags
+             SET name = ?2, normalized_name = ?3, updated_at_utc = ?4
+             WHERE tag_id = ?1;",
+            params![tag_id, name, normalized_name, now],
+        );
+        if let Err(err) = result {
+            if is_unique_or_pk_violation(&err) {
+                return Err(StorageError::DuplicateTag { name });
+            }
+            return Err(map_sqlite_error(err));
+        }
+
+        let updated =
+            load_tag_by_id_conn(&tx, tag_id)?.ok_or(StorageError::TagNotFound { tag_id })?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Deletes a reusable tag and cascades removal of all trade attachments.
+    pub fn delete_tag(&mut self, tag_id: i64) -> Result<bool, StorageError> {
+        if self.schema_version < 4 {
+            return Err(StorageError::TagNotFound { tag_id });
+        }
+        let tag_id = validate_tag_id("tag_id", tag_id)?;
+        let affected = self
+            .conn
+            .execute("DELETE FROM tags WHERE tag_id = ?1;", params![tag_id])
+            .map_err(map_sqlite_error)?;
+        if affected == 0 {
+            return Err(StorageError::TagNotFound { tag_id });
+        }
+        Ok(true)
+    }
+
+    /// Fetches attached tags and note for a trade verified against its full
+    /// canonical [`TradeIdentity`] strictly in read-only mode.
+    ///
+    /// Returns `Ok(None)` when no persisted trade opens on
+    /// `(account_id, contract, opening_fill_id)`, or
+    /// `Err(StorageError::TradeIdentityMismatch)` when a trade opens on that
+    /// fill with a different opening side, role, quantity, or currency.
+    pub fn get_trade_annotations(
+        &self,
+        expected_identity: &TradeIdentity,
+    ) -> Result<Option<TradeAnnotations>, StorageError> {
+        let _ = expected_identity.validate_and_parse_quantity()?;
+        let _query_only = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
+        let _snapshot = ReadSnapshotGuard::enter(&self.conn)?;
+
+        let row = self
+            .conn
+            .query_row(
+                "SELECT t.trade_id, t.account_id, t.contract, t.opening_fill_id,
+                        t.side, t.currency, ol.role, ol.quantity
+                 FROM trades t
+                 LEFT JOIN trade_legs ol ON ol.trade_id = t.trade_id AND ol.leg_index = 0
+                 WHERE t.account_id = ?1
+                   AND t.contract = ?2
+                   AND t.opening_fill_id = ?3;",
+                params![
+                    expected_identity.account_id,
+                    expected_identity.contract,
+                    expected_identity.opening_fill_id
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            trade_id,
+            account_id,
+            contract,
+            opening_fill_id,
+            side_raw,
+            currency,
+            opening_role_raw,
+            opening_quantity_raw,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        let opening_side = parse_position_side(&side_raw)?;
+        let opening_role_str = opening_role_raw.ok_or_else(|| StorageError::CorruptData {
+            context: "trade_legs.role",
+            detail: format!("trade '{trade_id}' is missing opening leg index 0"),
+        })?;
+        let opening_quantity_str =
+            opening_quantity_raw.ok_or_else(|| StorageError::CorruptData {
+                context: "trade_legs.quantity",
+                detail: format!("trade '{trade_id}' is missing opening leg index 0"),
+            })?;
+        let opening_role = parse_leg_role(&opening_role_str)?;
+        let opening_quantity_dec =
+            parse_stored_decimal("trade_legs.quantity", &opening_quantity_str)?;
+        let live_identity = TradeIdentity {
+            account_id,
+            contract,
+            opening_fill_id,
+            opening_side,
+            opening_role,
+            opening_quantity: canonical_decimal_string(opening_quantity_dec),
+            currency,
+        };
+        if !live_identity.matches(expected_identity)? {
+            return Err(StorageError::TradeIdentityMismatch {
+                expected: Box::new(expected_identity.clone()),
+                actual: Box::new(live_identity),
+            });
+        }
+
+        if self.schema_version < 4 {
+            return Ok(Some(TradeAnnotations {
+                trade_identity: live_identity,
+                tags: Vec::new(),
+                note: None,
+            }));
+        }
+
+        let annotations = load_trade_annotations_conn(&self.conn, live_identity)?;
+        Ok(Some(annotations))
+    }
+
+    /// Attaches an existing tag to a trade verified by its full canonical
+    /// [`TradeIdentity`] inside a `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Bound strictly to the trade's stable opening-fill identity
+    /// `(account_id, contract, opening_fill_id)` so attachments survive
+    /// recalculation, positional renumbering, batch undo, and instrument updates.
+    pub fn attach_trade_tag(
+        &mut self,
+        input: &TradeTagMutationInput,
+    ) -> Result<TradeAnnotations, StorageError> {
+        if self.schema_version < 4 {
+            return Err(StorageError::CorruptMigrationState {
+                detail: format!(
+                    "tags require schema v4 or newer (current schema is v{})",
+                    self.schema_version
+                ),
+            });
+        }
+        let _ = input.expected_identity.validate_and_parse_quantity()?;
+        let tag_id = validate_tag_id("tag_id", input.tag_id)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let tag_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tags WHERE tag_id = ?1);",
+            params![tag_id],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if !tag_exists {
+            return Err(StorageError::TagNotFound { tag_id });
+        }
+
+        let (_, live_identity) =
+            verify_live_trade_identity_tx(&tx, self.schema_version, &input.expected_identity)?;
+        let now = current_utc_timestamp_string();
+        tx.execute(
+            "INSERT OR IGNORE INTO trade_tags (
+                account_id, contract, opening_fill_id, tag_id, attached_at_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5);",
+            params![
+                live_identity.account_id,
+                live_identity.contract,
+                live_identity.opening_fill_id,
+                tag_id,
+                now
+            ],
+        )
+        .map_err(map_sqlite_error)?;
+
+        let annotations = load_trade_annotations_conn(&tx, live_identity)?;
+        tx.commit()?;
+        Ok(annotations)
+    }
+
+    /// Detaches an existing tag from a trade verified by its full canonical
+    /// [`TradeIdentity`] inside a `BEGIN IMMEDIATE` transaction.
+    pub fn detach_trade_tag(
+        &mut self,
+        input: &TradeTagMutationInput,
+    ) -> Result<TradeAnnotations, StorageError> {
+        if self.schema_version < 4 {
+            return Err(StorageError::CorruptMigrationState {
+                detail: format!(
+                    "tags require schema v4 or newer (current schema is v{})",
+                    self.schema_version
+                ),
+            });
+        }
+        let _ = input.expected_identity.validate_and_parse_quantity()?;
+        let tag_id = validate_tag_id("tag_id", input.tag_id)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let tag_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tags WHERE tag_id = ?1);",
+            params![tag_id],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if !tag_exists {
+            return Err(StorageError::TagNotFound { tag_id });
+        }
+
+        let (_, live_identity) =
+            verify_live_trade_identity_tx(&tx, self.schema_version, &input.expected_identity)?;
+        tx.execute(
+            "DELETE FROM trade_tags
+             WHERE account_id = ?1
+               AND contract = ?2
+               AND opening_fill_id = ?3
+               AND tag_id = ?4;",
+            params![
+                live_identity.account_id,
+                live_identity.contract,
+                live_identity.opening_fill_id,
+                tag_id
+            ],
+        )
+        .map_err(map_sqlite_error)?;
+
+        let annotations = load_trade_annotations_conn(&tx, live_identity)?;
+        tx.commit()?;
+        Ok(annotations)
+    }
+
+    /// Creates or updates a plain-text / safe-Markdown note on a trade verified
+    /// by its full canonical [`TradeIdentity`] inside a `BEGIN IMMEDIATE`
+    /// transaction.
+    ///
+    /// Anchored to `(account_id, contract, opening_fill_id)` so the note
+    /// survives recalculation, positional renumbering, batch undo, and
+    /// instrument updates.
+    pub fn set_trade_note(
+        &mut self,
+        input: &SetTradeNoteInput,
+    ) -> Result<TradeNoteRecord, StorageError> {
+        if self.schema_version < 4 {
+            return Err(StorageError::CorruptMigrationState {
+                detail: format!(
+                    "trade notes require schema v4 or newer (current schema is v{})",
+                    self.schema_version
+                ),
+            });
+        }
+        let _ = input.expected_identity.validate_and_parse_quantity()?;
+        validate_trade_note_body("body", &input.body)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (_, live_identity) =
+            verify_live_trade_identity_tx(&tx, self.schema_version, &input.expected_identity)?;
+        let now = current_utc_timestamp_string();
+
+        tx.execute(
+            "INSERT INTO trade_notes (
+                account_id, contract, opening_fill_id, body, created_at_utc, updated_at_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(account_id, contract, opening_fill_id) DO UPDATE SET
+                 body = excluded.body,
+                 updated_at_utc = excluded.updated_at_utc;",
+            params![
+                live_identity.account_id,
+                live_identity.contract,
+                live_identity.opening_fill_id,
+                input.body,
+                now
+            ],
+        )
+        .map_err(map_sqlite_error)?;
+
+        let record = tx
+            .query_row(
+                "SELECT account_id, contract, opening_fill_id, body, created_at_utc, updated_at_utc
+                 FROM trade_notes
+                 WHERE account_id = ?1 AND contract = ?2 AND opening_fill_id = ?3;",
+                params![
+                    live_identity.account_id,
+                    live_identity.contract,
+                    live_identity.opening_fill_id
+                ],
+                read_trade_note_row,
+            )
+            .map_err(map_sqlite_error)?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Deletes a saved trade note on a trade verified by its full canonical
+    /// [`TradeIdentity`] inside a `BEGIN IMMEDIATE` transaction.
+    pub fn delete_trade_note(
+        &mut self,
+        expected_identity: &TradeIdentity,
+    ) -> Result<bool, StorageError> {
+        if self.schema_version < 4 {
+            return Err(StorageError::TradeNoteNotFound {
+                trade_id: format!(
+                    "{}:{}:{}",
+                    expected_identity.account_id,
+                    expected_identity.contract,
+                    expected_identity.opening_fill_id
+                ),
+            });
+        }
+        let _ = expected_identity.validate_and_parse_quantity()?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (_, live_identity) =
+            verify_live_trade_identity_tx(&tx, self.schema_version, expected_identity)?;
+
+        let affected = tx
+            .execute(
+                "DELETE FROM trade_notes
+                 WHERE account_id = ?1 AND contract = ?2 AND opening_fill_id = ?3;",
+                params![
+                    live_identity.account_id,
+                    live_identity.contract,
+                    live_identity.opening_fill_id
+                ],
+            )
+            .map_err(map_sqlite_error)?;
+        if affected == 0 {
+            return Err(StorageError::TradeNoteNotFound {
+                trade_id: format!(
+                    "{}:{}:{}",
+                    live_identity.account_id, live_identity.contract, live_identity.opening_fill_id
+                ),
+            });
+        }
+
+        tx.commit()?;
+        Ok(true)
+    }
 }
 
 enum ConfirmMappingSource<'a> {
@@ -3049,6 +3535,27 @@ fn compute_database_state_fingerprint_conn(
         )?;
     }
 
+    if schema_version >= 4 {
+        hash_table_rows(
+            conn,
+            &mut hasher,
+            b"tags",
+            "SELECT * FROM tags ORDER BY tag_id ASC;",
+        )?;
+        hash_table_rows(
+            conn,
+            &mut hasher,
+            b"trade_tags",
+            "SELECT * FROM trade_tags ORDER BY account_id ASC, contract ASC, opening_fill_id ASC, tag_id ASC;",
+        )?;
+        hash_table_rows(
+            conn,
+            &mut hasher,
+            b"trade_notes",
+            "SELECT * FROM trade_notes ORDER BY account_id ASC, contract ASC, opening_fill_id ASC;",
+        )?;
+    }
+
     Ok(hasher.finalize())
 }
 
@@ -3383,6 +3890,146 @@ fn recalculate_scope_in_tx(
 
     persist_output_in_tx(tx, &output)?;
     Ok(output)
+}
+
+fn verify_live_trade_identity_tx(
+    tx: &Transaction<'_>,
+    schema_version: u32,
+    expected: &TradeIdentity,
+) -> Result<(Trade, TradeIdentity), StorageError> {
+    let contracts = load_contract_specs_tx(tx)?;
+    let account_fills = load_calc_fills_tx(tx, schema_version, Some(&expected.account_id))?;
+    let account_calc = calculate_positions_and_trades(&account_fills, &contracts)?;
+    let trade = account_calc
+        .trades
+        .into_iter()
+        .find(|trade| {
+            trade.account_id == expected.account_id
+                && trade.contract == expected.contract
+                && trade
+                    .legs
+                    .first()
+                    .is_some_and(|leg| leg.fill_id == expected.opening_fill_id)
+        })
+        .ok_or_else(|| StorageError::TradeNotFound {
+            trade_id: format!(
+                "{}:{}:{}",
+                expected.account_id, expected.contract, expected.opening_fill_id
+            ),
+            account_id: expected.account_id.clone(),
+        })?;
+
+    let live_identity = TradeIdentity::from_trade(&trade)?;
+    if !live_identity.matches(expected)? {
+        return Err(StorageError::TradeIdentityMismatch {
+            expected: Box::new(expected.clone()),
+            actual: Box::new(live_identity),
+        });
+    }
+    Ok((trade, live_identity))
+}
+
+fn load_tag_by_id_conn(conn: &Connection, tag_id: i64) -> Result<Option<TagRecord>, StorageError> {
+    let row = conn
+        .query_row(
+            "SELECT tg.tag_id, tg.name, tg.created_at_utc, tg.updated_at_utc,
+                    COUNT(t.trade_id) AS trade_count
+             FROM tags tg
+             LEFT JOIN trade_tags tt ON tt.tag_id = tg.tag_id
+             LEFT JOIN trades t
+               ON t.account_id = tt.account_id
+              AND t.contract = tt.contract
+              AND t.opening_fill_id = tt.opening_fill_id
+             WHERE tg.tag_id = ?1
+             GROUP BY tg.tag_id, tg.name, tg.created_at_utc, tg.updated_at_utc;",
+            params![tag_id],
+            read_tag_record_row,
+        )
+        .optional()?;
+    row.transpose()
+}
+
+fn read_tag_record_row(row: &Row<'_>) -> rusqlite::Result<Result<TagRecord, StorageError>> {
+    let tag_id: i64 = row.get(0)?;
+    let name: String = row.get(1)?;
+    let created_at_utc: String = row.get(2)?;
+    let updated_at_utc: String = row.get(3)?;
+    let trade_count_raw: i64 = row.get(4)?;
+    Ok((|| {
+        let trade_count = decode_non_negative_u64("tags.trade_count", trade_count_raw)?;
+        Ok(TagRecord {
+            tag_id,
+            name,
+            trade_count,
+            created_at_utc,
+            updated_at_utc,
+        })
+    })())
+}
+
+fn read_trade_note_row(row: &Row<'_>) -> rusqlite::Result<TradeNoteRecord> {
+    Ok(TradeNoteRecord {
+        account_id: row.get(0)?,
+        contract: row.get(1)?,
+        opening_fill_id: row.get(2)?,
+        body: row.get(3)?,
+        created_at_utc: row.get(4)?,
+        updated_at_utc: row.get(5)?,
+    })
+}
+
+fn load_trade_annotations_conn(
+    conn: &Connection,
+    trade_identity: TradeIdentity,
+) -> Result<TradeAnnotations, StorageError> {
+    let mut tags = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT tg.tag_id, tg.name
+             FROM trade_tags tt
+             INNER JOIN tags tg ON tg.tag_id = tt.tag_id
+             WHERE tt.account_id = ?1
+               AND tt.contract = ?2
+               AND tt.opening_fill_id = ?3
+             ORDER BY tg.normalized_name ASC, tg.tag_id ASC;",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                trade_identity.account_id,
+                trade_identity.contract,
+                trade_identity.opening_fill_id
+            ],
+            |row| {
+                Ok(TagSummary {
+                    tag_id: row.get(0)?,
+                    name: row.get(1)?,
+                })
+            },
+        )?;
+        for row in rows {
+            tags.push(row?);
+        }
+    }
+
+    let note = conn
+        .query_row(
+            "SELECT account_id, contract, opening_fill_id, body, created_at_utc, updated_at_utc
+             FROM trade_notes
+             WHERE account_id = ?1 AND contract = ?2 AND opening_fill_id = ?3;",
+            params![
+                trade_identity.account_id,
+                trade_identity.contract,
+                trade_identity.opening_fill_id
+            ],
+            read_trade_note_row,
+        )
+        .optional()?;
+
+    Ok(TradeAnnotations {
+        trade_identity,
+        tags,
+        note,
+    })
 }
 
 fn load_contract_specs_tx(tx: &Transaction<'_>) -> Result<Vec<ContractSpec>, StorageError> {
@@ -4084,6 +4731,8 @@ fn read_trade_log_row(
                 has_missing_fee: trade.has_missing_fee,
                 has_missing_cost: trade.has_missing_cost,
                 execution_count,
+                tags: Vec::new(),
+                has_note: false,
             },
             opening_sequence,
         })

@@ -333,12 +333,63 @@ export type TradeSortField =
 
 export type SortDirection = "asc" | "desc";
 
+export interface TagSummary {
+  tagId: number;
+  name: string;
+}
+
+export interface TagRecord {
+  tagId: number;
+  name: string;
+  tradeCount: number;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface CreateTagInput {
+  name: string;
+}
+
+export interface RenameTagInput {
+  tagId: number;
+  name: string;
+}
+
+export interface TradeTagMutationInput {
+  expectedIdentity: TradeIdentity;
+  tagId: number;
+}
+
+export interface TradeNoteRecord {
+  accountId: string;
+  contract: string;
+  openingFillId: string;
+  body: string;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface SetTradeNoteInput {
+  expectedIdentity: TradeIdentity;
+  body: string;
+}
+
+export interface TradeAnnotations {
+  tradeIdentity: TradeIdentity;
+  tags: TagSummary[];
+  note: TradeNoteRecord | null;
+}
+
+export type TagFilterMode = "all" | "any";
+
 export interface TradeLogQuery {
   accountId?: string | null;
   instrument?: string | null;
   status?: TradeStatus | null;
   dateFrom?: string | null;
   dateTo?: string | null;
+  tagIds?: number[];
+  tagMatchMode?: TagFilterMode;
   sortBy?: TradeSortField;
   sortDirection?: SortDirection;
   page?: number;
@@ -380,6 +431,8 @@ export interface TradeLogEntry {
   hasMissingFee: boolean;
   hasMissingCost: boolean;
   executionCount: number;
+  tags?: TagSummary[];
+  hasNote?: boolean;
 }
 
 export interface TradeLogPage {
@@ -1172,6 +1225,66 @@ export async function undoImportBatch(
 ): Promise<IpcResponse<UndoImportBatchResult>> {
   return invoke<IpcResponse<UndoImportBatchResult>>("v1_undo_import_batch", {
     batchId,
+  });
+}
+
+export async function listTags(): Promise<IpcResponse<TagRecord[]>> {
+  return invoke<IpcResponse<TagRecord[]>>("v1_list_tags");
+}
+
+export async function createTag(
+  input: CreateTagInput,
+): Promise<IpcResponse<TagRecord>> {
+  return invoke<IpcResponse<TagRecord>>("v1_create_tag", { input });
+}
+
+export async function renameTag(
+  input: RenameTagInput,
+): Promise<IpcResponse<TagRecord>> {
+  return invoke<IpcResponse<TagRecord>>("v1_rename_tag", { input });
+}
+
+export async function deleteTag(
+  tagId: number,
+): Promise<IpcResponse<DeleteResult>> {
+  return invoke<IpcResponse<DeleteResult>>("v1_delete_tag", { tagId });
+}
+
+export async function getTradeAnnotations(
+  expectedIdentity: TradeIdentity,
+): Promise<IpcResponse<TradeAnnotations>> {
+  return invoke<IpcResponse<TradeAnnotations>>("v1_get_trade_annotations", {
+    expectedIdentity,
+  });
+}
+
+export async function attachTradeTag(
+  input: TradeTagMutationInput,
+): Promise<IpcResponse<TradeAnnotations>> {
+  return invoke<IpcResponse<TradeAnnotations>>("v1_attach_trade_tag", {
+    input,
+  });
+}
+
+export async function detachTradeTag(
+  input: TradeTagMutationInput,
+): Promise<IpcResponse<TradeAnnotations>> {
+  return invoke<IpcResponse<TradeAnnotations>>("v1_detach_trade_tag", {
+    input,
+  });
+}
+
+export async function setTradeNote(
+  input: SetTradeNoteInput,
+): Promise<IpcResponse<TradeNoteRecord>> {
+  return invoke<IpcResponse<TradeNoteRecord>>("v1_set_trade_note", { input });
+}
+
+export async function deleteTradeNote(
+  expectedIdentity: TradeIdentity,
+): Promise<IpcResponse<DeleteResult>> {
+  return invoke<IpcResponse<DeleteResult>>("v1_delete_trade_note", {
+    expectedIdentity,
   });
 }
 

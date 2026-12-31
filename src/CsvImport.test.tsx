@@ -864,6 +864,13 @@ describe("Phase 11 CSV Import UI End-to-End", () => {
               : batches.filter((b) => b.status === "committed"),
           });
         }
+        if (cmd === "v1_list_tags") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: [],
+          });
+        }
         if (cmd === "v1_undo_import_batch") {
           expect(args).toEqual({ batchId });
           batches = batches.map((b) =>
@@ -930,6 +937,28 @@ describe("Phase 11 CSV Import UI End-to-End", () => {
             apiVersion: IPC_API_VERSION,
             schemaVersion: 3,
             data: found,
+          });
+        }
+        if (cmd === "v1_get_trade_annotations") {
+          const expected = args?.expectedIdentity as TradeIdentity;
+          const found = tradesInDb.find((t) =>
+            tradeIdentitiesEqual(tradeIdentityFromTrade(t), expected),
+          );
+          if (!found) {
+            return Promise.reject({
+              apiVersion: IPC_API_VERSION,
+              code: "TRADE_NOT_FOUND",
+              message: "trade not found",
+            });
+          }
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              tradeIdentity: expected,
+              tags: [],
+              note: null,
+            },
           });
         }
         if (cmd === "v1_recalculate_trades") {
@@ -1494,6 +1523,13 @@ describe("Phase 11 CSV Import UI End-to-End", () => {
           return Promise.resolve({
             apiVersion: IPC_API_VERSION,
             schemaVersion: 3,
+            data: [],
+          });
+        }
+        if (cmd === "v1_list_tags") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
             data: [],
           });
         }

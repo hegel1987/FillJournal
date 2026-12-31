@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::StorageError;
 
 /// Current SQLite schema version supported by this release of FillJournal.
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 /// SQLite `PRAGMA application_id` marker (`0x464A524E`, ASCII `"FJRN"`) used to
 /// distinguish FillJournal databases from unrelated SQLite files.
@@ -65,6 +65,11 @@ pub const BUILTIN_MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "add_import_batches",
         sql: include_str!("migrations/v3_import_batches.sql"),
+    },
+    Migration {
+        version: 4,
+        name: "add_tags_and_notes",
+        sql: include_str!("migrations/v4_tags_and_notes.sql"),
     },
 ];
 

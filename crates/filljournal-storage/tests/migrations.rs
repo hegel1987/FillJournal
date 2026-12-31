@@ -458,6 +458,49 @@ fn forward_upgrade_v2_to_v3_is_transactional_and_idempotent() {
 }
 
 #[test]
+fn forward_upgrade_v3_to_v4_is_transactional_and_idempotent() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+    let db_path = temp_db_path(&temp_dir);
+
+    // Initialize an authentic Phase 9/10/11 v3 database with fills and trades.
+    {
+        let mut store = JournalStore::open_with_migrations(&db_path, &BUILTIN_MIGRATIONS[..3])
+            .expect("open v3");
+        assert_eq!(store.schema_version(), 3);
+        seed_minimal_synthetic_journal(&mut store);
+        assert!(store.list_tags().expect("v3 empty tags").is_empty());
+    }
+
+    // Upgrade to Phase 12 v4 via normal JournalStore::open.
+    let upgraded = JournalStore::open(&db_path).expect("upgrade v3 -> v4");
+    assert_eq!(upgraded.schema_version(), CURRENT_SCHEMA_VERSION);
+    let applied = upgraded.applied_migrations().expect("applied");
+    assert_eq!(applied.len(), BUILTIN_MIGRATIONS.len());
+    assert_eq!(applied[3].version, 4);
+    assert_eq!(applied[3].name, "add_tags_and_notes");
+
+    assert_eq!(
+        upgraded
+            .list_fills(None, None)
+            .expect("fills preserved")
+            .len(),
+        2
+    );
+    assert_eq!(
+        upgraded.list_trades(None).expect("trades preserved").len(),
+        1
+    );
+    assert!(upgraded.list_tags().expect("empty v4 tags").is_empty());
+    upgraded.integrity_check().expect("integrity check");
+    drop(upgraded);
+
+    // Reopening at v4 is idempotent.
+    let reopened = JournalStore::open(&db_path).expect("reopen v4");
+    assert_eq!(reopened.schema_version(), CURRENT_SCHEMA_VERSION);
+    assert_eq!(reopened.applied_migrations().expect("applied"), applied);
+}
+
+#[test]
 fn newer_schema_version_via_user_version_is_not_overwritten() {
     let temp_dir = TempDir::new().expect("create temp dir");
     let db_path = temp_db_path(&temp_dir);

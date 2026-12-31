@@ -584,6 +584,18 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
             });
           }
         }
+        if (cmd === "v1_get_trade_annotations") {
+          const expectedIdentity = args?.expectedIdentity as TradeIdentity;
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              tradeIdentity: expectedIdentity,
+              tags: [],
+              note: null,
+            },
+          });
+        }
         if (cmd === "v1_set_trade_risk") {
           const input = args?.input as {
             expectedIdentity: TradeIdentity;
@@ -976,6 +988,13 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
           data: [],
         });
       }
+      if (cmd === "v1_list_tags") {
+        return Promise.resolve({
+          apiVersion: IPC_API_VERSION,
+          schemaVersion: 4,
+          data: [],
+        });
+      }
       if (cmd === "v1_query_trades") {
         return Promise.resolve({
           apiVersion: IPC_API_VERSION,
@@ -1015,6 +1034,7 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
       .map((el) => el.textContent);
     expect(navLinks).toEqual([
       "Trade Log",
+      "Tags",
       "Accounts",
       "Instruments",
       "CSV Import",
@@ -1176,6 +1196,18 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
             data: DEMO_B_MISSING_FEE_DETAIL,
           });
         }
+        if (cmd === "v1_get_trade_annotations") {
+          const expectedIdentity = args?.expectedIdentity as TradeIdentity;
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              tradeIdentity: expectedIdentity,
+              tags: [],
+              note: null,
+            },
+          });
+        }
         return Promise.reject(new Error(`unexpected command ${cmd}`));
       },
     );
@@ -1252,6 +1284,25 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
             apiVersion: IPC_API_VERSION,
             schemaVersion: 3,
             data: DEMO_A_TRADE_DETAIL,
+          });
+        }
+        if (cmd === "v1_get_trade_annotations") {
+          const expectedIdentity = args?.expectedIdentity as TradeIdentity;
+          if (!tradeExists) {
+            return Promise.reject({
+              apiVersion: IPC_API_VERSION,
+              code: "TRADE_NOT_FOUND",
+              message: `trade '${expectedIdentity.accountId}:${expectedIdentity.contract}:${expectedIdentity.openingFillId}' was not found`,
+            });
+          }
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              tradeIdentity: expectedIdentity,
+              tags: [],
+              note: null,
+            },
           });
         }
         if (cmd === "v1_list_import_batches") {
@@ -1495,6 +1546,18 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
             data: trade,
           });
         }
+        if (cmd === "v1_get_trade_annotations") {
+          const expectedIdentity = args?.expectedIdentity as TradeIdentity;
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              tradeIdentity: expectedIdentity,
+              tags: [],
+              note: null,
+            },
+          });
+        }
         if (cmd === "v1_recalculate_trades") {
           return Promise.resolve({
             apiVersion: IPC_API_VERSION,
@@ -1663,6 +1726,28 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
             apiVersion: IPC_API_VERSION,
             schemaVersion: 3,
             data: found,
+          });
+        }
+        if (cmd === "v1_get_trade_annotations") {
+          const expectedIdentity = args?.expectedIdentity as TradeIdentity;
+          const found = trades.find((t) =>
+            tradeIdentitiesEqual(tradeIdentityFromTrade(t), expectedIdentity),
+          );
+          if (!found) {
+            return Promise.reject({
+              apiVersion: IPC_API_VERSION,
+              code: "TRADE_NOT_FOUND",
+              message: `trade '${expectedIdentity.accountId}:${expectedIdentity.contract}:${expectedIdentity.openingFillId}' was not found`,
+            });
+          }
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              tradeIdentity: expectedIdentity,
+              tags: [],
+              note: null,
+            },
           });
         }
         if (cmd === "v1_set_trade_risk") {
@@ -1889,6 +1974,25 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
             data: DEMO_A_TRADE_DETAIL,
           });
         }
+        if (cmd === "v1_get_trade_annotations") {
+          const expectedIdentity = args?.expectedIdentity as TradeIdentity;
+          if (tradeRemovedExternally) {
+            return Promise.reject({
+              apiVersion: IPC_API_VERSION,
+              code: "TRADE_NOT_FOUND",
+              message: `trade '${String(expectedIdentity?.openingFillId)}' was not found`,
+            });
+          }
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              tradeIdentity: expectedIdentity,
+              tags: [],
+              note: null,
+            },
+          });
+        }
         if (cmd === "v1_set_trade_risk") {
           setRiskAttempts += 1;
           if (tradeRemovedExternally) {
@@ -1997,6 +2101,18 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
             apiVersion: IPC_API_VERSION,
             schemaVersion: 3,
             data: trade,
+          });
+        }
+        if (cmd === "v1_get_trade_annotations") {
+          const expectedIdentity = args?.expectedIdentity as TradeIdentity;
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              tradeIdentity: expectedIdentity,
+              tags: [],
+              note: null,
+            },
           });
         }
         if (cmd === "v1_set_trade_risk") {
@@ -2359,6 +2475,27 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
             data: active,
           });
         }
+        if (cmd === "v1_get_trade_annotations") {
+          const expected = args?.expectedIdentity as TradeIdentity;
+          const liveId = tradeIdentityFromTrade(active);
+          if (!tradeIdentitiesEqual(expected, liveId)) {
+            return Promise.reject({
+              apiVersion: IPC_API_VERSION,
+              code: "TRADE_IDENTITY_MISMATCH",
+              message:
+                "trade opening identity changed: expected reversalOpen qty 1, found open qty 2",
+            });
+          }
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              tradeIdentity: expected,
+              tags: [],
+              note: null,
+            },
+          });
+        }
         if (cmd === "v1_set_trade_risk") {
           setRiskCalls.push(args);
           return Promise.reject({
@@ -2604,6 +2741,26 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
             apiVersion: IPC_API_VERSION,
             schemaVersion: 3,
             data: current,
+          });
+        }
+        if (cmd === "v1_get_trade_annotations") {
+          const expected = args?.expectedIdentity as TradeIdentity;
+          if (!tradeIdentitiesEqual(expected, tradeIdentityFromTrade(current))) {
+            return Promise.reject({
+              apiVersion: IPC_API_VERSION,
+              code: "TRADE_IDENTITY_MISMATCH",
+              message:
+                "trade opening identity changed: expected reversalOpen qty 1, found open qty 2",
+            });
+          }
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              tradeIdentity: expected,
+              tags: [],
+              note: null,
+            },
           });
         }
         if (cmd === "v1_set_trade_risk") {
@@ -2934,6 +3091,28 @@ describe("Phase 10 Trade Log, Trade Detail, and Account/Instrument Management UI
             apiVersion: IPC_API_VERSION,
             schemaVersion: 3,
             data: found,
+          });
+        }
+        if (cmd === "v1_get_trade_annotations") {
+          const expected = args?.expectedIdentity as TradeIdentity;
+          const found = trades.find((t) =>
+            tradeIdentitiesEqual(tradeIdentityFromTrade(t), expected),
+          );
+          if (!found) {
+            return Promise.reject({
+              apiVersion: IPC_API_VERSION,
+              code: "TRADE_NOT_FOUND",
+              message: `trade '${expected.accountId}:${expected.contract}:${expected.openingFillId}' was not found`,
+            });
+          }
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 4,
+            data: {
+              tradeIdentity: expected,
+              tags: [],
+              note: null,
+            },
           });
         }
         if (cmd === "v1_set_trade_risk") {

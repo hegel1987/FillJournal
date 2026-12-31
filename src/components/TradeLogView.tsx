@@ -2,6 +2,8 @@ import {
   AccountRecord,
   InstrumentRecord,
   SortDirection,
+  TagFilterMode,
+  TagRecord,
   TradeIdentity,
   TradeLogEntry,
   TradeLogPage,
@@ -33,6 +35,7 @@ const PAGE_SIZE_OPTIONS = [5, 10, 25, 50, 100];
 export interface TradeLogViewProps {
   accounts: AccountRecord[];
   instruments: InstrumentRecord[];
+  tags: TagRecord[];
   query: Required<
     Pick<TradeLogQuery, "sortBy" | "sortDirection" | "page" | "pageSize">
   > & {
@@ -41,6 +44,8 @@ export interface TradeLogViewProps {
     status: TradeStatus | "";
     dateFrom: string;
     dateTo: string;
+    tagIds: number[];
+    tagMatchMode: TagFilterMode;
   };
   pageData: TradeLogPage | null;
   queryError: string | null;
@@ -92,6 +97,7 @@ function rToneClass(r: TradeLogEntry["rMultiple"]): string {
 export function TradeLogView({
   accounts,
   instruments,
+  tags,
   query,
   pageData,
   queryError,
@@ -140,13 +146,43 @@ export function TradeLogView({
     a.localeCompare(b),
   );
 
+  const tagOptionMap = new Map<number, string>();
+  for (const tag of tags) {
+    tagOptionMap.set(tag.tagId, tag.name);
+  }
+  if (pageData) {
+    for (const item of pageData.items) {
+      for (const tag of item.tags ?? []) {
+        if (!tagOptionMap.has(tag.tagId)) {
+          tagOptionMap.set(tag.tagId, tag.name);
+        }
+      }
+    }
+  }
+  const tagOptions = Array.from(tagOptionMap.entries())
+    .map(([tagId, name]) => ({ tagId, name }))
+    .sort(
+      (a, b) =>
+        a.name.toLowerCase().localeCompare(b.name.toLowerCase()) ||
+        a.tagId - b.tagId,
+    );
+
   const hasActiveFilters = Boolean(
     query.accountId ||
       query.instrument ||
       query.status ||
       query.dateFrom ||
-      query.dateTo,
+      query.dateTo ||
+      query.tagIds.length > 0,
   );
+
+  function handleToggleTagFilter(tagId: number) {
+    const exists = query.tagIds.includes(tagId);
+    const nextTagIds = exists
+      ? query.tagIds.filter((id) => id !== tagId)
+      : [...query.tagIds, tagId];
+    onQueryChange({ tagIds: nextTagIds }, true);
+  }
 
   function handleHeaderSort(field: TradeSortField) {
     if (query.sortBy === field) {
@@ -373,6 +409,52 @@ export function TradeLogView({
         </label>
       </div>
 
+      {(tagOptions.length > 0 || query.tagIds.length > 0) && (
+        <div
+          className="tag-filter-bar"
+          role="region"
+          aria-label="Filter by tags"
+        >
+          <span className="muted-line">Tags:</span>
+          <div className="tag-filter-pills">
+            {tagOptions.map((tag) => {
+              const isSelected = query.tagIds.includes(tag.tagId);
+              return (
+                <button
+                  key={tag.tagId}
+                  type="button"
+                  aria-pressed={isSelected}
+                  className={`tag-filter-pill${isSelected ? " is-active" : ""}`}
+                  onClick={() => handleToggleTagFilter(tag.tagId)}
+                  disabled={loading}
+                >
+                  {tag.name}
+                </button>
+              );
+            })}
+          </div>
+          {query.tagIds.length >= 2 && (
+            <label className="tag-match-select">
+              <span className="muted-line">Match</span>
+              <select
+                aria-label="Tag match mode"
+                value={query.tagMatchMode}
+                onChange={(event) =>
+                  onQueryChange(
+                    { tagMatchMode: event.target.value as TagFilterMode },
+                    true,
+                  )
+                }
+                disabled={loading}
+              >
+                <option value="all">All selected tags</option>
+                <option value="any">Any selected tag</option>
+              </select>
+            </label>
+          )}
+        </div>
+      )}
+
       {queryError && !pageData ? (
         <div role="status" className="panel panel-error">
           <strong>Trade log query failed:</strong> {queryError}. Adjust or clear
@@ -451,6 +533,7 @@ export function TradeLogView({
                     <th className="num-col">
                       {renderSortButton("rMultiple", "R")}
                     </th>
+                    <th>Tags &amp; Notes</th>
                     <th>Detail</th>
                   </tr>
                 </thead>
@@ -543,6 +626,26 @@ export function TradeLogView({
                           className={`num-col mono-cell ${rToneClass(trade.rMultiple)}`}
                         >
                           {formatRMultiple(trade.rMultiple)}
+                        </td>
+                        <td>
+                          {(trade.tags && trade.tags.length > 0) ||
+                          trade.hasNote ? (
+                            <div className="trade-annotations-cell">
+                              {(trade.tags ?? []).map((tag) => (
+                                <span
+                                  key={tag.tagId}
+                                  className="pill pill-tag"
+                                >
+                                  {tag.name}
+                                </span>
+                              ))}
+                              {trade.hasNote && (
+                                <span className="pill pill-note">Note</span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="muted-line">—</span>
+                          )}
                         </td>
                         <td>
                           <button

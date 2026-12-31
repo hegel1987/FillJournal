@@ -511,7 +511,7 @@ describe("IPC sequence validation", () => {
       code: "VALIDATION_ERROR",
     });
     await expect(
-      recordFills([{ ...baseFill, sequence: 9007199254740993 }]),
+      recordFills([{ ...baseFill, sequence: MAX_SAFE_SEQUENCE + 2 }]),
     ).rejects.toMatchObject({
       apiVersion: IPC_API_VERSION,
       code: "VALIDATION_ERROR",

@@ -3,6 +3,7 @@ import { AccountManagementSection } from "./components/AccountManagementSection"
 import { CsvImportSection } from "./components/CsvImportSection";
 import { ImportHistorySection } from "./components/ImportHistorySection";
 import { InstrumentManagementSection } from "./components/InstrumentManagementSection";
+import { TagManagementSection } from "./components/TagManagementSection";
 import { TradeDetailView } from "./components/TradeDetailView";
 import { TradeLogView, TradeLogViewProps } from "./components/TradeLogView";
 import {
@@ -16,6 +17,7 @@ import {
   CalculationOutput,
   CreateAccountInput,
   CreateInstrumentInput,
+  CreateTagInput,
   CsvFormatConfig,
   CsvImportPreviewRequest,
   CsvInspectResult,
@@ -27,29 +29,40 @@ import {
   InstrumentRecord,
   IpcErrorPayload,
   JournalInfo,
+  RenameTagInput,
+  SetTradeNoteInput,
   StoredImportMapping,
   StoredTradeRisk,
+  TagRecord,
   Trade,
+  TradeAnnotations,
   TradeIdentity,
   TradeLogPage,
   TradeLogQuery,
   TradeRiskInput,
+  TradeTagMutationInput,
   UpdateAccountInput,
   UpdateInstrumentInput,
+  attachTradeTag,
   confirmCsvImport,
   createAccount,
   createInstrument,
+  createTag,
   deleteAccount,
   deleteImportMapping,
   deleteInstrument,
   deleteInvalidatedTradeRisk,
+  deleteTag,
+  deleteTradeNote,
   deleteTradeRisk,
+  detachTradeTag,
   fetchAppStatus,
   formatCents,
   formatIpcError,
   formatMonetaryAmount,
   formatRMultiple,
   getJournalInfo,
+  getTradeAnnotations,
   getTradeByIdentity,
   hasTauriRuntime,
   inspectCsvSource,
@@ -57,12 +70,15 @@ import {
   listImportBatches,
   listImportMappings,
   listInstruments,
+  listTags,
   listTradeRisks,
   previewCsvImport,
   queryTrades,
   recalculateTrades,
+  renameTag,
   saveImportMapping,
   setAccountArchived,
+  setTradeNote,
   setTradeRisk,
   tradeIdentitiesEqual,
   tradeIdentityFromTrade,
@@ -80,6 +96,8 @@ const INITIAL_TRADE_LOG_QUERY: TradeLogFilterState = {
   status: "",
   dateFrom: "",
   dateTo: "",
+  tagIds: [],
+  tagMatchMode: "all",
   sortBy: "openedAt",
   sortDirection: "desc",
   page: 1,
@@ -93,6 +111,9 @@ function toIpcTradeLogQuery(state: TradeLogFilterState): TradeLogQuery {
     status: state.status || null,
     dateFrom: state.dateFrom || null,
     dateTo: state.dateTo || null,
+    ...(state.tagIds.length > 0
+      ? { tagIds: state.tagIds, tagMatchMode: state.tagMatchMode }
+      : {}),
     sortBy: state.sortBy,
     sortDirection: state.sortDirection,
     page: state.page,
@@ -171,8 +192,15 @@ export default function App() {
   const [selectedTradeIdentity, setSelectedTradeIdentity] =
     useState<TradeIdentity | null>(null);
   const [selectedTrade, setSelectedTrade] = useState<Trade | null>(null);
+  const [selectedTradeAnnotations, setSelectedTradeAnnotations] =
+    useState<TradeAnnotations | null>(null);
   const [tradeDetailLoading, setTradeDetailLoading] = useState(false);
+  const [annotationsLoading, setAnnotationsLoading] = useState(false);
   const [savingRisk, setSavingRisk] = useState(false);
+  const [mutatingAnnotationCounts, setMutatingAnnotationCounts] = useState<
+    Record<string, number>
+  >({});
+  const [tags, setTags] = useState<TagRecord[]>([]);
   const [invalidatedTradeRisks, setInvalidatedTradeRisks] = useState<
     StoredTradeRisk[]
   >([]);
@@ -183,6 +211,7 @@ export default function App() {
   const tradeLogGenRef = useRef(0);
   const tradeDetailGenRef = useRef(0);
   const tradeLogLoadedRef = useRef(false);
+  const tagsLoadedRef = useRef(false);
   const invalidatedRisksLoadedRef = useRef(false);
   const tradeLogQueryRef = useRef<TradeLogFilterState>(INITIAL_TRADE_LOG_QUERY);
   const selectedTradeIdentityRef = useRef<TradeIdentity | null>(null);
@@ -236,6 +265,36 @@ export default function App() {
   tradeLogQueryRef.current = tradeLogQuery;
   selectedTradeIdentityRef.current = selectedTradeIdentity;
   calculationRef.current = calculation;
+
+  const selectedTradeIdentityKey = selectedTradeIdentity
+    ? tradeIdentityKey(selectedTradeIdentity)
+    : null;
+  const mutatingSelectedAnnotations =
+    selectedTradeIdentityKey !== null &&
+    (mutatingAnnotationCounts[selectedTradeIdentityKey] ?? 0) > 0;
+  const anyAnnotationMutating = Object.keys(mutatingAnnotationCounts).length > 0;
+
+  const beginAnnotationMutation = useCallback((identityKey: string) => {
+    setMutatingAnnotationCounts((prev) => ({
+      ...prev,
+      [identityKey]: (prev[identityKey] ?? 0) + 1,
+    }));
+  }, []);
+
+  const endAnnotationMutation = useCallback((identityKey: string) => {
+    setMutatingAnnotationCounts((prev) => {
+      const nextCount = (prev[identityKey] ?? 0) - 1;
+      if (nextCount <= 0) {
+        if (!(identityKey in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[identityKey];
+        return next;
+      }
+      return { ...prev, [identityKey]: nextCount };
+    });
+  }, []);
 
   const effectiveSelectedAccountId = accounts.some(
     (account) => account.accountId === selectedAccountId,
@@ -347,24 +406,36 @@ export default function App() {
         : null;
       if (currentKey !== targetKey) {
         setSelectedTrade(null);
+        setSelectedTradeAnnotations(null);
       }
       setSelectedTradeIdentity(expectedIdentity);
       selectedTradeIdentityRef.current = expectedIdentity;
       setTradeDetailLoading(true);
+      setAnnotationsLoading(true);
       if (!options?.silentInvalidation) {
         setError(null);
       }
 
       try {
-        const res = await getTradeByIdentity(expectedIdentity);
+        const [tradeRes, annotationsRes] = await Promise.all([
+          getTradeByIdentity(expectedIdentity),
+          getTradeAnnotations(expectedIdentity),
+        ]);
         if (tradeDetailGenRef.current !== requestGen) {
           return;
         }
-        const actualIdentity = tradeIdentityFromTrade(res.data);
-        if (!tradeIdentitiesEqual(actualIdentity, expectedIdentity)) {
+        const actualIdentity = tradeIdentityFromTrade(tradeRes.data);
+        if (
+          !tradeIdentitiesEqual(actualIdentity, expectedIdentity) ||
+          !tradeIdentitiesEqual(
+            annotationsRes.data.tradeIdentity,
+            expectedIdentity,
+          )
+        ) {
           setSelectedTradeIdentity(null);
           selectedTradeIdentityRef.current = null;
           setSelectedTrade(null);
+          setSelectedTradeAnnotations(null);
           if (!options?.silentInvalidation) {
             setError(
               `[TRADE_IDENTITY_MISMATCH] Trade opened by '${expectedIdentity.openingFillId}' changed materially; detail closed and unsaved draft discarded.`,
@@ -372,7 +443,8 @@ export default function App() {
           }
           return;
         }
-        setSelectedTrade(res.data);
+        setSelectedTrade(tradeRes.data);
+        setSelectedTradeAnnotations(annotationsRes.data);
       } catch (err) {
         if (tradeDetailGenRef.current !== requestGen) {
           return;
@@ -381,21 +453,31 @@ export default function App() {
           setSelectedTradeIdentity(null);
           selectedTradeIdentityRef.current = null;
           setSelectedTrade(null);
+          setSelectedTradeAnnotations(null);
           if (!options?.silentInvalidation) {
             setError(formatIpcError(err));
           }
           return;
         }
         setSelectedTrade(null);
+        setSelectedTradeAnnotations(null);
         setError(formatIpcError(err));
       } finally {
         if (tradeDetailGenRef.current === requestGen) {
           setTradeDetailLoading(false);
+          setAnnotationsLoading(false);
         }
       }
     },
     [],
   );
+
+  const refreshTags = useCallback(async () => {
+    const res = await listTags();
+    tagsLoadedRef.current = true;
+    setTags(res.data);
+    return res.data;
+  }, []);
 
   const refreshInvalidatedTradeRisks = useCallback(async () => {
     const res = await listTradeRisks(null);
@@ -448,12 +530,14 @@ export default function App() {
           instrumentsRes,
           mappingsRes,
           batchesRes,
+          tagsRes,
         ] = await Promise.all([
           getJournalInfo(),
           listAccounts(false),
           listInstruments(),
           listImportMappings(),
           listImportBatches(false),
+          listTags(),
         ]);
         if (cancelled) {
           return;
@@ -473,6 +557,8 @@ export default function App() {
           );
         }
         setImportBatches(batchesRes.data);
+        tagsLoadedRef.current = true;
+        setTags(tagsRes.data);
       } catch (err) {
         if (!cancelled) {
           setError(formatIpcError(err));
@@ -507,6 +593,9 @@ export default function App() {
       await loadTradeDetail(selectedTradeIdentityRef.current, {
         silentInvalidation: true,
       });
+    }
+    if (tagsLoadedRef.current) {
+      await refreshTags();
     }
     if (invalidatedRisksLoadedRef.current) {
       await refreshInvalidatedTradeRisks();
@@ -794,22 +883,317 @@ export default function App() {
     setSelectedTradeIdentity(null);
     selectedTradeIdentityRef.current = null;
     setSelectedTrade(null);
+    setSelectedTradeAnnotations(null);
     setTradeDetailLoading(false);
+    setAnnotationsLoading(false);
+  }
+
+  async function handleLoadTags() {
+    setLoading(true);
+    setError(null);
+    try {
+      await refreshTags();
+    } catch (err) {
+      setError(formatIpcError(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleCreateTag(input: CreateTagInput): Promise<boolean> {
+    setLoading(true);
+    setError(null);
+    try {
+      await createTag(input);
+      await refreshTags();
+      return true;
+    } catch (err) {
+      setError(formatIpcError(err));
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleRenameTag(input: RenameTagInput): Promise<boolean> {
+    setLoading(true);
+    setError(null);
+    try {
+      await renameTag(input);
+      await refreshTags();
+      if (tradeLogLoadedRef.current) {
+        await fetchTradeLog(tradeLogQueryRef.current);
+      }
+      if (selectedTradeIdentityRef.current) {
+        await loadTradeDetail(selectedTradeIdentityRef.current, {
+          silentInvalidation: true,
+        });
+      }
+      return true;
+    } catch (err) {
+      setError(formatIpcError(err));
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleDeleteTag(tagId: number) {
+    setLoading(true);
+    setError(null);
+    try {
+      await deleteTag(tagId);
+      await refreshTags();
+      let queryToFetch = tradeLogQueryRef.current;
+      if (queryToFetch.tagIds.includes(tagId)) {
+        queryToFetch = {
+          ...queryToFetch,
+          tagIds: queryToFetch.tagIds.filter((id) => id !== tagId),
+          page: 1,
+        };
+        setTradeLogQuery(queryToFetch);
+      }
+      if (tradeLogLoadedRef.current) {
+        await fetchTradeLog(queryToFetch);
+      }
+      if (selectedTradeIdentityRef.current) {
+        await loadTradeDetail(selectedTradeIdentityRef.current, {
+          silentInvalidation: true,
+        });
+      }
+    } catch (err) {
+      setError(formatIpcError(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function handleToggleTagFilterFromManagement(tagId: number) {
+    const current = tradeLogQueryRef.current;
+    const exists = current.tagIds.includes(tagId);
+    const nextTagIds = exists
+      ? current.tagIds.filter((id) => id !== tagId)
+      : [...current.tagIds, tagId];
+    handleTradeLogQueryChange({ tagIds: nextTagIds }, true);
+  }
+
+  async function handleAttachTag(input: TradeTagMutationInput) {
+    const targetIdentity = input.expectedIdentity;
+    const targetKey = tradeIdentityKey(targetIdentity);
+    const detailGenAtStart = tradeDetailGenRef.current;
+
+    if (
+      !tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity)
+    ) {
+      setError(
+        `[TRADE_IDENTITY_MISMATCH] Trade opened by '${targetIdentity.openingFillId}' is no longer selected; tag attach was rejected.`,
+      );
+      return;
+    }
+
+    beginAnnotationMutation(targetKey);
+    setError(null);
+    try {
+      const res = await attachTradeTag(input);
+      const isStillDisplayedTrade =
+        tradeDetailGenRef.current === detailGenAtStart &&
+        tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
+      if (
+        isStillDisplayedTrade &&
+        tradeIdentitiesEqual(res.data.tradeIdentity, targetIdentity)
+      ) {
+        setSelectedTradeAnnotations(res.data);
+      }
+      if (tagsLoadedRef.current) {
+        await refreshTags();
+      }
+      if (tradeLogLoadedRef.current) {
+        await fetchTradeLog(tradeLogQueryRef.current);
+      }
+    } catch (err) {
+      const isStillDisplayedTrade =
+        tradeDetailGenRef.current === detailGenAtStart &&
+        tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
+      if (isTradeIdentityInvalidError(err)) {
+        if (isStillDisplayedTrade) {
+          handleCloseTradeDetail();
+        }
+        await refreshOpenTradeViews();
+      }
+      setError(formatIpcError(err));
+    } finally {
+      endAnnotationMutation(targetKey);
+    }
+  }
+
+  async function handleDetachTag(input: TradeTagMutationInput) {
+    const targetIdentity = input.expectedIdentity;
+    const targetKey = tradeIdentityKey(targetIdentity);
+    const detailGenAtStart = tradeDetailGenRef.current;
+
+    if (
+      !tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity)
+    ) {
+      setError(
+        `[TRADE_IDENTITY_MISMATCH] Trade opened by '${targetIdentity.openingFillId}' is no longer selected; tag removal was rejected.`,
+      );
+      return;
+    }
+
+    beginAnnotationMutation(targetKey);
+    setError(null);
+    try {
+      const res = await detachTradeTag(input);
+      const isStillDisplayedTrade =
+        tradeDetailGenRef.current === detailGenAtStart &&
+        tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
+      if (
+        isStillDisplayedTrade &&
+        tradeIdentitiesEqual(res.data.tradeIdentity, targetIdentity)
+      ) {
+        setSelectedTradeAnnotations(res.data);
+      }
+      if (tagsLoadedRef.current) {
+        await refreshTags();
+      }
+      if (tradeLogLoadedRef.current) {
+        await fetchTradeLog(tradeLogQueryRef.current);
+      }
+    } catch (err) {
+      const isStillDisplayedTrade =
+        tradeDetailGenRef.current === detailGenAtStart &&
+        tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
+      if (isTradeIdentityInvalidError(err)) {
+        if (isStillDisplayedTrade) {
+          handleCloseTradeDetail();
+        }
+        await refreshOpenTradeViews();
+      }
+      setError(formatIpcError(err));
+    } finally {
+      endAnnotationMutation(targetKey);
+    }
+  }
+
+  async function handleSaveNote(input: SetTradeNoteInput) {
+    const targetIdentity = input.expectedIdentity;
+    const targetKey = tradeIdentityKey(targetIdentity);
+    const detailGenAtStart = tradeDetailGenRef.current;
+
+    if (
+      !tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity)
+    ) {
+      setError(
+        `[TRADE_IDENTITY_MISMATCH] Trade opened by '${targetIdentity.openingFillId}' is no longer selected; note save was rejected.`,
+      );
+      return;
+    }
+
+    beginAnnotationMutation(targetKey);
+    setError(null);
+    try {
+      const res = await setTradeNote(input);
+      const noteMatchesTarget =
+        res.data.accountId === targetIdentity.accountId &&
+        res.data.contract === targetIdentity.contract &&
+        res.data.openingFillId === targetIdentity.openingFillId;
+      const isStillDisplayedTrade =
+        tradeDetailGenRef.current === detailGenAtStart &&
+        tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
+      if (isStillDisplayedTrade && noteMatchesTarget) {
+        setSelectedTradeAnnotations((prev) => {
+          if (
+            prev !== null &&
+            !tradeIdentitiesEqual(prev.tradeIdentity, targetIdentity)
+          ) {
+            return prev;
+          }
+          return {
+            tradeIdentity: targetIdentity,
+            tags: prev?.tags ?? [],
+            note: res.data,
+          };
+        });
+      }
+      if (tradeLogLoadedRef.current) {
+        await fetchTradeLog(tradeLogQueryRef.current);
+      }
+    } catch (err) {
+      const isStillDisplayedTrade =
+        tradeDetailGenRef.current === detailGenAtStart &&
+        tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
+      if (isTradeIdentityInvalidError(err)) {
+        if (isStillDisplayedTrade) {
+          handleCloseTradeDetail();
+        }
+        await refreshOpenTradeViews();
+      }
+      setError(formatIpcError(err));
+    } finally {
+      endAnnotationMutation(targetKey);
+    }
+  }
+
+  async function handleDeleteNote(expectedIdentity: TradeIdentity) {
+    const targetIdentity = expectedIdentity;
+    const targetKey = tradeIdentityKey(targetIdentity);
+    const detailGenAtStart = tradeDetailGenRef.current;
+
+    if (
+      !tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity)
+    ) {
+      setError(
+        `[TRADE_IDENTITY_MISMATCH] Trade opened by '${targetIdentity.openingFillId}' is no longer selected; note deletion was rejected.`,
+      );
+      return;
+    }
+
+    beginAnnotationMutation(targetKey);
+    setError(null);
+    try {
+      await deleteTradeNote(targetIdentity);
+      const isStillDisplayedTrade =
+        tradeDetailGenRef.current === detailGenAtStart &&
+        tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
+      if (isStillDisplayedTrade) {
+        setSelectedTradeAnnotations((prev) =>
+          prev && tradeIdentitiesEqual(prev.tradeIdentity, targetIdentity)
+            ? { ...prev, note: null }
+            : prev,
+        );
+      }
+      if (tradeLogLoadedRef.current) {
+        await fetchTradeLog(tradeLogQueryRef.current);
+      }
+    } catch (err) {
+      const isStillDisplayedTrade =
+        tradeDetailGenRef.current === detailGenAtStart &&
+        tradeIdentitiesEqual(selectedTradeIdentityRef.current, targetIdentity);
+      if (isTradeIdentityInvalidError(err)) {
+        if (isStillDisplayedTrade) {
+          handleCloseTradeDetail();
+        }
+        await refreshOpenTradeViews();
+      }
+      setError(formatIpcError(err));
+    } finally {
+      endAnnotationMutation(targetKey);
+    }
   }
 
   async function handleSetTradeRisk(input: TradeRiskInput) {
+    const expectedIdentity = input.expectedIdentity;
+    const detailGenAtStart = tradeDetailGenRef.current;
     setSavingRisk(true);
     setError(null);
 
     try {
-      const expectedIdentity = input.expectedIdentity;
       if (
         !tradeIdentitiesEqual(
           selectedTradeIdentityRef.current,
           expectedIdentity,
         )
       ) {
-        handleCloseTradeDetail();
         setError(
           `[TRADE_IDENTITY_MISMATCH] Trade opened by '${expectedIdentity.openingFillId}' is no longer selected; risk change was rejected.`,
         );
@@ -818,7 +1202,11 @@ export default function App() {
       await setTradeRisk(input);
       await refreshVisibleCalculationViews();
     } catch (err) {
-      if (isTradeIdentityInvalidError(err)) {
+      if (
+        isTradeIdentityInvalidError(err) &&
+        tradeDetailGenRef.current === detailGenAtStart &&
+        tradeIdentitiesEqual(selectedTradeIdentityRef.current, expectedIdentity)
+      ) {
         handleCloseTradeDetail();
         await refreshVisibleCalculationViews();
       }
@@ -829,6 +1217,7 @@ export default function App() {
   }
 
   async function handleDeleteTradeRisk(expectedIdentity: TradeIdentity) {
+    const detailGenAtStart = tradeDetailGenRef.current;
     setSavingRisk(true);
     setError(null);
 
@@ -839,7 +1228,6 @@ export default function App() {
           expectedIdentity,
         )
       ) {
-        handleCloseTradeDetail();
         setError(
           `[TRADE_IDENTITY_MISMATCH] Trade opened by '${expectedIdentity.openingFillId}' is no longer selected; risk clear was rejected.`,
         );
@@ -848,7 +1236,11 @@ export default function App() {
       await deleteTradeRisk(expectedIdentity);
       await refreshVisibleCalculationViews();
     } catch (err) {
-      if (isTradeIdentityInvalidError(err)) {
+      if (
+        isTradeIdentityInvalidError(err) &&
+        tradeDetailGenRef.current === detailGenAtStart &&
+        tradeIdentitiesEqual(selectedTradeIdentityRef.current, expectedIdentity)
+      ) {
         handleCloseTradeDetail();
         await refreshVisibleCalculationViews();
       }
@@ -1380,6 +1772,7 @@ export default function App() {
 
           <nav className="section-nav" aria-label="Workspace sections">
             <a href="#trade-log">Trade Log</a>
+            <a href="#tags">Tags</a>
             <a href="#accounts">Accounts</a>
             <a href="#instruments">Instruments</a>
             <a href="#csv-import">CSV Import</a>
@@ -1484,6 +1877,7 @@ export default function App() {
         <TradeLogView
           accounts={accounts}
           instruments={instruments}
+          tags={tags}
           query={tradeLogQuery}
           pageData={tradeLogPage}
           queryError={tradeLogError}
@@ -1503,11 +1897,30 @@ export default function App() {
           }
           trade={selectedTrade}
           expectedIdentity={selectedTradeIdentity}
+          annotations={selectedTradeAnnotations}
+          annotationsLoading={annotationsLoading}
+          availableTags={tags}
           loading={tradeDetailLoading}
           savingRisk={savingRisk}
+          mutatingAnnotations={mutatingSelectedAnnotations}
           onClose={handleCloseTradeDetail}
           onSetTradeRisk={handleSetTradeRisk}
           onDeleteTradeRisk={handleDeleteTradeRisk}
+          onAttachTag={handleAttachTag}
+          onDetachTag={handleDetachTag}
+          onSaveNote={handleSaveNote}
+          onDeleteNote={handleDeleteNote}
+        />
+
+        <TagManagementSection
+          tags={tags}
+          activeFilterTagIds={tradeLogQuery.tagIds}
+          loading={loading || anyAnnotationMutating}
+          onLoadTags={() => void handleLoadTags()}
+          onCreateTag={handleCreateTag}
+          onRenameTag={handleRenameTag}
+          onDeleteTag={(tagId) => void handleDeleteTag(tagId)}
+          onToggleFilterTag={handleToggleTagFilterFromManagement}
         />
 
         <AccountManagementSection

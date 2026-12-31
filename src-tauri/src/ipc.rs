@@ -8,11 +8,12 @@ use filljournal_import::{
     MAX_CONFIGURABLE_CSV_BYTES,
 };
 use filljournal_storage::{
-    AccountRecord, CreateAccountInput, CreateInstrumentInput, ImportBatchRecord,
+    AccountRecord, CreateAccountInput, CreateInstrumentInput, CreateTagInput, ImportBatchRecord,
     ImportCommitResult, ImportConfirmationExpectation, InstrumentRecord, JournalInfo, JournalStore,
-    NewFillInput, SaveImportMappingInput, StorageError, StoredFill, StoredImportMapping,
-    StoredTradeRisk, TradeIdentity, TradeLogPage, TradeLogQuery, TradeRiskAnchor, TradeRiskInput,
-    UndoImportBatchResult, UpdateAccountInput, UpdateInstrumentInput,
+    NewFillInput, RenameTagInput, SaveImportMappingInput, SetTradeNoteInput, StorageError,
+    StoredFill, StoredImportMapping, StoredTradeRisk, TagRecord, TradeAnnotations, TradeIdentity,
+    TradeLogPage, TradeLogQuery, TradeNoteRecord, TradeRiskAnchor, TradeRiskInput,
+    TradeTagMutationInput, UndoImportBatchResult, UpdateAccountInput, UpdateInstrumentInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -536,6 +537,84 @@ pub fn handle_v1_undo_import_batch(
     batch_id: String,
 ) -> Result<IpcResponse<UndoImportBatchResult>, IpcError> {
     state.with_store(|store| store.undo_import_batch(&batch_id))
+}
+
+pub fn handle_v1_list_tags(state: &JournalState) -> Result<IpcResponse<Vec<TagRecord>>, IpcError> {
+    state.with_store_readonly(|store| store.list_tags())
+}
+
+pub fn handle_v1_create_tag(
+    state: &JournalState,
+    input: CreateTagInput,
+) -> Result<IpcResponse<TagRecord>, IpcError> {
+    state.with_store(|store| store.create_tag(&input))
+}
+
+pub fn handle_v1_rename_tag(
+    state: &JournalState,
+    input: RenameTagInput,
+) -> Result<IpcResponse<TagRecord>, IpcError> {
+    state.with_store(|store| store.rename_tag(&input))
+}
+
+pub fn handle_v1_delete_tag(
+    state: &JournalState,
+    tag_id: i64,
+) -> Result<IpcResponse<DeleteResult>, IpcError> {
+    state.with_store(|store| {
+        let deleted = store.delete_tag(tag_id)?;
+        Ok(DeleteResult { deleted })
+    })
+}
+
+pub fn handle_v1_get_trade_annotations(
+    state: &JournalState,
+    expected_identity: TradeIdentity,
+) -> Result<IpcResponse<TradeAnnotations>, IpcError> {
+    state.with_store_readonly(|store| {
+        store
+            .get_trade_annotations(&expected_identity)?
+            .ok_or_else(|| StorageError::TradeNotFound {
+                trade_id: format!(
+                    "{}:{}:{}",
+                    expected_identity.account_id,
+                    expected_identity.contract,
+                    expected_identity.opening_fill_id
+                ),
+                account_id: expected_identity.account_id,
+            })
+    })
+}
+
+pub fn handle_v1_attach_trade_tag(
+    state: &JournalState,
+    input: TradeTagMutationInput,
+) -> Result<IpcResponse<TradeAnnotations>, IpcError> {
+    state.with_store(|store| store.attach_trade_tag(&input))
+}
+
+pub fn handle_v1_detach_trade_tag(
+    state: &JournalState,
+    input: TradeTagMutationInput,
+) -> Result<IpcResponse<TradeAnnotations>, IpcError> {
+    state.with_store(|store| store.detach_trade_tag(&input))
+}
+
+pub fn handle_v1_set_trade_note(
+    state: &JournalState,
+    input: SetTradeNoteInput,
+) -> Result<IpcResponse<TradeNoteRecord>, IpcError> {
+    state.with_store(|store| store.set_trade_note(&input))
+}
+
+pub fn handle_v1_delete_trade_note(
+    state: &JournalState,
+    expected_identity: TradeIdentity,
+) -> Result<IpcResponse<DeleteResult>, IpcError> {
+    state.with_store(|store| {
+        let deleted = store.delete_trade_note(&expected_identity)?;
+        Ok(DeleteResult { deleted })
+    })
 }
 
 fn decode_base64_bounded(input: &str, max_bytes: u64) -> Result<Vec<u8>, IpcError> {

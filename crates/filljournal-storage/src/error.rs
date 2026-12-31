@@ -101,6 +101,15 @@ pub enum StorageError {
     TradeRiskNotFound {
         trade_id: String,
     },
+    DuplicateTag {
+        name: String,
+    },
+    TagNotFound {
+        tag_id: i64,
+    },
+    TradeNoteNotFound {
+        trade_id: String,
+    },
     ImportMappingNotFound {
         mapping_id: String,
     },
@@ -179,6 +188,9 @@ impl StorageError {
             Self::TradeIdentityMismatch { .. } => "TRADE_IDENTITY_MISMATCH",
             Self::TradeAccountMismatch { .. } => "TRADE_ACCOUNT_MISMATCH",
             Self::TradeRiskNotFound { .. } => "TRADE_RISK_NOT_FOUND",
+            Self::DuplicateTag { .. } => "DUPLICATE_TAG",
+            Self::TagNotFound { .. } => "TAG_NOT_FOUND",
+            Self::TradeNoteNotFound { .. } => "TRADE_NOTE_NOT_FOUND",
             Self::ImportMappingNotFound { .. } => "IMPORT_MAPPING_NOT_FOUND",
             Self::BuiltinImportMappingImmutable { .. } => "BUILTIN_IMPORT_MAPPING_IMMUTABLE",
             Self::DatabaseStateChanged { .. } => "DATABASE_STATE_CHANGED",
@@ -328,6 +340,15 @@ impl fmt::Display for StorageError {
             ),
             Self::TradeRiskNotFound { trade_id } => {
                 write!(f, "trade risk for trade '{trade_id}' was not found")
+            }
+            Self::DuplicateTag { name } => {
+                write!(f, "tag '{name}' already exists")
+            }
+            Self::TagNotFound { tag_id } => {
+                write!(f, "tag {tag_id} was not found")
+            }
+            Self::TradeNoteNotFound { trade_id } => {
+                write!(f, "trade note for trade '{trade_id}' was not found")
             }
             Self::ImportMappingNotFound { mapping_id } => {
                 write!(f, "import mapping '{mapping_id}' was not found")

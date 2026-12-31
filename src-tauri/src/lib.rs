@@ -7,11 +7,12 @@ use filljournal_calc::{
 };
 use filljournal_import::{CsvInspectResult, ImportPreviewResult};
 use filljournal_storage::{
-    AccountRecord, CreateAccountInput, CreateInstrumentInput, ImportBatchRecord,
-    ImportCommitResult, InstrumentRecord, JournalInfo, NewFillInput, SaveImportMappingInput,
-    StoredFill, StoredImportMapping, StoredTradeRisk, TradeIdentity, TradeLogPage, TradeLogQuery,
-    TradeRiskAnchor, TradeRiskInput, UndoImportBatchResult, UpdateAccountInput,
-    UpdateInstrumentInput, CURRENT_SCHEMA_VERSION,
+    AccountRecord, CreateAccountInput, CreateInstrumentInput, CreateTagInput, ImportBatchRecord,
+    ImportCommitResult, InstrumentRecord, JournalInfo, NewFillInput, RenameTagInput,
+    SaveImportMappingInput, SetTradeNoteInput, StoredFill, StoredImportMapping, StoredTradeRisk,
+    TagRecord, TradeAnnotations, TradeIdentity, TradeLogPage, TradeLogQuery, TradeNoteRecord,
+    TradeRiskAnchor, TradeRiskInput, TradeTagMutationInput, UndoImportBatchResult,
+    UpdateAccountInput, UpdateInstrumentInput, CURRENT_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
@@ -333,6 +334,75 @@ fn v1_undo_import_batch(
     ipc::handle_v1_undo_import_batch(&state, batch_id)
 }
 
+#[tauri::command]
+fn v1_list_tags(state: State<'_, JournalState>) -> Result<IpcResponse<Vec<TagRecord>>, IpcError> {
+    ipc::handle_v1_list_tags(&state)
+}
+
+#[tauri::command]
+fn v1_create_tag(
+    state: State<'_, JournalState>,
+    input: CreateTagInput,
+) -> Result<IpcResponse<TagRecord>, IpcError> {
+    ipc::handle_v1_create_tag(&state, input)
+}
+
+#[tauri::command]
+fn v1_rename_tag(
+    state: State<'_, JournalState>,
+    input: RenameTagInput,
+) -> Result<IpcResponse<TagRecord>, IpcError> {
+    ipc::handle_v1_rename_tag(&state, input)
+}
+
+#[tauri::command]
+fn v1_delete_tag(
+    state: State<'_, JournalState>,
+    tag_id: i64,
+) -> Result<IpcResponse<DeleteResult>, IpcError> {
+    ipc::handle_v1_delete_tag(&state, tag_id)
+}
+
+#[tauri::command]
+fn v1_get_trade_annotations(
+    state: State<'_, JournalState>,
+    expected_identity: TradeIdentity,
+) -> Result<IpcResponse<TradeAnnotations>, IpcError> {
+    ipc::handle_v1_get_trade_annotations(&state, expected_identity)
+}
+
+#[tauri::command]
+fn v1_attach_trade_tag(
+    state: State<'_, JournalState>,
+    input: TradeTagMutationInput,
+) -> Result<IpcResponse<TradeAnnotations>, IpcError> {
+    ipc::handle_v1_attach_trade_tag(&state, input)
+}
+
+#[tauri::command]
+fn v1_detach_trade_tag(
+    state: State<'_, JournalState>,
+    input: TradeTagMutationInput,
+) -> Result<IpcResponse<TradeAnnotations>, IpcError> {
+    ipc::handle_v1_detach_trade_tag(&state, input)
+}
+
+#[tauri::command]
+fn v1_set_trade_note(
+    state: State<'_, JournalState>,
+    input: SetTradeNoteInput,
+) -> Result<IpcResponse<TradeNoteRecord>, IpcError> {
+    ipc::handle_v1_set_trade_note(&state, input)
+}
+
+#[tauri::command]
+fn v1_delete_trade_note(
+    state: State<'_, JournalState>,
+    expected_identity: TradeIdentity,
+) -> Result<IpcResponse<DeleteResult>, IpcError> {
+    ipc::handle_v1_delete_trade_note(&state, expected_identity)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -386,6 +456,15 @@ pub fn run() {
             v1_confirm_csv_import,
             v1_list_import_batches,
             v1_undo_import_batch,
+            v1_list_tags,
+            v1_create_tag,
+            v1_rename_tag,
+            v1_delete_tag,
+            v1_get_trade_annotations,
+            v1_attach_trade_tag,
+            v1_detach_trade_tag,
+            v1_set_trade_note,
+            v1_delete_trade_note,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FillJournal desktop application");
@@ -2776,6 +2855,296 @@ mod tests {
             .expect("info after undo")
             .data;
         assert_eq!(info_after_undo, info_before_import);
+    }
+
+    #[test]
+    fn tauri_security_config_enforces_strict_csp() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("parse tauri.conf");
+        let csp = conf["app"]["security"]["csp"]
+            .as_str()
+            .expect("app.security.csp must be a non-empty string");
+
+        let mut directives: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for raw_directive in csp.split(';') {
+            let trimmed = raw_directive.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let name = parts.next().expect("directive name");
+            let values: Vec<&str> = parts.collect();
+            assert!(
+                !values.is_empty(),
+                "CSP directive '{name}' must specify at least one source"
+            );
+            assert!(
+                directives.insert(name, values).is_none(),
+                "CSP directive '{name}' must not be duplicated"
+            );
+        }
+
+        assert_eq!(directives.get("default-src"), Some(&vec!["'none'"]));
+        assert_eq!(directives.get("script-src"), Some(&vec!["'self'"]));
+        assert_eq!(directives.get("style-src"), Some(&vec!["'self'"]));
+        assert_eq!(directives.get("img-src"), Some(&vec!["'self'"]));
+        assert_eq!(directives.get("font-src"), Some(&vec!["'self'"]));
+        assert_eq!(directives.get("object-src"), Some(&vec!["'none'"]));
+        assert_eq!(directives.get("base-uri"), Some(&vec!["'none'"]));
+        assert_eq!(directives.get("form-action"), Some(&vec!["'none'"]));
+        assert_eq!(directives.get("frame-src"), Some(&vec!["'none'"]));
+        assert_eq!(directives.get("frame-ancestors"), Some(&vec!["'none'"]));
+        assert_eq!(directives.get("child-src"), Some(&vec!["'none'"]));
+        assert_eq!(directives.get("worker-src"), Some(&vec!["'none'"]));
+        assert_eq!(directives.get("media-src"), Some(&vec!["'none'"]));
+        assert_eq!(directives.get("manifest-src"), Some(&vec!["'self'"]));
+        assert_eq!(
+            directives.get("connect-src"),
+            Some(&vec!["'self'", "ipc:", "http://ipc.localhost"])
+        );
+
+        let lowered = csp.to_ascii_lowercase();
+        for forbidden in [
+            "unsafe-inline",
+            "unsafe-eval",
+            "*",
+            "data:",
+            "blob:",
+            "https:",
+        ] {
+            assert!(
+                !lowered.contains(forbidden),
+                "strict CSP must not contain '{forbidden}': {csp}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_ipc_tags_and_notes_survive_recalculation_undo_and_instrument_change() {
+        let temp = temp_state();
+        let state = &temp.state;
+
+        ipc::handle_v1_create_account(
+            state,
+            CreateAccountInput {
+                account_id: "DEMO-A".to_string(),
+                display_name: "Demo Primary".to_string(),
+                account_kind: AccountKind::Demo,
+                base_currency: "USD".to_string(),
+                broker: Some("Synthetic Broker".to_string()),
+                notes: None,
+            },
+        )
+        .expect("create DEMO-A");
+        ipc::handle_v1_create_instrument(
+            state,
+            CreateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: Some("SYN-IDX".to_string()),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("create SYN-IDX");
+
+        let csv_b1 = concat!(
+            "fill_id,timestamp,account_id,contract,side,quantity,price,commission,fee\n",
+            "B1-1,2026-01-05T14:00:00Z,DEMO-A,SYN-IDX,buy,1,4200,1.00,0.50\n",
+            "B1-2,2026-01-05T14:05:00Z,DEMO-A,SYN-IDX,sell,1,4204,1.00,0.50\n",
+        );
+        let p1 = ipc::handle_v1_preview_csv_import(
+            state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "b1.csv".to_string(),
+                    content: csv_b1.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: Default::default(),
+            },
+        )
+        .expect("preview b1")
+        .data;
+        let c1 = ipc::handle_v1_confirm_csv_import(
+            state,
+            CsvImportConfirmRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "b1.csv".to_string(),
+                    content: csv_b1.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: Default::default(),
+                expectation: filljournal_storage::ImportConfirmationExpectation::from_preview(&p1)
+                    .expect("exp b1"),
+            },
+        )
+        .expect("confirm b1")
+        .data;
+        let batch1_id = c1.batch.expect("batch1").batch_id;
+
+        let csv_b2 = concat!(
+            "fill_id,timestamp,account_id,contract,side,quantity,price,commission,fee\n",
+            "B2-1,2026-01-05T15:00:00Z,DEMO-A,SYN-IDX,buy,1,4210,1.00,0.50\n",
+            "B2-2,2026-01-05T15:05:00Z,DEMO-A,SYN-IDX,sell,1,4216,1.00,0.50\n",
+        );
+        let p2 = ipc::handle_v1_preview_csv_import(
+            state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "b2.csv".to_string(),
+                    content: csv_b2.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: Default::default(),
+            },
+        )
+        .expect("preview b2")
+        .data;
+        ipc::handle_v1_confirm_csv_import(
+            state,
+            CsvImportConfirmRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "b2.csv".to_string(),
+                    content: csv_b2.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: Default::default(),
+                expectation: filljournal_storage::ImportConfirmationExpectation::from_preview(&p2)
+                    .expect("exp b2"),
+            },
+        )
+        .expect("confirm b2");
+
+        let page_before = ipc::handle_v1_query_trades(state, None)
+            .expect("query before")
+            .data;
+        assert_eq!(page_before.total_items, 2);
+        let t2_entry = page_before
+            .items
+            .iter()
+            .find(|item| item.opening_fill_id == "B2-1")
+            .expect("B2-1 trade");
+        assert_eq!(t2_entry.trade_id, "DEMO-A:SYN-IDX:2");
+        let t2_id = t2_entry.trade_identity.clone();
+
+        // Create, duplicate-check, attach, rename tag, and save note over v1 IPC.
+        let tag = ipc::handle_v1_create_tag(
+            state,
+            CreateTagInput {
+                name: "breakout".to_string(),
+            },
+        )
+        .expect("create tag");
+        assert_eq!(tag.schema_version, CURRENT_SCHEMA_VERSION);
+        let dup_err = ipc::handle_v1_create_tag(
+            state,
+            CreateTagInput {
+                name: "BREAKOUT".to_string(),
+            },
+        )
+        .expect_err("duplicate tag rejected");
+        assert_eq!(dup_err.code, "DUPLICATE_TAG");
+
+        ipc::handle_v1_attach_trade_tag(
+            state,
+            TradeTagMutationInput {
+                expected_identity: t2_id.clone(),
+                tag_id: tag.data.tag_id,
+            },
+        )
+        .expect("attach tag");
+
+        let renamed = ipc::handle_v1_rename_tag(
+            state,
+            RenameTagInput {
+                tag_id: tag.data.tag_id,
+                name: "Momentum Breakout".to_string(),
+            },
+        )
+        .expect("rename tag")
+        .data;
+        assert_eq!(renamed.name, "Momentum Breakout");
+        assert_eq!(renamed.trade_count, 1);
+
+        let note_body = "<script>alert('xss')</script> Safe synthetic review";
+        let saved_note = ipc::handle_v1_set_trade_note(
+            state,
+            SetTradeNoteInput {
+                expected_identity: t2_id.clone(),
+                body: note_body.to_string(),
+            },
+        )
+        .expect("set note")
+        .data;
+        assert_eq!(saved_note.body, note_body);
+
+        // Filter trades by tag over v1 IPC.
+        let filtered = ipc::handle_v1_query_trades(
+            state,
+            Some(TradeLogQuery {
+                tag_ids: vec![tag.data.tag_id],
+                ..Default::default()
+            }),
+        )
+        .expect("query by tag")
+        .data;
+        assert_eq!(filtered.total_items, 1);
+        assert_eq!(filtered.items[0].opening_fill_id, "B2-1");
+        assert!(filtered.items[0].has_note);
+        assert_eq!(filtered.items[0].tags[0].name, "Momentum Breakout");
+
+        // Undo Batch 1 (renumbering B2-1 from #2 -> #1) and update instrument multiplier (5 -> 10).
+        ipc::handle_v1_undo_import_batch(state, batch1_id).expect("undo batch 1");
+        ipc::handle_v1_update_instrument(
+            state,
+            UpdateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: "SYN-IDX".to_string(),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "10".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("update multiplier");
+
+        let annotations = ipc::handle_v1_get_trade_annotations(state, t2_id.clone())
+            .expect("annotations survive undo + instrument change")
+            .data;
+        assert_eq!(annotations.tags.len(), 1);
+        assert_eq!(annotations.tags[0].name, "Momentum Breakout");
+        assert_eq!(annotations.note.expect("note survived").body, note_body);
+
+        // Clean up note and tag via v1 IPC.
+        assert!(
+            ipc::handle_v1_delete_trade_note(state, t2_id.clone())
+                .expect("delete note")
+                .data
+                .deleted
+        );
+        assert!(
+            ipc::handle_v1_delete_tag(state, tag.data.tag_id)
+                .expect("delete tag")
+                .data
+                .deleted
+        );
+        assert!(ipc::handle_v1_list_tags(state)
+            .expect("list empty tags")
+            .data
+            .is_empty());
     }
 
     #[test]

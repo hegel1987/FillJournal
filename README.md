@@ -39,6 +39,9 @@ FillJournal is an early local-first desktop trading journal:
 # Install frontend dependencies
 npm ci
 
+# Run frontend lint checks (forbidding raw HTML sinks)
+npm run lint
+
 # Run frontend unit tests
 npm test
 
@@ -78,7 +81,7 @@ cargo tree -p filljournal-calc
 The `filljournal-storage` workspace crate provides local SQLite persistence for accounts, instruments, execution fills, trade initial risks, and recalculated trades/positions:
 
 - **Dedicated OS app-data database:** On first launch, the Tauri desktop app initializes an empty `filljournal.sqlite3` database strictly inside the operating system's application data directory (`app.path().app_data_dir()`). FillJournal never opens, reads, or writes external or unrelated databases.
-- **WAL, foreign keys, & `STRICT` schema:** Every connection enables and verifies `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, and `PRAGMA synchronous = FULL` over `STRICT` tables (`schema_migrations`, `accounts`, `instruments`, `fills`, `trade_risks`, `trades`, `trade_legs`, `positions`, `import_mappings`, `import_batches`, `import_batch_accounts`).
+- **WAL, foreign keys, & `STRICT` schema:** Every connection enables and verifies `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, and `PRAGMA synchronous = FULL` over `STRICT` tables (`schema_migrations`, `accounts`, `instruments`, `fills`, `trade_risks`, `trades`, `trade_legs`, `positions`, `import_mappings`, `import_batches`, `import_batch_accounts`, `tags`, `trade_tags`, `trade_notes`).
 - **Exact `TEXT` decimal storage:** Every quantity, price, multiplier, tick size, commission, fee, P&L, initial risk, and R-multiple is stored as an exact base-10 string in a `TEXT` column—never `REAL`. Missing commissions and fees remain SQL `NULL` and propagate as `MonetaryAmount::Unknown`.
 - **Safe, idempotent, versioned migrations:** Forward-only migrations run atomically inside `BEGIN IMMEDIATE` transactions with SHA-256 checksums and `PRAGMA user_version` tracking. Failed migrations roll back completely without corrupting the database. Existing files are inspected strictly in `SQLITE_OPEN_READ_ONLY` mode before opening read-write so databases with a newer schema version or unrelated SQLite files are never modified or overwritten.
 - **Account separation & calculation delegation:** Accounts remain strictly separated (`accounts`, per-account recalculation, and `UNIQUE (account_id, contract, fill_id)`). All trade, position, P&L, cost allocation, R-multiple, and summary recalculations delegate exclusively to `filljournal-calc` with no parallel calculation in the UI.
@@ -125,6 +128,15 @@ The guided CSV Import workflow (`src/components/CsvImportSection.tsx`, `src/comp
 - **Target account & visual column mapping builder:** Lets the user select a target fallback account (and optional default contract), visually map execution or completed-trade columns (including separate date/time columns, headerless index columns, delimiters, decimal/thousands separators, timestamp formats, and timezone policies) synced two-way with declarative JSON, and save/delete reusable mappings in SQLite (`v1_save_import_mapping`, `v1_delete_import_mapping`).
 - **Read-only preview with errors, duplicates, & timezone/DST prompts:** Displays Rust-computed row/execution counters, warnings, missing account/instrument prerequisites, interactive timezone and DST prompts, per-account impact cards, filterable invalid rows (with exact physical line numbers) and preview executions (highlighting `New`, `Duplicate (in database)`, `Duplicate (line N)`, and `Unknown` missing fees/commissions), and in-memory `filljournal-calc` post-import simulation without touching SQLite.
 - **Explicit confirmation, discard, & import history with undo:** Unconfirmed or discarded previews never write to SQLite. Confirming atomically commits via `v1_confirm_csv_import` with preview SHA-256 fingerprints and refreshes the Trade Log immediately; Import History (`v1_list_import_batches`) displays committed and undone batches with per-account execution counts and one-click batch undo (`v1_undo_import_batch`) that restores previous trades and recalculates via `filljournal-calc`.
+
+## Tags, Trade Notes, & XSS Hardening
+
+Phase 12 adds reusable tags and trade notes bound to each trade's stable opening-fill identity (schema v4) together with strict XSS defenses:
+
+- **Tag lifecycle & filtering (`v1_list_tags`, `v1_create_tag`, `v1_rename_tag`, `v1_delete_tag`, `v1_attach_trade_tag`, `v1_detach_trade_tag`):** Supports creating, renaming (case-insensitively unique), and deleting reusable tags with active trade usage counts, attaching/detaching tags on trades verified by canonical `TradeIdentity`, and filtering the paginated Trade Log by one or multiple tags (`all` or `any` matching) strictly in Rust read-only snapshots.
+- **Trade notes (`v1_get_trade_annotations`, `v1_set_trade_note`, `v1_delete_trade_note`):** Stores notes in SQLite `STRICT` tables anchored to `(account_id, contract, opening_fill_id)` (referencing `fills` with `ON DELETE CASCADE`, never mutable positional `trades.trade_id`). Tags and notes survive full recalculation, batch undo renumbering, and instrument updates (`multiplier`, `root_symbol`, and `currency`) without leaking across accounts or deleted trades.
+- **Safe note rendering:** Trade notes render as React-escaped plain text by default, with an optional pure-React Safe Markdown view (`src/safeMarkdown.tsx`) that never parses raw HTML, never emits `<img>`/`<script>`/`<svg>`/`<iframe>`, and restricts links strictly to `http://` and `https://` URLs.
+- **Strict CSP & raw-HTML lint enforcement:** `src-tauri/tauri.conf.json` enforces a strict Content Security Policy (`default-src 'none'; script-src 'self'; style-src 'self'; ...` with zero `'unsafe-inline'` or `'unsafe-eval'`), and `eslint.config.js` (`npm run lint`) forbids `innerHTML`, `outerHTML`, `dangerouslySetInnerHTML`, `insertAdjacentHTML`, `setHTMLUnsafe`, and `document.write`/`document.writeln`.
 
 ## Synthetic Demo Data
 

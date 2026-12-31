@@ -1,26 +1,42 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
 import {
+  SetTradeNoteInput,
+  TagRecord,
   Trade,
+  TradeAnnotations,
   TradeIdentity,
   TradeRiskInput,
+  TradeTagMutationInput,
   decimalSign,
   formatLegRole,
   formatMonetaryAmount,
   formatOptionalDecimal,
   formatOptionalMonetaryAmount,
   formatRMultiple,
+  tradeIdentitiesEqual,
   tradeIdentityFromTrade,
   tradeIdentityKey,
 } from "../ipc";
+import { SafeMarkdown } from "../safeMarkdown";
+
+type NoteDisplayMode = "plain" | "markdown";
 
 export interface TradeDetailViewProps {
   trade: Trade | null;
   expectedIdentity: TradeIdentity | null;
+  annotations: TradeAnnotations | null;
+  annotationsLoading: boolean;
+  availableTags: TagRecord[];
   loading: boolean;
   savingRisk: boolean;
+  mutatingAnnotations: boolean;
   onClose: () => void;
   onSetTradeRisk: (input: TradeRiskInput) => Promise<void>;
   onDeleteTradeRisk: (expectedIdentity: TradeIdentity) => Promise<void>;
+  onAttachTag: (input: TradeTagMutationInput) => Promise<void>;
+  onDetachTag: (input: TradeTagMutationInput) => Promise<void>;
+  onSaveNote: (input: SetTradeNoteInput) => Promise<void>;
+  onDeleteNote: (expectedIdentity: TradeIdentity) => Promise<void>;
 }
 
 function toneForDecimal(value: string): string {
@@ -37,13 +53,59 @@ function toneForDecimal(value: string): string {
 export function TradeDetailView({
   trade,
   expectedIdentity,
+  annotations,
+  annotationsLoading,
+  availableTags,
   loading,
   savingRisk,
+  mutatingAnnotations,
   onClose,
   onSetTradeRisk,
   onDeleteTradeRisk,
+  onAttachTag,
+  onDetachTag,
+  onSaveNote,
+  onDeleteNote,
 }: TradeDetailViewProps) {
-  const tradeIdentity = trade ? tradeIdentityFromTrade(trade) : null;
+  const rawTradeIdentity = trade ? tradeIdentityFromTrade(trade) : null;
+  const rawAccountId = rawTradeIdentity?.accountId ?? null;
+  const rawContract = rawTradeIdentity?.contract ?? null;
+  const rawOpeningFillId = rawTradeIdentity?.openingFillId ?? null;
+  const rawOpeningSide = rawTradeIdentity?.openingSide ?? null;
+  const rawOpeningRole = rawTradeIdentity?.openingRole ?? null;
+  const rawOpeningQuantity = rawTradeIdentity?.openingQuantity ?? null;
+  const rawCurrency = rawTradeIdentity?.currency ?? null;
+
+  const tradeIdentity = useMemo<TradeIdentity | null>(() => {
+    if (
+      rawAccountId === null ||
+      rawContract === null ||
+      rawOpeningFillId === null ||
+      rawOpeningSide === null ||
+      rawOpeningRole === null ||
+      rawOpeningQuantity === null ||
+      rawCurrency === null
+    ) {
+      return null;
+    }
+    return {
+      accountId: rawAccountId,
+      contract: rawContract,
+      openingFillId: rawOpeningFillId,
+      openingSide: rawOpeningSide,
+      openingRole: rawOpeningRole,
+      openingQuantity: rawOpeningQuantity,
+      currency: rawCurrency,
+    };
+  }, [
+    rawAccountId,
+    rawContract,
+    rawOpeningFillId,
+    rawOpeningSide,
+    rawOpeningRole,
+    rawOpeningQuantity,
+    rawCurrency,
+  ]);
   const activeIdentityKey = tradeIdentity
     ? tradeIdentityKey(tradeIdentity)
     : null;
@@ -55,6 +117,23 @@ export function TradeDetailView({
     expectedIdentityKey !== null &&
     activeIdentityKey === expectedIdentityKey;
 
+  const annotationsIdentityKey = annotations
+    ? tradeIdentityKey(annotations.tradeIdentity)
+    : null;
+  const annotationsMatchActiveTrade =
+    identityMatches &&
+    annotationsIdentityKey !== null &&
+    annotationsIdentityKey === activeIdentityKey;
+  const matchedAnnotations = annotationsMatchActiveTrade ? annotations : null;
+  const matchedNote =
+    matchedAnnotations?.note &&
+    tradeIdentity &&
+    matchedAnnotations.note.accountId === tradeIdentity.accountId &&
+    matchedAnnotations.note.contract === tradeIdentity.contract &&
+    matchedAnnotations.note.openingFillId === tradeIdentity.openingFillId
+      ? matchedAnnotations.note
+      : null;
+
   const [riskDraftState, setRiskDraftState] = useState<{
     identityKey: string | null;
     value: string;
@@ -63,12 +142,50 @@ export function TradeDetailView({
     value: trade?.initialRisk ?? "",
   });
 
+  const savedNoteBody = matchedNote?.body ?? "";
+  const savedNoteUpdatedAt = matchedNote?.updatedAtUtc ?? null;
+  const [noteDraftState, setNoteDraftState] = useState<{
+    identityKey: string | null;
+    identity: TradeIdentity | null;
+    value: string;
+  }>({
+    identityKey: annotationsMatchActiveTrade ? activeIdentityKey : null,
+    identity: annotationsMatchActiveTrade ? tradeIdentity : null,
+    value: savedNoteBody,
+  });
+  const [noteDisplayMode, setNoteDisplayMode] =
+    useState<NoteDisplayMode>("plain");
+  const [selectedTagIdToAttach, setSelectedTagIdToAttach] =
+    useState<string>("");
+
   useEffect(() => {
     setRiskDraftState({
       identityKey: activeIdentityKey,
       value: trade?.initialRisk ?? "",
     });
   }, [activeIdentityKey, trade?.initialRisk]);
+
+  useEffect(() => {
+    if (!annotationsMatchActiveTrade || !tradeIdentity) {
+      setNoteDraftState({
+        identityKey: null,
+        identity: null,
+        value: "",
+      });
+      return;
+    }
+    setNoteDraftState({
+      identityKey: activeIdentityKey,
+      identity: tradeIdentity,
+      value: savedNoteBody,
+    });
+  }, [
+    activeIdentityKey,
+    annotationsMatchActiveTrade,
+    savedNoteBody,
+    savedNoteUpdatedAt,
+    tradeIdentity,
+  ]);
 
   if (!trade && !loading) {
     return null;
@@ -79,6 +196,24 @@ export function TradeDetailView({
     riskDraftState.identityKey === activeIdentityKey
       ? riskDraftState.value
       : (trade?.initialRisk ?? "");
+  const noteDraft =
+    annotationsMatchActiveTrade &&
+    noteDraftState.identityKey === activeIdentityKey
+      ? noteDraftState.value
+      : savedNoteBody;
+
+  const attachedTags = matchedAnnotations?.tags ?? [];
+  const attachedTagIds = new Set(attachedTags.map((tag) => tag.tagId));
+  const attachableTags = availableTags.filter(
+    (tag) => !attachedTagIds.has(tag.tagId),
+  );
+  const effectiveTagIdToAttach = attachableTags.some(
+    (tag) => String(tag.tagId) === selectedTagIdToAttach,
+  )
+    ? selectedTagIdToAttach
+    : attachableTags.length > 0
+      ? String(attachableTags[0].tagId)
+      : "";
 
   async function handleSaveRisk(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -102,6 +237,74 @@ export function TradeDetailView({
       return;
     }
     await onDeleteTradeRisk(tradeIdentity);
+  }
+
+  async function handleAttachTag(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (
+      !trade ||
+      !tradeIdentity ||
+      !identityMatches ||
+      !annotationsMatchActiveTrade ||
+      !effectiveTagIdToAttach
+    ) {
+      return;
+    }
+    const tagId = Number(effectiveTagIdToAttach);
+    if (!Number.isSafeInteger(tagId) || tagId <= 0) {
+      return;
+    }
+    await onAttachTag({
+      expectedIdentity: tradeIdentity,
+      tagId,
+    });
+  }
+
+  async function handleDetachTag(tagId: number) {
+    if (
+      !trade ||
+      !tradeIdentity ||
+      !identityMatches ||
+      !annotationsMatchActiveTrade
+    ) {
+      return;
+    }
+    await onDetachTag({
+      expectedIdentity: tradeIdentity,
+      tagId,
+    });
+  }
+
+  async function handleSaveNote(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (
+      !trade ||
+      !tradeIdentity ||
+      !identityMatches ||
+      !annotationsMatchActiveTrade ||
+      noteDraftState.identityKey !== activeIdentityKey ||
+      !noteDraftState.identity ||
+      !tradeIdentitiesEqual(noteDraftState.identity, tradeIdentity) ||
+      !noteDraftState.value.trim()
+    ) {
+      return;
+    }
+    await onSaveNote({
+      expectedIdentity: noteDraftState.identity,
+      body: noteDraftState.value,
+    });
+  }
+
+  async function handleClearNote() {
+    if (
+      !trade ||
+      !tradeIdentity ||
+      !identityMatches ||
+      !annotationsMatchActiveTrade
+    ) {
+      return;
+    }
+    await onDeleteNote(tradeIdentity);
   }
 
   return (
@@ -145,7 +348,7 @@ export function TradeDetailView({
           type="button"
           className="secondary-button"
           onClick={onClose}
-          disabled={savingRisk}
+          disabled={savingRisk || mutatingAnnotations}
         >
           Close Detail
         </button>
@@ -373,6 +576,225 @@ export function TradeDetailView({
                 )}
               </div>
             </form>
+          )}
+
+          {openingLeg && (
+            <div className="trade-annotations-grid">
+              <div
+                className="summary-card trade-tags-card"
+                role="region"
+                aria-label="Trade tags"
+              >
+                <div className="annotation-card-header">
+                  <div>
+                    <strong>Trade Tags</strong>
+                    <div className="muted-line">
+                      Bound to stable opening fill {openingLeg.fillId}. Survives
+                      recalculation, batch undo, and instrument updates.
+                    </div>
+                  </div>
+                </div>
+
+                {annotationsLoading && !matchedAnnotations ? (
+                  <p className="muted-line">Loading tags...</p>
+                ) : attachedTags.length === 0 ? (
+                  <p className="muted-line">No tags attached to this trade.</p>
+                ) : (
+                  <div className="attached-tags-list">
+                    {attachedTags.map((tag) => (
+                      <span key={tag.tagId} className="tag-chip">
+                        <span className="pill pill-tag">{tag.name}</span>
+                        <button
+                          type="button"
+                          className="tag-chip-remove"
+                          aria-label={`Remove tag ${tag.name}`}
+                          onClick={() => void handleDetachTag(tag.tagId)}
+                          disabled={
+                            mutatingAnnotations ||
+                            !identityMatches ||
+                            !annotationsMatchActiveTrade
+                          }
+                        >
+                          Remove
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {attachableTags.length > 0 ? (
+                  <form
+                    className="tag-attach-form"
+                    aria-label="Attach tag to trade"
+                    onSubmit={handleAttachTag}
+                  >
+                    <select
+                      aria-label="Add tag to trade"
+                      value={effectiveTagIdToAttach}
+                      onChange={(event) =>
+                        setSelectedTagIdToAttach(event.target.value)
+                      }
+                      disabled={
+                        mutatingAnnotations ||
+                        !identityMatches ||
+                        !annotationsMatchActiveTrade
+                      }
+                    >
+                      {attachableTags.map((tag) => (
+                        <option key={tag.tagId} value={String(tag.tagId)}>
+                          {tag.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="submit"
+                      className="secondary-button"
+                      disabled={
+                        mutatingAnnotations ||
+                        !identityMatches ||
+                        !annotationsMatchActiveTrade ||
+                        !effectiveTagIdToAttach
+                      }
+                    >
+                      Attach Tag
+                    </button>
+                  </form>
+                ) : availableTags.length === 0 ? (
+                  <p className="muted-line">
+                    Create reusable tags in <a href="#tags">Tags</a> to attach
+                    them here.
+                  </p>
+                ) : (
+                  <p className="muted-line">
+                    All available tags are already attached to this trade.
+                  </p>
+                )}
+              </div>
+
+              <div
+                className="summary-card trade-note-card"
+                role="region"
+                aria-label="Trade note"
+              >
+                <div className="annotation-card-header">
+                  <div>
+                    <strong>Trade Note</strong>
+                    <div className="muted-line">
+                      Rendered as React-escaped text by default, or as safe
+                      Markdown with no raw HTML execution.
+                    </div>
+                  </div>
+                  <div
+                    className="note-format-toggle"
+                    role="group"
+                    aria-label="Note display format"
+                  >
+                    <button
+                      type="button"
+                      className={`small-button${noteDisplayMode === "plain" ? " is-active-filter" : ""}`}
+                      aria-pressed={noteDisplayMode === "plain"}
+                      onClick={() => setNoteDisplayMode("plain")}
+                    >
+                      Plain text
+                    </button>
+                    <button
+                      type="button"
+                      className={`small-button${noteDisplayMode === "markdown" ? " is-active-filter" : ""}`}
+                      aria-pressed={noteDisplayMode === "markdown"}
+                      onClick={() => setNoteDisplayMode("markdown")}
+                    >
+                      Safe Markdown
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  className="trade-note-display"
+                  data-testid="trade-note-display"
+                >
+                  {annotationsLoading && !matchedAnnotations ? (
+                    <p className="muted-line">Loading note...</p>
+                  ) : matchedNote ? (
+                    <>
+                      {noteDisplayMode === "plain" ? (
+                        <div className="trade-note-plain">
+                          {matchedNote.body}
+                        </div>
+                      ) : (
+                        <SafeMarkdown content={matchedNote.body} />
+                      )}
+                      <div className="muted-line note-timestamp">
+                        Updated {matchedNote.updatedAtUtc}
+                      </div>
+                    </>
+                  ) : (
+                    <p className="muted-line">
+                      No note saved for this trade yet.
+                    </p>
+                  )}
+                </div>
+
+                <form
+                  className="trade-note-form"
+                  aria-label="Trade note editor"
+                  onSubmit={handleSaveNote}
+                >
+                  <textarea
+                    aria-label="Trade note"
+                    rows={4}
+                    placeholder="Write trade observations, setup review, or safe Markdown..."
+                    value={noteDraft}
+                    onChange={(event) => {
+                      if (
+                        !tradeIdentity ||
+                        !identityMatches ||
+                        !annotationsMatchActiveTrade
+                      ) {
+                        return;
+                      }
+                      setNoteDraftState({
+                        identityKey: activeIdentityKey,
+                        identity: tradeIdentity,
+                        value: event.target.value,
+                      });
+                    }}
+                    disabled={
+                      mutatingAnnotations ||
+                      !identityMatches ||
+                      !annotationsMatchActiveTrade
+                    }
+                  />
+                  <div className="item-actions">
+                    <button
+                      type="submit"
+                      className="secondary-button"
+                      disabled={
+                        mutatingAnnotations ||
+                        !identityMatches ||
+                        !annotationsMatchActiveTrade ||
+                        !noteDraft.trim()
+                      }
+                    >
+                      {mutatingAnnotations ? "Saving..." : "Save Note"}
+                    </button>
+                    {matchedNote && (
+                      <button
+                        type="button"
+                        className="small-button small-button-danger"
+                        onClick={() => void handleClearNote()}
+                        disabled={
+                          mutatingAnnotations ||
+                          !identityMatches ||
+                          !annotationsMatchActiveTrade
+                        }
+                      >
+                        Clear Note
+                      </button>
+                    )}
+                  </div>
+                </form>
+              </div>
+            </div>
           )}
 
           <div className="preview-table-block">
