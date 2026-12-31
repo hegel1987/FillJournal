@@ -1,20 +1,40 @@
-import { ChangeEvent, FormEvent, useRef, useState } from "react";
+import { ChangeEvent, useCallback, useEffect, useRef, useState } from "react";
+import { AccountManagementSection } from "./components/AccountManagementSection";
+import { InstrumentManagementSection } from "./components/InstrumentManagementSection";
+import { TradeDetailView } from "./components/TradeDetailView";
+import { TradeLogView, TradeLogViewProps } from "./components/TradeLogView";
 import {
-  AccountKind,
   AccountRecord,
   AppStatus,
   CalculationOutput,
+  CreateAccountInput,
+  CreateInstrumentInput,
   CsvImportPreviewRequest,
   DEFAULT_MAX_CSV_BYTES,
+  DEFAULT_TRADE_LOG_PAGE_SIZE,
   DstResolutionChoice,
   ImportBatchRecord,
   ImportPreviewResult,
+  InstrumentRecord,
+  IpcErrorPayload,
   JournalInfo,
   StoredImportMapping,
+  StoredTradeRisk,
+  Trade,
+  TradeIdentity,
+  TradeLogPage,
+  TradeLogQuery,
+  TradeRiskInput,
+  UpdateAccountInput,
+  UpdateInstrumentInput,
   confirmCsvImport,
   createAccount,
+  createInstrument,
   deleteAccount,
   deleteImportMapping,
+  deleteInstrument,
+  deleteInvalidatedTradeRisk,
+  deleteTradeRisk,
   fetchAppStatus,
   formatCents,
   formatDuplicateStatus,
@@ -23,17 +43,71 @@ import {
   formatMonetaryAmount,
   formatRMultiple,
   getJournalInfo,
+  getTradeByIdentity,
+  hasTauriRuntime,
   listAccounts,
   listImportBatches,
   listImportMappings,
+  listInstruments,
+  listTradeRisks,
   previewCsvImport,
+  queryTrades,
   recalculateTrades,
   saveImportMapping,
   setAccountArchived,
+  setTradeRisk,
+  tradeIdentitiesEqual,
+  tradeIdentityFromTrade,
+  tradeIdentityKey,
   undoImportBatch,
+  updateAccount,
+  updateInstrument,
 } from "./ipc";
 
-const ACCOUNT_KINDS: AccountKind[] = ["demo", "paper", "sim", "live", "other"];
+type TradeLogFilterState = TradeLogViewProps["query"];
+
+const INITIAL_TRADE_LOG_QUERY: TradeLogFilterState = {
+  accountId: "",
+  instrument: "",
+  status: "",
+  dateFrom: "",
+  dateTo: "",
+  sortBy: "openedAt",
+  sortDirection: "desc",
+  page: 1,
+  pageSize: DEFAULT_TRADE_LOG_PAGE_SIZE,
+};
+
+function toIpcTradeLogQuery(state: TradeLogFilterState): TradeLogQuery {
+  return {
+    accountId: state.accountId || null,
+    instrument: state.instrument || null,
+    status: state.status || null,
+    dateFrom: state.dateFrom || null,
+    dateTo: state.dateTo || null,
+    sortBy: state.sortBy,
+    sortDirection: state.sortDirection,
+    page: state.page,
+    pageSize: state.pageSize,
+  };
+}
+
+function isTradeIdentityInvalidError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null || !("code" in err)) {
+    return false;
+  }
+  const code = (err as IpcErrorPayload).code;
+  return code === "TRADE_NOT_FOUND" || code === "TRADE_IDENTITY_MISMATCH";
+}
+
+function isInstrumentCurrencyConflictError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as IpcErrorPayload).code === "INSTRUMENT_CURRENCY_CONFLICT"
+  );
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
@@ -69,6 +143,7 @@ export default function App() {
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [journalInfo, setJournalInfo] = useState<JournalInfo | null>(null);
   const [accounts, setAccounts] = useState<AccountRecord[]>([]);
+  const [instruments, setInstruments] = useState<InstrumentRecord[]>([]);
   const [includeArchived, setIncludeArchived] = useState(false);
   const [selectedAccountId, setSelectedAccountId] = useState<string>("");
   const [calculation, setCalculation] = useState<CalculationOutput | null>(
@@ -77,12 +152,33 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  // Create-account form fields
-  const [newAccountId, setNewAccountId] = useState("");
-  const [newDisplayName, setNewDisplayName] = useState("");
-  const [newAccountKind, setNewAccountKind] = useState<AccountKind>("demo");
-  const [newBaseCurrency, setNewBaseCurrency] = useState("USD");
-  const [newBroker, setNewBroker] = useState("");
+  // Trade log & detail state (all filtering, exact decimal sorting, pagination,
+  // P&L, costs, and R calculations come strictly from the Rust backend)
+  const [tradeLogQuery, setTradeLogQuery] = useState<TradeLogFilterState>(
+    INITIAL_TRADE_LOG_QUERY,
+  );
+  const [tradeLogPage, setTradeLogPage] = useState<TradeLogPage | null>(null);
+  const [tradeLogError, setTradeLogError] = useState<string | null>(null);
+  const [tradeLogLoading, setTradeLogLoading] = useState(false);
+  const [selectedTradeIdentity, setSelectedTradeIdentity] =
+    useState<TradeIdentity | null>(null);
+  const [selectedTrade, setSelectedTrade] = useState<Trade | null>(null);
+  const [tradeDetailLoading, setTradeDetailLoading] = useState(false);
+  const [savingRisk, setSavingRisk] = useState(false);
+  const [invalidatedTradeRisks, setInvalidatedTradeRisks] = useState<
+    StoredTradeRisk[]
+  >([]);
+  const [invalidatedRisksLoaded, setInvalidatedRisksLoaded] = useState(false);
+  const [removingInvalidatedRiskKey, setRemovingInvalidatedRiskKey] = useState<
+    string | null
+  >(null);
+  const tradeLogGenRef = useRef(0);
+  const tradeDetailGenRef = useRef(0);
+  const tradeLogLoadedRef = useRef(false);
+  const invalidatedRisksLoadedRef = useRef(false);
+  const tradeLogQueryRef = useRef<TradeLogFilterState>(INITIAL_TRADE_LOG_QUERY);
+  const selectedTradeIdentityRef = useRef<TradeIdentity | null>(null);
+  const calculationRef = useRef<CalculationOutput | null>(null);
 
   // CSV import preview state (strictly read-only; all parsing, counts,
   // duplicate detection, timezone/DST checks, and simulations happen in Rust)
@@ -123,29 +219,210 @@ export default function App() {
   const previewRequestGenRef = useRef(0);
   const csvLoadGenRef = useRef(0);
 
+  tradeLogQueryRef.current = tradeLogQuery;
+  selectedTradeIdentityRef.current = selectedTradeIdentity;
+  calculationRef.current = calculation;
+
   const effectiveSelectedAccountId = accounts.some(
     (account) => account.accountId === selectedAccountId,
   )
     ? selectedAccountId
     : "";
 
-  function applyAccountsList(nextAccounts: AccountRecord[]) {
-    setAccounts(nextAccounts);
-    setSelectedAccountId((current) =>
-      nextAccounts.some((account) => account.accountId === current)
-        ? current
-        : "",
-    );
-    if (
-      previewDefaultAccountId &&
-      !nextAccounts.some(
-        (account) => account.accountId === previewDefaultAccountId,
-      )
-    ) {
-      setPreviewDefaultAccountId("");
-      invalidateInFlightPreview(true);
+  const invalidateInFlightPreview = useCallback(
+    (clearPreviewResult: boolean) => {
+      previewRequestGenRef.current += 1;
+      setPreviewLoading(false);
+      if (clearPreviewResult) {
+        setCsvPreview(null);
+        setCsvPreviewRequest(null);
+      }
+    },
+    [],
+  );
+
+  const applyAccountsList = useCallback(
+    (nextAccounts: AccountRecord[]) => {
+      setAccounts(nextAccounts);
+      setSelectedAccountId((current) =>
+        nextAccounts.some((account) => account.accountId === current)
+          ? current
+          : "",
+      );
+      setPreviewDefaultAccountId((current) => {
+        if (
+          current &&
+          !nextAccounts.some((account) => account.accountId === current)
+        ) {
+          invalidateInFlightPreview(true);
+          return "";
+        }
+        return current;
+      });
+    },
+    [invalidateInFlightPreview],
+  );
+
+  const fetchTradeLog = useCallback(
+    async (
+      nextQuery: TradeLogFilterState,
+      options?: { suppressError?: boolean },
+    ) => {
+      const requestGen = ++tradeLogGenRef.current;
+      setTradeLogLoading(true);
+      setTradeLogError(null);
+      if (!options?.suppressError) {
+        setError(null);
+      }
+
+      try {
+        const res = await queryTrades(toIpcTradeLogQuery(nextQuery));
+        if (tradeLogGenRef.current !== requestGen) {
+          return;
+        }
+        if (res.data.totalPages > 0 && nextQuery.page > res.data.totalPages) {
+          const clampedQuery: TradeLogFilterState = {
+            ...nextQuery,
+            page: res.data.totalPages,
+          };
+          setTradeLogQuery(clampedQuery);
+          const clampedRes = await queryTrades(
+            toIpcTradeLogQuery(clampedQuery),
+          );
+          if (tradeLogGenRef.current !== requestGen) {
+            return;
+          }
+          tradeLogLoadedRef.current = true;
+          setTradeLogError(null);
+          setTradeLogPage(clampedRes.data);
+          return;
+        }
+        tradeLogLoadedRef.current = true;
+        setTradeLogError(null);
+        setTradeLogPage(res.data);
+      } catch (err) {
+        if (tradeLogGenRef.current !== requestGen) {
+          return;
+        }
+        const formatted = formatIpcError(err);
+        // Clear previous rows and pagination so stale results are never shown
+        // under rejected or invalid filter values.
+        setTradeLogPage(null);
+        setTradeLogError(formatted);
+        if (!options?.suppressError) {
+          setError(formatted);
+        }
+      } finally {
+        if (tradeLogGenRef.current === requestGen) {
+          setTradeLogLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const loadTradeDetail = useCallback(
+    async (
+      expectedIdentity: TradeIdentity,
+      options?: { silentInvalidation?: boolean },
+    ) => {
+      const requestGen = ++tradeDetailGenRef.current;
+      const targetKey = tradeIdentityKey(expectedIdentity);
+      const currentKey = selectedTradeIdentityRef.current
+        ? tradeIdentityKey(selectedTradeIdentityRef.current)
+        : null;
+      if (currentKey !== targetKey) {
+        setSelectedTrade(null);
+      }
+      setSelectedTradeIdentity(expectedIdentity);
+      selectedTradeIdentityRef.current = expectedIdentity;
+      setTradeDetailLoading(true);
+      if (!options?.silentInvalidation) {
+        setError(null);
+      }
+
+      try {
+        const res = await getTradeByIdentity(expectedIdentity);
+        if (tradeDetailGenRef.current !== requestGen) {
+          return;
+        }
+        const actualIdentity = tradeIdentityFromTrade(res.data);
+        if (!tradeIdentitiesEqual(actualIdentity, expectedIdentity)) {
+          setSelectedTradeIdentity(null);
+          selectedTradeIdentityRef.current = null;
+          setSelectedTrade(null);
+          if (!options?.silentInvalidation) {
+            setError(
+              `[TRADE_IDENTITY_MISMATCH] Trade opened by '${expectedIdentity.openingFillId}' changed materially; detail closed and unsaved draft discarded.`,
+            );
+          }
+          return;
+        }
+        setSelectedTrade(res.data);
+      } catch (err) {
+        if (tradeDetailGenRef.current !== requestGen) {
+          return;
+        }
+        if (isTradeIdentityInvalidError(err)) {
+          setSelectedTradeIdentity(null);
+          selectedTradeIdentityRef.current = null;
+          setSelectedTrade(null);
+          if (!options?.silentInvalidation) {
+            setError(formatIpcError(err));
+          }
+          return;
+        }
+        setSelectedTrade(null);
+        setError(formatIpcError(err));
+      } finally {
+        if (tradeDetailGenRef.current === requestGen) {
+          setTradeDetailLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const refreshInvalidatedTradeRisks = useCallback(async () => {
+    const res = await listTradeRisks(null);
+    invalidatedRisksLoadedRef.current = true;
+    setInvalidatedRisksLoaded(true);
+    setInvalidatedTradeRisks(res.data.filter((risk) => risk.tradeId === null));
+  }, []);
+
+  // In the real Tauri desktop runtime, automatically load stored accounts,
+  // instruments, journal metadata, and the first page of the Trade Log on startup.
+  useEffect(() => {
+    if (!hasTauriRuntime()) {
+      return;
     }
-  }
+    let cancelled = false;
+    (async () => {
+      try {
+        const [infoRes, accountsRes, instrumentsRes] = await Promise.all([
+          getJournalInfo(),
+          listAccounts(false),
+          listInstruments(),
+        ]);
+        if (cancelled) {
+          return;
+        }
+        setJournalInfo(infoRes.data);
+        applyAccountsList(accountsRes.data);
+        setInstruments(instrumentsRes.data);
+      } catch (err) {
+        if (!cancelled) {
+          setError(formatIpcError(err));
+        }
+      }
+      if (!cancelled) {
+        await fetchTradeLog(INITIAL_TRADE_LOG_QUERY);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyAccountsList, fetchTradeLog]);
 
   async function refreshJournal(
     showArchived = includeArchived,
@@ -157,6 +434,30 @@ export default function App() {
     setJournalInfo(infoRes.data);
     applyAccountsList(accountsRes.data);
     return accountsRes.data;
+  }
+
+  async function refreshOpenTradeViews() {
+    if (tradeLogLoadedRef.current) {
+      await fetchTradeLog(tradeLogQueryRef.current);
+    }
+    if (selectedTradeIdentityRef.current) {
+      await loadTradeDetail(selectedTradeIdentityRef.current, {
+        silentInvalidation: true,
+      });
+    }
+    if (invalidatedRisksLoadedRef.current) {
+      await refreshInvalidatedTradeRisks();
+    }
+  }
+
+  async function refreshVisibleCalculationViews(
+    scopeAccountId: string | null = effectiveSelectedAccountId || null,
+  ) {
+    await refreshOpenTradeViews();
+    if (calculationRef.current !== null) {
+      const scopedCalc = await recalculateTrades(scopeAccountId);
+      setCalculation(scopedCalc.data);
+    }
   }
 
   async function handleCheckBackend() {
@@ -186,25 +487,37 @@ export default function App() {
     }
   }
 
-  async function handleCreateAccount(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function handleCreateAccount(
+    input: CreateAccountInput,
+  ): Promise<boolean> {
     setLoading(true);
     setError(null);
 
     try {
-      await createAccount({
-        accountId: newAccountId.trim(),
-        displayName: newDisplayName.trim(),
-        accountKind: newAccountKind,
-        baseCurrency: newBaseCurrency.trim().toUpperCase(),
-        broker: newBroker.trim() ? newBroker.trim() : null,
-      });
-      setNewAccountId("");
-      setNewDisplayName("");
-      setNewBroker("");
+      await createAccount(input);
       await refreshJournal(includeArchived);
+      return true;
     } catch (err) {
       setError(formatIpcError(err));
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleUpdateAccount(
+    input: UpdateAccountInput,
+  ): Promise<boolean> {
+    setLoading(true);
+    setError(null);
+
+    try {
+      await updateAccount(input);
+      await refreshJournal(includeArchived);
+      return true;
+    } catch (err) {
+      setError(formatIpcError(err));
+      return false;
     } finally {
       setLoading(false);
     }
@@ -233,11 +546,248 @@ export default function App() {
       if (selectedAccountId === accountId) {
         setSelectedAccountId("");
       }
+      if (tradeLogQueryRef.current.accountId === accountId) {
+        const nextQuery: TradeLogFilterState = {
+          ...tradeLogQueryRef.current,
+          accountId: "",
+          page: 1,
+        };
+        setTradeLogQuery(nextQuery);
+        if (tradeLogLoadedRef.current) {
+          await fetchTradeLog(nextQuery);
+        }
+      }
       await refreshJournal(includeArchived);
     } catch (err) {
       setError(formatIpcError(err));
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function refreshInstruments() {
+    const res = await listInstruments();
+    setInstruments(res.data);
+  }
+
+  async function handleLoadInstruments() {
+    setLoading(true);
+    setError(null);
+
+    try {
+      await refreshInstruments();
+    } catch (err) {
+      setError(formatIpcError(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleLoadInvalidatedTradeRisks() {
+    setLoading(true);
+    setError(null);
+
+    try {
+      await refreshInvalidatedTradeRisks();
+    } catch (err) {
+      setError(formatIpcError(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleRemoveInvalidatedTradeRisk(
+    expectedIdentity: TradeIdentity,
+  ) {
+    const key = tradeIdentityKey(expectedIdentity);
+    setRemovingInvalidatedRiskKey(key);
+    setError(null);
+
+    try {
+      await deleteInvalidatedTradeRisk(expectedIdentity);
+      invalidatedRisksLoadedRef.current = true;
+      await refreshVisibleCalculationViews();
+    } catch (err) {
+      setError(formatIpcError(err));
+    } finally {
+      setRemovingInvalidatedRiskKey(null);
+    }
+  }
+
+  async function handleCreateInstrument(
+    input: CreateInstrumentInput,
+  ): Promise<boolean> {
+    setLoading(true);
+    setError(null);
+
+    try {
+      await createInstrument(input);
+      const [instRes, infoRes] = await Promise.all([
+        listInstruments(),
+        getJournalInfo(),
+      ]);
+      setInstruments(instRes.data);
+      setJournalInfo(infoRes.data);
+      return true;
+    } catch (err) {
+      setError(formatIpcError(err));
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleUpdateInstrument(
+    input: UpdateInstrumentInput,
+  ): Promise<boolean> {
+    setLoading(true);
+    setError(null);
+
+    try {
+      await updateInstrument(input);
+      const [instRes, infoRes] = await Promise.all([
+        listInstruments(),
+        getJournalInfo(),
+      ]);
+      setInstruments(instRes.data);
+      setJournalInfo(infoRes.data);
+      await refreshVisibleCalculationViews();
+      return true;
+    } catch (err) {
+      setError(formatIpcError(err));
+      if (isInstrumentCurrencyConflictError(err)) {
+        try {
+          await refreshInvalidatedTradeRisks();
+        } catch {
+          // Keep the primary INSTRUMENT_CURRENCY_CONFLICT error visible.
+        }
+      }
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleDeleteInstrument(symbol: string) {
+    setLoading(true);
+    setError(null);
+
+    try {
+      await deleteInstrument(symbol);
+      if (tradeLogQueryRef.current.instrument === symbol) {
+        const nextQuery: TradeLogFilterState = {
+          ...tradeLogQueryRef.current,
+          instrument: "",
+          page: 1,
+        };
+        setTradeLogQuery(nextQuery);
+        if (tradeLogLoadedRef.current) {
+          await fetchTradeLog(nextQuery);
+        }
+      }
+      const [instRes, infoRes] = await Promise.all([
+        listInstruments(),
+        getJournalInfo(),
+      ]);
+      setInstruments(instRes.data);
+      setJournalInfo(infoRes.data);
+    } catch (err) {
+      setError(formatIpcError(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function handleTradeLogQueryChange(
+    patch: Partial<TradeLogFilterState>,
+    resetPage = true,
+  ) {
+    const nextQuery: TradeLogFilterState = {
+      ...tradeLogQuery,
+      ...patch,
+      page: resetPage ? 1 : (patch.page ?? tradeLogQuery.page),
+    };
+    setTradeLogQuery(nextQuery);
+    void fetchTradeLog(nextQuery);
+  }
+
+  function handleResetTradeLogFilters() {
+    const nextQuery: TradeLogFilterState = {
+      ...INITIAL_TRADE_LOG_QUERY,
+      sortBy: tradeLogQuery.sortBy,
+      sortDirection: tradeLogQuery.sortDirection,
+      pageSize: tradeLogQuery.pageSize,
+    };
+    setTradeLogQuery(nextQuery);
+    void fetchTradeLog(nextQuery);
+  }
+
+  function handleCloseTradeDetail() {
+    tradeDetailGenRef.current += 1;
+    setSelectedTradeIdentity(null);
+    selectedTradeIdentityRef.current = null;
+    setSelectedTrade(null);
+    setTradeDetailLoading(false);
+  }
+
+  async function handleSetTradeRisk(input: TradeRiskInput) {
+    setSavingRisk(true);
+    setError(null);
+
+    try {
+      const expectedIdentity = input.expectedIdentity;
+      if (
+        !tradeIdentitiesEqual(
+          selectedTradeIdentityRef.current,
+          expectedIdentity,
+        )
+      ) {
+        handleCloseTradeDetail();
+        setError(
+          `[TRADE_IDENTITY_MISMATCH] Trade opened by '${expectedIdentity.openingFillId}' is no longer selected; risk change was rejected.`,
+        );
+        return;
+      }
+      await setTradeRisk(input);
+      await refreshVisibleCalculationViews();
+    } catch (err) {
+      if (isTradeIdentityInvalidError(err)) {
+        handleCloseTradeDetail();
+        await refreshVisibleCalculationViews();
+      }
+      setError(formatIpcError(err));
+    } finally {
+      setSavingRisk(false);
+    }
+  }
+
+  async function handleDeleteTradeRisk(expectedIdentity: TradeIdentity) {
+    setSavingRisk(true);
+    setError(null);
+
+    try {
+      if (
+        !tradeIdentitiesEqual(
+          selectedTradeIdentityRef.current,
+          expectedIdentity,
+        )
+      ) {
+        handleCloseTradeDetail();
+        setError(
+          `[TRADE_IDENTITY_MISMATCH] Trade opened by '${expectedIdentity.openingFillId}' is no longer selected; risk clear was rejected.`,
+        );
+        return;
+      }
+      await deleteTradeRisk(expectedIdentity);
+      await refreshVisibleCalculationViews();
+    } catch (err) {
+      if (isTradeIdentityInvalidError(err)) {
+        handleCloseTradeDetail();
+        await refreshVisibleCalculationViews();
+      }
+      setError(formatIpcError(err));
+    } finally {
+      setSavingRisk(false);
     }
   }
 
@@ -251,19 +801,11 @@ export default function App() {
       setCalculation(result.data);
       const infoRes = await getJournalInfo();
       setJournalInfo(infoRes.data);
+      await refreshOpenTradeViews();
     } catch (err) {
       setError(formatIpcError(err));
     } finally {
       setLoading(false);
-    }
-  }
-
-  function invalidateInFlightPreview(clearPreviewResult: boolean) {
-    previewRequestGenRef.current += 1;
-    setPreviewLoading(false);
-    if (clearPreviewResult) {
-      setCsvPreview(null);
-      setCsvPreviewRequest(null);
     }
   }
 
@@ -547,6 +1089,7 @@ export default function App() {
         refreshImportBatches(includeUndoneBatches),
       ]);
       setJournalInfo(infoRes.data);
+      await refreshOpenTradeViews();
     } catch (err) {
       setError(formatIpcError(err));
     } finally {
@@ -580,6 +1123,7 @@ export default function App() {
         refreshImportBatches(includeUndoneBatches),
       ]);
       setJournalInfo(infoRes.data);
+      await refreshOpenTradeViews();
     } catch (err) {
       setError(formatIpcError(err));
     } finally {
@@ -595,12 +1139,39 @@ export default function App() {
     <main className="app-shell">
       <section className="card">
         <header className="card-header">
-          <span className="badge">Local SQLite Storage</span>
-          <h1>FillJournal</h1>
-          <p className="subtitle">
-            Local-first desktop trading journal powered by Rust, SQLite WAL, and
-            exact trade recalculation via filljournal-calc.
-          </p>
+          <div className="header-top-row">
+            <div>
+              <span className="badge">Local SQLite Storage</span>
+              <h1>FillJournal</h1>
+              <p className="subtitle">
+                Local-first desktop trading journal powered by Rust, SQLite WAL,
+                and exact trade recalculation via filljournal-calc.
+              </p>
+            </div>
+            {journalInfo && (
+              <div className="header-stats" aria-label="Journal summary">
+                <span className="pill">Schema v{journalInfo.schemaVersion}</span>
+                <span className="pill pill-muted">
+                  {journalInfo.accountCount} accounts
+                </span>
+                <span className="pill pill-muted">
+                  {journalInfo.instrumentCount} instruments
+                </span>
+                <span className="pill pill-muted">
+                  {journalInfo.tradeCount} trades
+                </span>
+              </div>
+            )}
+          </div>
+
+          <nav className="section-nav" aria-label="Workspace sections">
+            <a href="#trade-log">Trade Log</a>
+            <a href="#accounts">Accounts</a>
+            <a href="#instruments">Instruments</a>
+            <a href="#csv-import">CSV Import</a>
+            <a href="#import-batches">Import Batches</a>
+            <a href="#recalculated-trades">Recalculate</a>
+          </nav>
         </header>
 
         <div className="actions">
@@ -683,113 +1254,69 @@ export default function App() {
           </section>
         )}
 
-        <section aria-label="Account management" className="panel panel-section">
-          <div className="section-header">
-            <h2>Accounts</h2>
-            <label className="checkbox-label">
-              <input
-                type="checkbox"
-                checked={includeArchived}
-                onChange={(event) =>
-                  handleToggleShowArchived(event.target.checked)
-                }
-              />
-              Show archived
-            </label>
-          </div>
+        <TradeLogView
+          accounts={accounts}
+          instruments={instruments}
+          query={tradeLogQuery}
+          pageData={tradeLogPage}
+          queryError={tradeLogError}
+          loading={tradeLogLoading}
+          selectedTradeIdentity={selectedTradeIdentity}
+          onQueryChange={handleTradeLogQueryChange}
+          onRefresh={() => void fetchTradeLog(tradeLogQuery)}
+          onResetFilters={handleResetTradeLogFilters}
+          onSelectTrade={(identity) => void loadTradeDetail(identity)}
+        />
 
-          <form className="account-form" onSubmit={handleCreateAccount}>
-            <input
-              aria-label="Account ID"
-              type="text"
-              placeholder="Account ID (e.g. DEMO-A)"
-              value={newAccountId}
-              onChange={(event) => setNewAccountId(event.target.value)}
-              required
-            />
-            <input
-              aria-label="Display Name"
-              type="text"
-              placeholder="Display Name"
-              value={newDisplayName}
-              onChange={(event) => setNewDisplayName(event.target.value)}
-              required
-            />
-            <select
-              aria-label="Account Kind"
-              value={newAccountKind}
-              onChange={(event) =>
-                setNewAccountKind(event.target.value as AccountKind)
-              }
-            >
-              {ACCOUNT_KINDS.map((kind) => (
-                <option key={kind} value={kind}>
-                  {kind}
-                </option>
-              ))}
-            </select>
-            <input
-              aria-label="Base Currency"
-              type="text"
-              placeholder="Currency (e.g. USD)"
-              value={newBaseCurrency}
-              onChange={(event) => setNewBaseCurrency(event.target.value)}
-              required
-            />
-            <input
-              aria-label="Broker"
-              type="text"
-              placeholder="Broker (optional)"
-              value={newBroker}
-              onChange={(event) => setNewBroker(event.target.value)}
-            />
-            <button type="submit" className="primary-button" disabled={loading}>
-              Add Account
-            </button>
-          </form>
+        <TradeDetailView
+          key={
+            selectedTradeIdentity
+              ? tradeIdentityKey(selectedTradeIdentity)
+              : "closed"
+          }
+          trade={selectedTrade}
+          expectedIdentity={selectedTradeIdentity}
+          loading={tradeDetailLoading}
+          savingRisk={savingRisk}
+          onClose={handleCloseTradeDetail}
+          onSetTradeRisk={handleSetTradeRisk}
+          onDeleteTradeRisk={handleDeleteTradeRisk}
+        />
 
-          {accounts.length === 0 ? (
-            <p className="empty-state">
-              No accounts stored yet. Add an account to keep fills separated per
-              account.
-            </p>
-          ) : (
-            <ul className="account-list">
-              {accounts.map((account) => (
-                <li key={account.accountId} className="account-item">
-                  <div>
-                    <strong>{account.accountId}</strong> — {account.displayName}{" "}
-                    <span className="pill">{account.accountKind}</span>{" "}
-                    <span className="pill">{account.baseCurrency}</span>
-                    {account.isArchived && (
-                      <span className="pill pill-muted">archived</span>
-                    )}
-                  </div>
-                  <div className="item-actions">
-                    <button
-                      type="button"
-                      className="small-button"
-                      onClick={() => handleToggleArchive(account)}
-                      disabled={loading}
-                    >
-                      {account.isArchived ? "Unarchive" : "Archive"}
-                    </button>
-                    <button
-                      type="button"
-                      className="small-button small-button-danger"
-                      onClick={() => handleDeleteAccount(account.accountId)}
-                      disabled={loading}
-                    >
-                      Delete
-                    </button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
+        <AccountManagementSection
+          accounts={accounts}
+          includeArchived={includeArchived}
+          loading={loading}
+          onToggleShowArchived={(checked) =>
+            void handleToggleShowArchived(checked)
+          }
+          onCreateAccount={handleCreateAccount}
+          onUpdateAccount={handleUpdateAccount}
+          onToggleArchive={(account) => void handleToggleArchive(account)}
+          onDeleteAccount={(accountId) => void handleDeleteAccount(accountId)}
+        />
 
-        <section aria-label="CSV import preview" className="panel panel-section">
+        <InstrumentManagementSection
+          instruments={instruments}
+          invalidatedRisks={invalidatedTradeRisks}
+          invalidatedRisksLoaded={invalidatedRisksLoaded}
+          removingInvalidatedRiskKey={removingInvalidatedRiskKey}
+          loading={loading}
+          onLoadInstruments={() => void handleLoadInstruments()}
+          onLoadInvalidatedRisks={() => void handleLoadInvalidatedTradeRisks()}
+          onCreateInstrument={handleCreateInstrument}
+          onUpdateInstrument={handleUpdateInstrument}
+          onDeleteInstrument={(symbol) => void handleDeleteInstrument(symbol)}
+          onRemoveInvalidatedRisk={(identity) =>
+            void handleRemoveInvalidatedTradeRisk(identity)
+          }
+        />
+
+        <section
+          id="csv-import"
+          aria-label="CSV import preview"
+          className="panel panel-section"
+        >
           <div className="section-header">
             <h2>CSV Import Preview (Read-Only)</h2>
             <button
@@ -1217,74 +1744,78 @@ export default function App() {
               {csvPreview.rows.some((row) => row.issues.length > 0) && (
                 <div className="preview-table-block">
                   <h3>Invalid Rows</h3>
-                  <table className="trades-table">
-                    <thead>
-                      <tr>
-                        <th>Line</th>
-                        <th>Field</th>
-                        <th>Raw Value</th>
-                        <th>Error</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {csvPreview.rows.flatMap((row) =>
-                        row.issues.map((issue, idx) => (
-                          <tr key={`${row.lineNumber}-${issue.field}-${idx}`}>
-                            <td>Line {issue.lineNumber}</td>
-                            <td>{issue.field}</td>
-                            <td>{issue.rawValue ?? "—"}</td>
-                            <td>{issue.message}</td>
-                          </tr>
-                        )),
-                      )}
-                    </tbody>
-                  </table>
+                  <div className="table-scroll">
+                    <table className="trades-table">
+                      <thead>
+                        <tr>
+                          <th>Line</th>
+                          <th>Field</th>
+                          <th>Raw Value</th>
+                          <th>Error</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {csvPreview.rows.flatMap((row) =>
+                          row.issues.map((issue, idx) => (
+                            <tr key={`${row.lineNumber}-${issue.field}-${idx}`}>
+                              <td>Line {issue.lineNumber}</td>
+                              <td>{issue.field}</td>
+                              <td>{issue.rawValue ?? "—"}</td>
+                              <td>{issue.message}</td>
+                            </tr>
+                          )),
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
 
               {csvPreview.rows.some((row) => row.executions.length > 0) && (
                 <div className="preview-table-block">
                   <h3>Preview Executions</h3>
-                  <table className="trades-table">
-                    <thead>
-                      <tr>
-                        <th>Line</th>
-                        <th>Origin</th>
-                        <th>Account</th>
-                        <th>Contract</th>
-                        <th>Fill ID</th>
-                        <th>UTC Timestamp</th>
-                        <th>Side</th>
-                        <th>Qty</th>
-                        <th>Price</th>
-                        <th>Fee</th>
-                        <th>Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {csvPreview.rows.flatMap((row) =>
-                        row.executions.map((exec) => (
-                          <tr
-                            key={`${exec.sourceLineNumber}-${exec.accountId}-${exec.contract}-${exec.fillId}-${exec.origin}`}
-                          >
-                            <td>Line {exec.sourceLineNumber}</td>
-                            <td>{formatExecutionOrigin(exec.origin)}</td>
-                            <td>{exec.accountId}</td>
-                            <td>{exec.contract}</td>
-                            <td>{exec.fillId}</td>
-                            <td>{exec.timestampUtc}</td>
-                            <td>{exec.side}</td>
-                            <td>{exec.quantity}</td>
-                            <td>{exec.price}</td>
-                            <td>{exec.fee ?? "Unknown"}</td>
-                            <td>
-                              {formatDuplicateStatus(exec.duplicateStatus)}
-                            </td>
-                          </tr>
-                        )),
-                      )}
-                    </tbody>
-                  </table>
+                  <div className="table-scroll">
+                    <table className="trades-table">
+                      <thead>
+                        <tr>
+                          <th>Line</th>
+                          <th>Origin</th>
+                          <th>Account</th>
+                          <th>Contract</th>
+                          <th>Fill ID</th>
+                          <th>UTC Timestamp</th>
+                          <th>Side</th>
+                          <th>Qty</th>
+                          <th>Price</th>
+                          <th>Fee</th>
+                          <th>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {csvPreview.rows.flatMap((row) =>
+                          row.executions.map((exec) => (
+                            <tr
+                              key={`${exec.sourceLineNumber}-${exec.accountId}-${exec.contract}-${exec.fillId}-${exec.origin}`}
+                            >
+                              <td>Line {exec.sourceLineNumber}</td>
+                              <td>{formatExecutionOrigin(exec.origin)}</td>
+                              <td>{exec.accountId}</td>
+                              <td>{exec.contract}</td>
+                              <td>{exec.fillId}</td>
+                              <td>{exec.timestampUtc}</td>
+                              <td>{exec.side}</td>
+                              <td>{exec.quantity}</td>
+                              <td>{exec.price}</td>
+                              <td>{exec.fee ?? "Unknown"}</td>
+                              <td>
+                                {formatDuplicateStatus(exec.duplicateStatus)}
+                              </td>
+                            </tr>
+                          )),
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
 
@@ -1348,7 +1879,11 @@ export default function App() {
           )}
         </section>
 
-        <section aria-label="Import batches" className="panel panel-section">
+        <section
+          id="import-batches"
+          aria-label="Import batches"
+          className="panel panel-section"
+        >
           <div className="section-header">
             <h2>Import Batches</h2>
             <div className="item-actions">
@@ -1387,9 +1922,7 @@ export default function App() {
                     <span className="pill">{batch.mappingName}</span>{" "}
                     <span
                       className={
-                        batch.status === "undone"
-                          ? "pill pill-muted"
-                          : "pill"
+                        batch.status === "undone" ? "pill pill-muted" : "pill"
                       }
                     >
                       {batch.status}
@@ -1419,9 +1952,7 @@ export default function App() {
                         className="small-button small-button-danger"
                         onClick={() => handleUndoImportBatch(batch.batchId)}
                         disabled={
-                          loading ||
-                          confirmLoading ||
-                          undoingBatchId !== null
+                          loading || confirmLoading || undoingBatchId !== null
                         }
                       >
                         {undoingBatchId === batch.batchId
@@ -1436,7 +1967,11 @@ export default function App() {
           )}
         </section>
 
-        <section aria-label="Recalculated trades" className="panel panel-section">
+        <section
+          id="recalculated-trades"
+          aria-label="Recalculated trades"
+          className="panel panel-section"
+        >
           <div className="section-header">
             <h2>Recalculated Trades</h2>
             <select
@@ -1490,39 +2025,41 @@ export default function App() {
               {calculation.trades.length === 0 ? (
                 <p className="empty-state">No recalculated trades yet.</p>
               ) : (
-                <table className="trades-table">
-                  <thead>
-                    <tr>
-                      <th>Account</th>
-                      <th>Contract</th>
-                      <th>Side</th>
-                      <th>Status</th>
-                      <th>Gross P&amp;L</th>
-                      <th>Net P&amp;L</th>
-                      <th>R</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {calculation.trades.map((trade) => (
-                      <tr key={trade.tradeId}>
-                        <td>{trade.accountId}</td>
-                        <td>{trade.contract}</td>
-                        <td>{trade.side}</td>
-                        <td>{trade.status}</td>
-                        <td>
-                          {trade.realizedGrossPnl} {trade.currency}
-                        </td>
-                        <td>
-                          {formatMonetaryAmount(
-                            trade.realizedNetPnl,
-                            trade.currency,
-                          )}
-                        </td>
-                        <td>{formatRMultiple(trade.rMultiple)}</td>
+                <div className="table-scroll">
+                  <table className="trades-table">
+                    <thead>
+                      <tr>
+                        <th>Account</th>
+                        <th>Contract</th>
+                        <th>Side</th>
+                        <th>Status</th>
+                        <th>Gross P&amp;L</th>
+                        <th>Net P&amp;L</th>
+                        <th>R</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {calculation.trades.map((trade) => (
+                        <tr key={trade.tradeId}>
+                          <td>{trade.accountId}</td>
+                          <td>{trade.contract}</td>
+                          <td>{trade.side}</td>
+                          <td>{trade.status}</td>
+                          <td>
+                            {trade.realizedGrossPnl} {trade.currency}
+                          </td>
+                          <td>
+                            {formatMonetaryAmount(
+                              trade.realizedNetPnl,
+                              trade.currency,
+                            )}
+                          </td>
+                          <td>{formatRMultiple(trade.rMultiple)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               )}
             </div>
           )}

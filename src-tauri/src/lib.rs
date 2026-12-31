@@ -9,8 +9,9 @@ use filljournal_import::ImportPreviewResult;
 use filljournal_storage::{
     AccountRecord, CreateAccountInput, CreateInstrumentInput, ImportBatchRecord,
     ImportCommitResult, InstrumentRecord, JournalInfo, NewFillInput, SaveImportMappingInput,
-    StoredFill, StoredImportMapping, StoredTradeRisk, TradeRiskAnchor, TradeRiskInput,
-    UndoImportBatchResult, UpdateAccountInput, UpdateInstrumentInput, CURRENT_SCHEMA_VERSION,
+    StoredFill, StoredImportMapping, StoredTradeRisk, TradeIdentity, TradeLogPage, TradeLogQuery,
+    TradeRiskAnchor, TradeRiskInput, UndoImportBatchResult, UpdateAccountInput,
+    UpdateInstrumentInput, CURRENT_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
@@ -200,9 +201,17 @@ fn v1_set_trade_risk(
 #[tauri::command]
 fn v1_delete_trade_risk(
     state: State<'_, JournalState>,
-    anchor: TradeRiskAnchor,
+    expected_identity: TradeIdentity,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
-    ipc::handle_v1_delete_trade_risk(&state, anchor)
+    ipc::handle_v1_delete_trade_risk(&state, expected_identity)
+}
+
+#[tauri::command]
+fn v1_delete_invalidated_trade_risk(
+    state: State<'_, JournalState>,
+    expected_identity: TradeIdentity,
+) -> Result<IpcResponse<DeleteResult>, IpcError> {
+    ipc::handle_v1_delete_invalidated_trade_risk(&state, expected_identity)
 }
 
 #[tauri::command]
@@ -219,6 +228,38 @@ fn v1_list_trades(
     account_id: Option<String>,
 ) -> Result<IpcResponse<Vec<Trade>>, IpcError> {
     ipc::handle_v1_list_trades(&state, account_id)
+}
+
+#[tauri::command]
+fn v1_query_trades(
+    state: State<'_, JournalState>,
+    query: Option<TradeLogQuery>,
+) -> Result<IpcResponse<TradeLogPage>, IpcError> {
+    ipc::handle_v1_query_trades(&state, query)
+}
+
+#[tauri::command]
+fn v1_get_trade(
+    state: State<'_, JournalState>,
+    trade_id: String,
+) -> Result<IpcResponse<Trade>, IpcError> {
+    ipc::handle_v1_get_trade(&state, trade_id)
+}
+
+#[tauri::command]
+fn v1_get_trade_by_anchor(
+    state: State<'_, JournalState>,
+    anchor: TradeRiskAnchor,
+) -> Result<IpcResponse<Trade>, IpcError> {
+    ipc::handle_v1_get_trade_by_anchor(&state, anchor)
+}
+
+#[tauri::command]
+fn v1_get_trade_by_identity(
+    state: State<'_, JournalState>,
+    expected_identity: TradeIdentity,
+) -> Result<IpcResponse<Trade>, IpcError> {
+    ipc::handle_v1_get_trade_by_identity(&state, expected_identity)
 }
 
 #[tauri::command]
@@ -321,8 +362,13 @@ pub fn run() {
             v1_list_trade_risks,
             v1_set_trade_risk,
             v1_delete_trade_risk,
+            v1_delete_invalidated_trade_risk,
             v1_recalculate_trades,
             v1_list_trades,
+            v1_query_trades,
+            v1_get_trade,
+            v1_get_trade_by_anchor,
+            v1_get_trade_by_identity,
             v1_list_positions,
             v1_list_import_mappings,
             v1_save_import_mapping,
@@ -339,7 +385,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use filljournal_calc::{MonetaryAmount, RMultiple, Side};
+    use filljournal_calc::{LegRole, MonetaryAmount, PositionSide, RMultiple, Side};
     use filljournal_storage::{AccountKind, AssetClass};
     use tempfile::TempDir;
 
@@ -515,23 +561,18 @@ mod tests {
         assert_eq!(recalc.data.trades.len(), 2);
         assert_eq!(recalc.data.positions.len(), 1);
 
-        let demo_a_opening_fill_id = recalc
+        let demo_a_trade = recalc
             .data
             .trades
             .iter()
             .find(|t| t.account_id == "DEMO-A")
-            .expect("DEMO-A trade")
-            .legs[0]
-            .fill_id
-            .clone();
+            .expect("DEMO-A trade");
 
         ipc::handle_v1_set_trade_risk(
             state,
             TradeRiskInput {
-                account_id: "DEMO-A".to_string(),
-                contract: "SYN-IDX".to_string(),
-                opening_fill_id: demo_a_opening_fill_id,
-                currency: "USD".to_string(),
+                expected_identity: TradeIdentity::from_trade(demo_a_trade)
+                    .expect("DEMO-A trade identity"),
                 initial_risk: Some("18.5".to_string()),
             },
         )
@@ -924,10 +965,15 @@ mod tests {
         let cross_err = ipc::handle_v1_set_trade_risk(
             state,
             TradeRiskInput {
-                account_id: "ACC-B".to_string(),
-                contract: "SYN-X".to_string(),
-                opening_fill_id: "F-1".to_string(),
-                currency: "USD".to_string(),
+                expected_identity: TradeIdentity {
+                    account_id: "ACC-B".to_string(),
+                    contract: "SYN-X".to_string(),
+                    opening_fill_id: "F-1".to_string(),
+                    opening_side: PositionSide::Long,
+                    opening_role: LegRole::Open,
+                    opening_quantity: "1".to_string(),
+                    currency: "USD".to_string(),
+                },
                 initial_risk: Some("5".to_string()),
             },
         )
@@ -1000,13 +1046,19 @@ mod tests {
         )
         .expect("record M-3..M-4");
 
+        let m3_identity = TradeIdentity {
+            account_id: "ACC-A".to_string(),
+            contract: "SYN-Y".to_string(),
+            opening_fill_id: "M-3".to_string(),
+            opening_side: PositionSide::Long,
+            opening_role: LegRole::Open,
+            opening_quantity: "2".to_string(),
+            currency: "USD".to_string(),
+        };
         ipc::handle_v1_set_trade_risk(
             state,
             TradeRiskInput {
-                account_id: "ACC-A".to_string(),
-                contract: "SYN-Y".to_string(),
-                opening_fill_id: "M-3".to_string(),
-                currency: "USD".to_string(),
+                expected_identity: m3_identity.clone(),
                 initial_risk: Some("4".to_string()),
             },
         )
@@ -1056,14 +1108,16 @@ mod tests {
         assert_eq!(risks.data[0].trade_id, None);
         assert_eq!(risks.data[0].opening_fill_id, "M-3");
 
-        // Delete the invalidated risk through v1 IPC using its stable opening-fill anchor.
-        let deleted = ipc::handle_v1_delete_trade_risk(
+        // Active clear rejects because M-3's live trade identity changed to ReversalOpen qty 1.
+        let active_del_err = ipc::handle_v1_delete_trade_risk(state, m3_identity)
+            .expect_err("active delete must reject changed trade identity");
+        assert_eq!(active_del_err.api_version, IPC_API_VERSION);
+        assert_eq!(active_del_err.code, "TRADE_IDENTITY_MISMATCH");
+
+        // Delete the invalidated risk through v1 IPC using its stored canonical TradeIdentity.
+        let deleted = ipc::handle_v1_delete_invalidated_trade_risk(
             state,
-            TradeRiskAnchor {
-                account_id: risks.data[0].account_id.clone(),
-                contract: risks.data[0].contract.clone(),
-                opening_fill_id: risks.data[0].opening_fill_id.clone(),
-            },
+            risks.data[0].trade_identity.clone(),
         )
         .expect("delete invalidated risk via v1 IPC");
         assert!(deleted.data.deleted);
@@ -1538,5 +1592,725 @@ mod tests {
             .expect("fills")
             .data
             .is_empty());
+    }
+
+    #[test]
+    fn v1_ipc_queries_paginated_sorted_filtered_trade_log_and_fetches_trade_detail() {
+        let temp = temp_state();
+        let state = &temp.state;
+
+        for (id, name, kind) in [
+            ("DEMO-A", "Demo Primary", AccountKind::Demo),
+            ("DEMO-B", "Demo Secondary", AccountKind::Paper),
+        ] {
+            ipc::handle_v1_create_account(
+                state,
+                CreateAccountInput {
+                    account_id: id.to_string(),
+                    display_name: name.to_string(),
+                    account_kind: kind,
+                    base_currency: "USD".to_string(),
+                    broker: Some("Synthetic Broker".to_string()),
+                    notes: None,
+                },
+            )
+            .expect("create account");
+        }
+
+        ipc::handle_v1_create_instrument(
+            state,
+            CreateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: Some("SYN-IDX".to_string()),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("create SYN-IDX");
+        ipc::handle_v1_create_instrument(
+            state,
+            CreateInstrumentInput {
+                symbol: "SYN-MET".to_string(),
+                root_symbol: Some("SYN-MET".to_string()),
+                name: "Synthetic Metals".to_string(),
+                asset_class: AssetClass::Commodity,
+                currency: "USD".to_string(),
+                multiplier: "10".to_string(),
+                tick_size: Some("0.10".to_string()),
+            },
+        )
+        .expect("create SYN-MET");
+
+        ipc::handle_v1_record_fills(
+            state,
+            vec![
+                NewFillInput {
+                    fill_id: "F-1".to_string(),
+                    order_id: Some("O-1".to_string()),
+                    sequence: Some(1),
+                    timestamp_utc: "2026-01-05T14:30:00Z".to_string(),
+                    account_id: "DEMO-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Buy,
+                    quantity: "2".to_string(),
+                    price: "4200".to_string(),
+                    commission: Some("1.00".to_string()),
+                    fee: Some("0.50".to_string()),
+                },
+                NewFillInput {
+                    fill_id: "F-2".to_string(),
+                    order_id: Some("O-2".to_string()),
+                    sequence: Some(2),
+                    timestamp_utc: "2026-01-05T14:35:00Z".to_string(),
+                    account_id: "DEMO-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Sell,
+                    quantity: "2".to_string(),
+                    price: "4204".to_string(),
+                    commission: Some("1.00".to_string()),
+                    fee: Some("0.50".to_string()),
+                },
+                NewFillInput {
+                    fill_id: "F-1".to_string(),
+                    order_id: Some("O-B1".to_string()),
+                    sequence: Some(1),
+                    timestamp_utc: "2026-01-06T10:00:00Z".to_string(),
+                    account_id: "DEMO-B".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Sell,
+                    quantity: "1".to_string(),
+                    price: "4210".to_string(),
+                    commission: Some("0.50".to_string()),
+                    fee: None,
+                },
+                NewFillInput {
+                    fill_id: "F-2".to_string(),
+                    order_id: Some("O-B2".to_string()),
+                    sequence: Some(2),
+                    timestamp_utc: "2026-01-06T10:15:00Z".to_string(),
+                    account_id: "DEMO-B".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Buy,
+                    quantity: "1".to_string(),
+                    price: "4202".to_string(),
+                    commission: Some("0.50".to_string()),
+                    fee: Some("0.25".to_string()),
+                },
+                NewFillInput {
+                    fill_id: "M-1".to_string(),
+                    order_id: Some("O-M1".to_string()),
+                    sequence: Some(1),
+                    timestamp_utc: "2026-01-07T09:00:00Z".to_string(),
+                    account_id: "DEMO-A".to_string(),
+                    contract: "SYN-MET".to_string(),
+                    side: Side::Buy,
+                    quantity: "1".to_string(),
+                    price: "2450".to_string(),
+                    commission: Some("0.75".to_string()),
+                    fee: Some("0.35".to_string()),
+                },
+            ],
+        )
+        .expect("record fills");
+
+        let recalc_q = ipc::handle_v1_recalculate_trades(state, None).expect("recalculate");
+        let demo_a_f1_trade = recalc_q
+            .data
+            .trades
+            .iter()
+            .find(|t| t.account_id == "DEMO-A" && t.contract == "SYN-IDX")
+            .expect("DEMO-A SYN-IDX trade");
+
+        ipc::handle_v1_set_trade_risk(
+            state,
+            TradeRiskInput {
+                expected_identity: TradeIdentity::from_trade(demo_a_f1_trade)
+                    .expect("DEMO-A SYN-IDX identity"),
+                initial_risk: Some("18.5".to_string()),
+            },
+        )
+        .expect("set risk");
+        ipc::handle_v1_recalculate_trades(state, Some("DEMO-A".to_string()))
+            .expect("recalculate DEMO-A");
+
+        // Page 1 (size 2, default openedAt DESC) returns DEMO-A SYN-MET then DEMO-B SYN-IDX.
+        let page1 = ipc::handle_v1_query_trades(
+            state,
+            Some(TradeLogQuery {
+                page: 1,
+                page_size: 2,
+                ..Default::default()
+            }),
+        )
+        .expect("query page 1");
+        assert_eq!(page1.api_version, IPC_API_VERSION);
+        assert_eq!(page1.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(page1.data.total_items, 3);
+        assert_eq!(page1.data.total_pages, 2);
+        assert!(!page1.data.has_previous_page);
+        assert!(page1.data.has_next_page);
+        assert_eq!(page1.data.account_ids, vec!["DEMO-A", "DEMO-B"]);
+        assert_eq!(page1.data.items.len(), 2);
+        assert_eq!(page1.data.items[0].account_id, "DEMO-A");
+        assert_eq!(page1.data.items[0].contract, "SYN-MET");
+        assert_eq!(page1.data.items[1].account_id, "DEMO-B");
+        assert_eq!(page1.data.items[1].contract, "SYN-IDX");
+
+        // Verify JSON serialization uses exact decimal strings (never numbers) and camelCase keys.
+        let page_json = serde_json::to_value(&page1).expect("serialize page");
+        assert_eq!(page_json["apiVersion"], IPC_API_VERSION);
+        assert!(page_json["data"]["items"][1]["realizedGrossPnl"].is_string());
+        assert_eq!(
+            page_json["data"]["items"][1]["realizedNetPnl"]["state"],
+            "unknown"
+        );
+
+        // Filter by account + instrument + date range.
+        let filtered = ipc::handle_v1_query_trades(
+            state,
+            Some(TradeLogQuery {
+                account_id: Some("DEMO-A".to_string()),
+                instrument: Some("SYN-IDX".to_string()),
+                date_from: Some("2026-01-05".to_string()),
+                date_to: Some("2026-01-05".to_string()),
+                ..Default::default()
+            }),
+        )
+        .expect("filtered query");
+        assert_eq!(filtered.data.total_items, 1);
+        let trade_id = filtered.data.items[0].trade_id.clone();
+
+        // Fetch full trade detail with execution legs and exact Rust calculations.
+        let detail = ipc::handle_v1_get_trade(state, trade_id).expect("get trade detail");
+        assert_eq!(detail.api_version, IPC_API_VERSION);
+        assert_eq!(detail.data.account_id, "DEMO-A");
+        assert_eq!(detail.data.legs.len(), 2);
+        assert_eq!(
+            detail.data.realized_net_pnl,
+            MonetaryAmount::Known(filljournal_calc::Decimal::new(37, 0))
+        );
+        assert_eq!(
+            detail.data.r_multiple,
+            RMultiple::Calculated(filljournal_calc::Decimal::new(2, 0))
+        );
+
+        // Unknown trade ID returns structured TRADE_NOT_FOUND error.
+        let missing = ipc::handle_v1_get_trade(state, "MISSING:TRADE:99".to_string())
+            .expect_err("missing trade must error");
+        assert_eq!(missing.api_version, IPC_API_VERSION);
+        assert_eq!(missing.code, "TRADE_NOT_FOUND");
+        assert!(missing.message.contains("MISSING:TRADE:99"));
+    }
+
+    #[test]
+    fn v1_ipc_get_trade_by_anchor_and_atomic_instrument_risk_recalculation() {
+        let temp = temp_state();
+        let state = &temp.state;
+
+        ipc::handle_v1_create_account(
+            state,
+            CreateAccountInput {
+                account_id: "DEMO-A".to_string(),
+                display_name: "Demo Primary".to_string(),
+                account_kind: AccountKind::Demo,
+                base_currency: "USD".to_string(),
+                broker: None,
+                notes: None,
+            },
+        )
+        .expect("create account");
+        ipc::handle_v1_create_instrument(
+            state,
+            CreateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: Some("SYN-IDX".to_string()),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("create instrument");
+
+        ipc::handle_v1_record_fills(
+            state,
+            vec![
+                NewFillInput {
+                    fill_id: "F-1".to_string(),
+                    order_id: None,
+                    sequence: Some(1),
+                    timestamp_utc: "2026-01-05T14:30:00Z".to_string(),
+                    account_id: "DEMO-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Buy,
+                    quantity: "1".to_string(),
+                    price: "100".to_string(),
+                    commission: Some("0".to_string()),
+                    fee: Some("0".to_string()),
+                },
+                NewFillInput {
+                    fill_id: "F-2".to_string(),
+                    order_id: None,
+                    sequence: Some(2),
+                    timestamp_utc: "2026-01-05T14:35:00Z".to_string(),
+                    account_id: "DEMO-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    side: Side::Sell,
+                    quantity: "1".to_string(),
+                    price: "110".to_string(),
+                    commission: Some("0".to_string()),
+                    fee: Some("0".to_string()),
+                },
+            ],
+        )
+        .expect("record fills");
+        ipc::handle_v1_recalculate_trades(state, None).expect("recalculate");
+
+        let anchor = TradeRiskAnchor {
+            account_id: "DEMO-A".to_string(),
+            contract: "SYN-IDX".to_string(),
+            opening_fill_id: "F-1".to_string(),
+        };
+
+        // Initial gross P&L is 50 at multiplier 5.
+        let initial = ipc::handle_v1_get_trade_by_anchor(state, anchor.clone())
+            .expect("get by anchor initial");
+        assert_eq!(
+            initial.data.realized_gross_pnl,
+            filljournal_calc::Decimal::new(50, 0)
+        );
+
+        // Changing multiplier to 10 recalculates affected trades immediately without a separate recalculate IPC call.
+        ipc::handle_v1_update_instrument(
+            state,
+            UpdateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: "SYN-IDX".to_string(),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "10".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("update multiplier to 10");
+
+        let updated_log = ipc::handle_v1_query_trades(state, None).expect("query trades");
+        assert_eq!(
+            updated_log.data.items[0].realized_gross_pnl,
+            filljournal_calc::Decimal::new(100, 0)
+        );
+        let updated_detail = ipc::handle_v1_get_trade_by_anchor(state, anchor.clone())
+            .expect("get by anchor after multiplier update");
+        assert_eq!(
+            updated_detail.data.realized_gross_pnl,
+            filljournal_calc::Decimal::new(100, 0)
+        );
+
+        let identity = TradeIdentity {
+            account_id: "DEMO-A".to_string(),
+            contract: "SYN-IDX".to_string(),
+            opening_fill_id: "F-1".to_string(),
+            opening_side: PositionSide::Long,
+            opening_role: LegRole::Open,
+            opening_quantity: "1".to_string(),
+            currency: "USD".to_string(),
+        };
+
+        // Setting and deleting risk immediately recalculates R in the same transaction.
+        ipc::handle_v1_set_trade_risk(
+            state,
+            TradeRiskInput {
+                expected_identity: identity.clone(),
+                initial_risk: Some("25".to_string()),
+            },
+        )
+        .expect("set risk 25");
+        let with_risk = ipc::handle_v1_get_trade_by_identity(state, identity.clone())
+            .expect("get by identity after risk");
+        assert_eq!(
+            with_risk.data.r_multiple,
+            RMultiple::Calculated(filljournal_calc::Decimal::new(4, 0))
+        );
+
+        ipc::handle_v1_delete_trade_risk(state, identity.clone()).expect("delete risk");
+        let cleared = ipc::handle_v1_get_trade_by_identity(state, identity)
+            .expect("get by identity after clear");
+        assert_eq!(cleared.data.r_multiple, RMultiple::NotCalculable);
+
+        // Unknown anchor returns TRADE_NOT_FOUND.
+        let missing = ipc::handle_v1_get_trade_by_anchor(
+            state,
+            TradeRiskAnchor {
+                account_id: "DEMO-A".to_string(),
+                contract: "SYN-IDX".to_string(),
+                opening_fill_id: "MISSING-FILL".to_string(),
+            },
+        )
+        .expect_err("missing anchor must return TRADE_NOT_FOUND");
+        assert_eq!(missing.code, "TRADE_NOT_FOUND");
+    }
+
+    #[test]
+    fn v1_ipc_rejects_stale_trade_identity_on_reversal_change_after_batch_undo() {
+        let temp = temp_state();
+        let state = &temp.state;
+
+        ipc::handle_v1_create_account(
+            state,
+            CreateAccountInput {
+                account_id: "DEMO-A".to_string(),
+                display_name: "Demo Primary".to_string(),
+                account_kind: AccountKind::Demo,
+                base_currency: "USD".to_string(),
+                broker: None,
+                notes: None,
+            },
+        )
+        .expect("create account");
+        ipc::handle_v1_create_instrument(
+            state,
+            CreateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: Some("SYN-IDX".to_string()),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("create instrument");
+
+        let mapping = ipc::CsvPreviewMapping::ById {
+            mapping_id: "generic-executions-iso".to_string(),
+        };
+
+        // Batch 1: Sell 1 @ 4200
+        let b1_csv = concat!(
+            "fill_id,timestamp,account_id,contract,side,quantity,price,commission,fee\n",
+            "B1-SHORT-1,2026-01-05T14:30:00Z,DEMO-A,SYN-IDX,sell,1,4200,0,0\n",
+        );
+        let p1 = ipc::handle_v1_preview_csv_import(
+            state,
+            ipc::CsvImportPreviewRequest {
+                source: ipc::CsvPreviewSource::InlineText {
+                    label: "batch1.csv".to_string(),
+                    content: b1_csv.to_string(),
+                },
+                mapping: mapping.clone(),
+                options: Default::default(),
+            },
+        )
+        .expect("preview batch 1");
+        let exp1 = filljournal_storage::ImportConfirmationExpectation::from_preview(&p1.data)
+            .expect("exp 1");
+        let c1 = ipc::handle_v1_confirm_csv_import(
+            state,
+            ipc::CsvImportConfirmRequest {
+                source: ipc::CsvPreviewSource::InlineText {
+                    label: "batch1.csv".to_string(),
+                    content: b1_csv.to_string(),
+                },
+                mapping: mapping.clone(),
+                options: Default::default(),
+                expectation: exp1,
+            },
+        )
+        .expect("confirm batch 1");
+        let batch1_id = c1.data.batch.expect("batch 1").batch_id;
+
+        // Batch 2: Buy 2 @ 4210, Sell 2 @ 4220
+        let b2_csv = concat!(
+            "fill_id,timestamp,account_id,contract,side,quantity,price,commission,fee\n",
+            "B2-BUY-2,2026-01-05T14:35:00Z,DEMO-A,SYN-IDX,buy,2,4210,0,0\n",
+            "B2-SELL-2,2026-01-05T14:40:00Z,DEMO-A,SYN-IDX,sell,2,4220,0,0\n",
+        );
+        let p2 = ipc::handle_v1_preview_csv_import(
+            state,
+            ipc::CsvImportPreviewRequest {
+                source: ipc::CsvPreviewSource::InlineText {
+                    label: "batch2.csv".to_string(),
+                    content: b2_csv.to_string(),
+                },
+                mapping: mapping.clone(),
+                options: Default::default(),
+            },
+        )
+        .expect("preview batch 2");
+        let exp2 = filljournal_storage::ImportConfirmationExpectation::from_preview(&p2.data)
+            .expect("exp 2");
+        ipc::handle_v1_confirm_csv_import(
+            state,
+            ipc::CsvImportConfirmRequest {
+                source: ipc::CsvPreviewSource::InlineText {
+                    label: "batch2.csv".to_string(),
+                    content: b2_csv.to_string(),
+                },
+                mapping,
+                options: Default::default(),
+                expectation: exp2,
+            },
+        )
+        .expect("confirm batch 2");
+
+        let log = ipc::handle_v1_query_trades(state, None).expect("query trades");
+        let reversal_identity = log
+            .data
+            .items
+            .iter()
+            .find(|item| item.opening_fill_id == "B2-BUY-2")
+            .expect("reversal-opened long trade")
+            .trade_identity
+            .clone();
+        assert_eq!(reversal_identity.opening_role, LegRole::ReversalOpen);
+        assert_eq!(reversal_identity.opening_quantity, "1");
+
+        // Undo Batch 1: B2-BUY-2 becomes a regular 2-contract open trade.
+        ipc::handle_v1_undo_import_batch(state, batch1_id).expect("undo batch 1");
+
+        // Direct IPC lookup and risk save with stale reversal identity fail with TRADE_IDENTITY_MISMATCH.
+        let get_err = ipc::handle_v1_get_trade_by_identity(state, reversal_identity.clone())
+            .expect_err("stale identity lookup must fail");
+        assert_eq!(get_err.api_version, IPC_API_VERSION);
+        assert_eq!(get_err.code, "TRADE_IDENTITY_MISMATCH");
+
+        let save_err = ipc::handle_v1_set_trade_risk(
+            state,
+            TradeRiskInput {
+                expected_identity: reversal_identity.clone(),
+                initial_risk: Some("25".to_string()),
+            },
+        )
+        .expect_err("stale identity risk save must fail");
+        assert_eq!(save_err.api_version, IPC_API_VERSION);
+        assert_eq!(save_err.code, "TRADE_IDENTITY_MISMATCH");
+
+        // Verify the live trade was NOT assigned risk 25 or 4R.
+        let log_after = ipc::handle_v1_query_trades(state, None).expect("query after undo");
+        assert_eq!(log_after.data.items.len(), 1);
+        let live_identity = log_after.data.items[0].trade_identity.clone();
+        assert_eq!(live_identity.opening_role, LegRole::Open);
+        assert_eq!(live_identity.opening_quantity, "2");
+        assert_eq!(log_after.data.items[0].initial_risk, None);
+        assert_eq!(log_after.data.items[0].r_multiple, RMultiple::NotCalculable);
+
+        // Save risk with the live identity, then verify stale clear also fails with TRADE_IDENTITY_MISMATCH.
+        ipc::handle_v1_set_trade_risk(
+            state,
+            TradeRiskInput {
+                expected_identity: live_identity.clone(),
+                initial_risk: Some("25".to_string()),
+            },
+        )
+        .expect("save with live identity");
+        let clear_err = ipc::handle_v1_delete_trade_risk(state, reversal_identity)
+            .expect_err("stale identity clear must fail");
+        assert_eq!(clear_err.api_version, IPC_API_VERSION);
+        assert_eq!(clear_err.code, "TRADE_IDENTITY_MISMATCH");
+
+        let still_active = ipc::handle_v1_get_trade_by_identity(state, live_identity)
+            .expect("live trade still has 4R");
+        assert_eq!(
+            still_active.data.r_multiple,
+            RMultiple::Calculated(filljournal_calc::Decimal::new(4, 0))
+        );
+    }
+
+    #[test]
+    fn v1_ipc_undo_invalidated_risk_removed_unblocks_instrument_currency_change() {
+        let temp = temp_state();
+        let state = &temp.state;
+
+        ipc::handle_v1_create_account(
+            state,
+            CreateAccountInput {
+                account_id: "DEMO-A".to_string(),
+                display_name: "Demo Primary".to_string(),
+                account_kind: AccountKind::Demo,
+                base_currency: "USD".to_string(),
+                broker: None,
+                notes: None,
+            },
+        )
+        .expect("create account");
+        ipc::handle_v1_create_instrument(
+            state,
+            CreateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: Some("SYN-IDX".to_string()),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("create instrument");
+
+        let mapping = ipc::CsvPreviewMapping::ById {
+            mapping_id: "generic-executions-iso".to_string(),
+        };
+
+        // Batch 1: Sell 1 @ 4200
+        let b1_csv = concat!(
+            "fill_id,timestamp,account_id,contract,side,quantity,price,commission,fee\n",
+            "B1-SHORT-1,2026-01-05T14:30:00Z,DEMO-A,SYN-IDX,sell,1,4200,0,0\n",
+        );
+        let p1 = ipc::handle_v1_preview_csv_import(
+            state,
+            ipc::CsvImportPreviewRequest {
+                source: ipc::CsvPreviewSource::InlineText {
+                    label: "batch1.csv".to_string(),
+                    content: b1_csv.to_string(),
+                },
+                mapping: mapping.clone(),
+                options: Default::default(),
+            },
+        )
+        .expect("preview batch 1");
+        let exp1 = filljournal_storage::ImportConfirmationExpectation::from_preview(&p1.data)
+            .expect("exp 1");
+        let c1 = ipc::handle_v1_confirm_csv_import(
+            state,
+            ipc::CsvImportConfirmRequest {
+                source: ipc::CsvPreviewSource::InlineText {
+                    label: "batch1.csv".to_string(),
+                    content: b1_csv.to_string(),
+                },
+                mapping: mapping.clone(),
+                options: Default::default(),
+                expectation: exp1,
+            },
+        )
+        .expect("confirm batch 1");
+        let batch1_id = c1.data.batch.expect("batch 1").batch_id;
+
+        // Batch 2: Buy 2 @ 4210, Sell 2 @ 4220
+        let b2_csv = concat!(
+            "fill_id,timestamp,account_id,contract,side,quantity,price,commission,fee\n",
+            "B2-BUY-2,2026-01-05T14:35:00Z,DEMO-A,SYN-IDX,buy,2,4210,0,0\n",
+            "B2-SELL-2,2026-01-05T14:40:00Z,DEMO-A,SYN-IDX,sell,2,4220,0,0\n",
+        );
+        let p2 = ipc::handle_v1_preview_csv_import(
+            state,
+            ipc::CsvImportPreviewRequest {
+                source: ipc::CsvPreviewSource::InlineText {
+                    label: "batch2.csv".to_string(),
+                    content: b2_csv.to_string(),
+                },
+                mapping: mapping.clone(),
+                options: Default::default(),
+            },
+        )
+        .expect("preview batch 2");
+        let exp2 = filljournal_storage::ImportConfirmationExpectation::from_preview(&p2.data)
+            .expect("exp 2");
+        ipc::handle_v1_confirm_csv_import(
+            state,
+            ipc::CsvImportConfirmRequest {
+                source: ipc::CsvPreviewSource::InlineText {
+                    label: "batch2.csv".to_string(),
+                    content: b2_csv.to_string(),
+                },
+                mapping,
+                options: Default::default(),
+                expectation: exp2,
+            },
+        )
+        .expect("confirm batch 2");
+
+        // Save risk 25 on the final reversal-opened short trade (B2-SELL-2).
+        let log_before = ipc::handle_v1_query_trades(state, None).expect("query before undo");
+        let final_reversal = log_before
+            .data
+            .items
+            .iter()
+            .find(|item| item.opening_fill_id == "B2-SELL-2")
+            .expect("final reversal-opened trade exists");
+        assert_eq!(
+            final_reversal.trade_identity.opening_side,
+            PositionSide::Short
+        );
+        assert_eq!(
+            final_reversal.trade_identity.opening_role,
+            LegRole::ReversalOpen
+        );
+        assert_eq!(final_reversal.trade_identity.opening_quantity, "1");
+
+        ipc::handle_v1_set_trade_risk(
+            state,
+            TradeRiskInput {
+                expected_identity: final_reversal.trade_identity.clone(),
+                initial_risk: Some("25".to_string()),
+            },
+        )
+        .expect("save risk 25 on final reversal-opened trade");
+
+        // Undo batch 1 -> B2-SELL-2 no longer opens a trade; its risk stays invalidated (trade_id: None).
+        ipc::handle_v1_undo_import_batch(state, batch1_id).expect("undo batch 1");
+
+        let risks_after_undo =
+            ipc::handle_v1_list_trade_risks(state, None).expect("list risks after undo");
+        assert_eq!(risks_after_undo.data.len(), 1);
+        assert_eq!(risks_after_undo.data[0].trade_id, None);
+        assert_eq!(risks_after_undo.data[0].opening_fill_id, "B2-SELL-2");
+
+        // Currency safeguard still rejects changing USD -> EUR while invalidated USD risk exists.
+        let conflict_err = ipc::handle_v1_update_instrument(
+            state,
+            UpdateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: "SYN-IDX".to_string(),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "EUR".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect_err("invalidated USD risk must still block currency change");
+        assert_eq!(conflict_err.api_version, IPC_API_VERSION);
+        assert_eq!(conflict_err.code, "INSTRUMENT_CURRENCY_CONFLICT");
+
+        // Remove the invalidated risk via v1_delete_invalidated_trade_risk.
+        let deleted = ipc::handle_v1_delete_invalidated_trade_risk(
+            state,
+            risks_after_undo.data[0].trade_identity.clone(),
+        )
+        .expect("delete invalidated risk");
+        assert!(deleted.data.deleted);
+        assert!(ipc::handle_v1_list_trade_risks(state, None)
+            .expect("list remaining risks")
+            .data
+            .is_empty());
+
+        // Changing SYN-IDX currency from USD to EUR now succeeds and recalculates trades to EUR.
+        let updated_inst = ipc::handle_v1_update_instrument(
+            state,
+            UpdateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: "SYN-IDX".to_string(),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "EUR".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("currency edit succeeds after removing invalidated risk");
+        assert_eq!(updated_inst.data.currency, "EUR");
+
+        let log_after = ipc::handle_v1_query_trades(state, None).expect("query after currency");
+        assert_eq!(log_after.data.items.len(), 1);
+        assert_eq!(log_after.data.items[0].currency, "EUR");
+        assert_eq!(
+            log_after.data.items[0].realized_gross_pnl,
+            filljournal_calc::Decimal::new(100, 0)
+        );
     }
 }

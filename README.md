@@ -109,6 +109,14 @@ cargo test -p filljournal-storage --test csv_import_preview_contract
 cargo test -p filljournal-storage --test import_confirmation_and_undo
 ```
 
+## Trade Log, Trade Detail, & Management UI
+
+The React + TypeScript UI (`src/`) connects directly to Rust over versioned Tauri IPC (`v1_*` commands) with zero parallel P&L, cost, or R calculations in the browser:
+
+- **Paginated trade log (`v1_query_trades`):** Queries persisted recalculated trades in strictly read-only SQLite snapshots with server-side pagination, exact base-10 `Decimal` sorting (never `REAL` or string lexicographical sorting, placing `Unknown` and `NotCalculable` entries last), and filtering by account, instrument/contract (matching both exact contract symbol and root instrument), trade status, and inclusive UTC date bounds. Trades from different accounts always appear as separate rows and are never merged.
+- **Trade detail view (`v1_get_trade_by_identity` / `v1_get_trade_by_anchor` / `v1_get_trade`):** Binds the inspected trade, its unsaved risk draft, and Rust-side risk saves/clears (`v1_set_trade_risk`, `v1_delete_trade_risk`) to the canonical `TradeIdentity` (`accountId`, `contract`, `openingFillId`, `openingSide`, `openingRole`, `openingQuantity`, `currency`)—the exact same identity used by stored-risk matching during recalculation. Positional renumbering or material opening changes (such as a reversal open changing into a regular open after batch undo) are enforced atomically inside SQLite transactions (`TRADE_IDENTITY_MISMATCH`) and invalidate stale UI drafts. Displays the trade's complete execution legs, realized gross/net P&L, proportionally allocated commissions and fees, open carrying costs, missing-cost `Unknown` states, and R-multiple verbatim from `filljournal-calc`, with atomic Rust recalculation when setting or clearing initial risk.
+- **Account & instrument management:** Supports creating, editing, archiving/unarchiving, and deleting accounts alongside creating, editing, and deleting instrument specifications with exact base-10 `TEXT` decimal multipliers and tick sizes. Any instrument update changing calculation inputs (`multiplier`, `currency`, or `root_symbol`) atomically recalculates affected accounts inside the same SQLite transaction.
+
 ## Synthetic Demo Data
 
 The `filljournal-demo` workspace crate generates completely invented, reproducible synthetic demo datasets for accounts `DEMO-A`, `DEMO-B`, and `PAPER-A` across fictional instruments (`SYN-IDX`, `SYN-TEC`, `SYN-MET`, `SYN-EQ`). Every generated dataset covers partial fills, position reversals, and missing fees using a fixed UTC starting timestamp (`2026-01-05T14:30:00Z`), deterministic ordering, and LF line endings so the same seed always produces byte-identical output across platforms (including Windows).

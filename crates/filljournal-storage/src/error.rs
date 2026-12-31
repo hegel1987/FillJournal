@@ -3,6 +3,8 @@ use std::fmt;
 use filljournal_calc::{DecimalParseError, LedgerError, TimestampError};
 use filljournal_import::ImportError;
 
+use crate::models::TradeIdentity;
+
 /// Errors returned by [`crate::JournalStore`] and schema migration routines.
 #[derive(Debug)]
 pub enum StorageError {
@@ -87,6 +89,10 @@ pub enum StorageError {
         trade_id: String,
         account_id: String,
     },
+    TradeIdentityMismatch {
+        expected: Box<TradeIdentity>,
+        actual: Box<TradeIdentity>,
+    },
     TradeAccountMismatch {
         trade_id: String,
         expected_account_id: String,
@@ -170,6 +176,7 @@ impl StorageError {
             Self::DuplicateFill { .. } => "DUPLICATE_FILL",
             Self::FillNotFound { .. } => "FILL_NOT_FOUND",
             Self::TradeNotFound { .. } => "TRADE_NOT_FOUND",
+            Self::TradeIdentityMismatch { .. } => "TRADE_IDENTITY_MISMATCH",
             Self::TradeAccountMismatch { .. } => "TRADE_ACCOUNT_MISMATCH",
             Self::TradeRiskNotFound { .. } => "TRADE_RISK_NOT_FOUND",
             Self::ImportMappingNotFound { .. } => "IMPORT_MAPPING_NOT_FOUND",
@@ -297,9 +304,19 @@ impl fmt::Display for StorageError {
             Self::TradeNotFound {
                 trade_id,
                 account_id,
-            } => write!(
+            } => {
+                if account_id.is_empty() {
+                    write!(f, "trade '{trade_id}' was not found")
+                } else {
+                    write!(
+                        f,
+                        "trade '{trade_id}' was not found for account '{account_id}'"
+                    )
+                }
+            }
+            Self::TradeIdentityMismatch { expected, actual } => write!(
                 f,
-                "trade '{trade_id}' was not found for account '{account_id}'"
+                "trade opening identity changed: expected {expected}, found {actual}"
             ),
             Self::TradeAccountMismatch {
                 trade_id,

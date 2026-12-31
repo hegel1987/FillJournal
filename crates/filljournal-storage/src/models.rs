@@ -4,7 +4,8 @@ use std::str::FromStr;
 use filljournal_calc::{
     parse_contract_multiplier, parse_exact_input_decimal, parse_fill_cost, parse_fill_price,
     parse_fill_quantity, parse_initial_risk, CalculationOutput, ContractSpec, Decimal,
-    DecimalParseError, Fill, Side, TradeRisk, UtcTimestamp, MAX_FILL_PRICE,
+    DecimalParseError, Fill, LegRole, MonetaryAmount, PositionSide, RMultiple, Side, Trade,
+    TradeRisk, TradeStatus, UtcTimestamp, MAX_FILL_PRICE,
 };
 use filljournal_import::{ImportPreviewResult, RowMode};
 use serde::{Deserialize, Serialize};
@@ -332,8 +333,8 @@ impl StoredFill {
     }
 }
 
-/// Stable opening-fill identity anchoring a stored trade risk to a specific
-/// account, contract, and opening fill.
+/// Stable opening-fill anchor identifying a trade slot by account, contract,
+/// and opening fill ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TradeRiskAnchor {
@@ -342,27 +343,148 @@ pub struct TradeRiskAnchor {
     pub opening_fill_id: String,
 }
 
-/// Input payload for setting or updating user-provided initial monetary risk on
-/// a trade identified by its stable opening-fill anchor
-/// `(account_id, contract, opening_fill_id)`.
+/// Canonical opening identity of a trade.
+///
+/// Uniquely identifies both *which* execution fill opened the trade and *how*
+/// that fill opened it (position side, opening leg role, allocated opening
+/// quantity, and contract currency).
+///
+/// Used identically across:
+/// - Stored `trade_risks` matching during recalculation
+/// - Transaction-level validation when saving or clearing trade risk
+/// - Trade Detail selection and unsaved risk draft binding in the UI
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TradeRiskInput {
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TradeIdentity {
     pub account_id: String,
     pub contract: String,
     pub opening_fill_id: String,
+    pub opening_side: PositionSide,
+    pub opening_role: LegRole,
+    pub opening_quantity: String,
     pub currency: String,
+}
+
+impl TradeIdentity {
+    /// Extracts the canonical opening identity from a calculated [`Trade`].
+    pub fn from_trade(trade: &Trade) -> Result<Self, StorageError> {
+        let opening_leg = trade
+            .legs
+            .first()
+            .ok_or_else(|| StorageError::CorruptData {
+                context: "Trade.legs",
+                detail: format!("trade '{}' has no opening leg", trade.trade_id),
+            })?;
+        Ok(Self {
+            account_id: trade.account_id.clone(),
+            contract: trade.contract.clone(),
+            opening_fill_id: opening_leg.fill_id.clone(),
+            opening_side: trade.side,
+            opening_role: opening_leg.role,
+            opening_quantity: canonical_decimal_string(opening_leg.quantity),
+            currency: trade.currency.clone(),
+        })
+    }
+
+    /// Returns the `(account_id, contract, opening_fill_id)` anchor portion of
+    /// this trade identity.
+    pub fn anchor(&self) -> TradeRiskAnchor {
+        TradeRiskAnchor {
+            account_id: self.account_id.clone(),
+            contract: self.contract.clone(),
+            opening_fill_id: self.opening_fill_id.clone(),
+        }
+    }
+
+    /// Validates every field of this trade identity and parses its exact
+    /// base-10 `opening_quantity`.
+    pub(crate) fn validate_and_parse_quantity(&self) -> Result<Decimal, StorageError> {
+        validate_identifier("account_id", &self.account_id)?;
+        validate_identifier("contract", &self.contract)?;
+        validate_identifier("opening_fill_id", &self.opening_fill_id)?;
+        validate_currency("currency", &self.currency)?;
+        if !matches!(self.opening_role, LegRole::Open | LegRole::ReversalOpen) {
+            return Err(StorageError::Validation {
+                field: "opening_role",
+                detail: format!(
+                    "opening_role must be 'open' or 'reversalOpen', got '{}'",
+                    opening_role_label(self.opening_role)
+                ),
+            });
+        }
+        parse_fill_quantity(&self.opening_quantity).map_err(|source| StorageError::DecimalParse {
+            field: "opening_quantity",
+            source,
+        })
+    }
+
+    /// Returns `true` if and only if both identities refer to the same opening
+    /// fill with identical opening side, opening role, exact base-10 opening
+    /// quantity, and currency.
+    pub fn matches(&self, other: &Self) -> Result<bool, StorageError> {
+        let lhs_qty = self.validate_and_parse_quantity()?;
+        let rhs_qty = other.validate_and_parse_quantity()?;
+        Ok(self.account_id == other.account_id
+            && self.contract == other.contract
+            && self.opening_fill_id == other.opening_fill_id
+            && self.opening_side == other.opening_side
+            && self.opening_role == other.opening_role
+            && lhs_qty == rhs_qty
+            && self.currency == other.currency)
+    }
+}
+
+fn opening_side_label(side: PositionSide) -> &'static str {
+    match side {
+        PositionSide::Long => "long",
+        PositionSide::Short => "short",
+    }
+}
+
+fn opening_role_label(role: LegRole) -> &'static str {
+    match role {
+        LegRole::Open => "open",
+        LegRole::Add => "add",
+        LegRole::PartialClose => "partialClose",
+        LegRole::Close => "close",
+        LegRole::ReversalClose => "reversalClose",
+        LegRole::ReversalOpen => "reversalOpen",
+    }
+}
+
+impl fmt::Display for TradeIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}:{} ({} {} qty {} {})",
+            self.account_id,
+            self.contract,
+            self.opening_fill_id,
+            opening_side_label(self.opening_side),
+            opening_role_label(self.opening_role),
+            self.opening_quantity,
+            self.currency
+        )
+    }
+}
+
+/// Input payload for setting or updating user-provided initial monetary risk on
+/// a trade verified by its full [`TradeIdentity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TradeRiskInput {
+    pub expected_identity: TradeIdentity,
     #[serde(default)]
     pub initial_risk: Option<String>,
 }
 
-/// Persisted trade initial-risk record anchored to the trade's stable opening
-/// fill `(account_id, contract, opening_fill_id)` and opening leg fingerprint.
+/// Persisted trade initial-risk record anchored to the trade's canonical
+/// [`TradeIdentity`].
 ///
 /// `trade_id` reflects the current recalculated positional trade ID when the
-/// opening anchor matches an active trade, or `None` when historical fill edits
-/// invalidated the association so risk is never silently transferred to another
-/// trade.
+/// stored [`TradeIdentity`] matches an active trade, or `None` when historical
+/// fill edits invalidated the association so risk is never silently transferred
+/// to another or materially changed trade.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredTradeRisk {
@@ -370,6 +492,7 @@ pub struct StoredTradeRisk {
     pub account_id: String,
     pub contract: String,
     pub opening_fill_id: String,
+    pub trade_identity: TradeIdentity,
     pub currency: String,
     pub initial_risk: Option<String>,
     pub updated_at_utc: String,
@@ -588,6 +711,208 @@ pub struct UndoImportBatchResult {
     pub affected_accounts: Vec<String>,
     pub calculation: CalculationOutput,
     pub database_state_fingerprint: String,
+}
+
+/// Default page size for paginated trade log queries.
+pub const DEFAULT_TRADE_LOG_PAGE_SIZE: u32 = 25;
+
+/// Maximum page size accepted by paginated trade log queries.
+pub const MAX_TRADE_LOG_PAGE_SIZE: u32 = 200;
+
+fn default_trade_log_page() -> u32 {
+    1
+}
+
+fn default_trade_log_page_size() -> u32 {
+    DEFAULT_TRADE_LOG_PAGE_SIZE
+}
+
+/// Sortable columns supported by [`crate::JournalStore::query_trades`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TradeSortField {
+    #[default]
+    OpenedAt,
+    ClosedAt,
+    AccountId,
+    Contract,
+    Side,
+    Status,
+    EntryQuantity,
+    RealizedGrossPnl,
+    RealizedCost,
+    RealizedNetPnl,
+    RMultiple,
+}
+
+/// Sort direction for [`TradeLogQuery`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SortDirection {
+    Asc,
+    #[default]
+    Desc,
+}
+
+/// Paginated, sorted, and filtered query parameters for stored trades.
+///
+/// Date bounds accept either a UTC calendar date (`YYYY-MM-DD`, inclusive of
+/// the full UTC day) or a strict RFC 3339 UTC timestamp (`...Z` or `+00:00`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TradeLogQuery {
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub instrument: Option<String>,
+    #[serde(default)]
+    pub status: Option<TradeStatus>,
+    #[serde(default)]
+    pub date_from: Option<String>,
+    #[serde(default)]
+    pub date_to: Option<String>,
+    #[serde(default)]
+    pub sort_by: TradeSortField,
+    #[serde(default)]
+    pub sort_direction: SortDirection,
+    #[serde(default = "default_trade_log_page")]
+    pub page: u32,
+    #[serde(default = "default_trade_log_page_size")]
+    pub page_size: u32,
+}
+
+impl Default for TradeLogQuery {
+    fn default() -> Self {
+        Self {
+            account_id: None,
+            instrument: None,
+            status: None,
+            date_from: None,
+            date_to: None,
+            sort_by: TradeSortField::default(),
+            sort_direction: SortDirection::default(),
+            page: default_trade_log_page(),
+            page_size: default_trade_log_page_size(),
+        }
+    }
+}
+
+/// Single stored trade row returned in a [`TradeLogPage`].
+///
+/// All monetary, quantity, price, cost, P&L, and R values are exact outputs
+/// produced by `filljournal-calc` and stored in SQLite `TEXT` columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradeLogEntry {
+    pub trade_id: String,
+    pub account_id: String,
+    pub contract: String,
+    pub instrument: String,
+    pub currency: String,
+    pub contract_multiplier: Decimal,
+    pub side: PositionSide,
+    pub status: TradeStatus,
+    pub opened_at: UtcTimestamp,
+    pub closed_at: Option<UtcTimestamp>,
+    pub opening_fill_id: String,
+    pub trade_identity: TradeIdentity,
+    pub entry_quantity: Decimal,
+    pub exit_quantity: Decimal,
+    pub open_quantity: Decimal,
+    pub max_quantity: Decimal,
+    pub average_entry_price: Decimal,
+    pub open_average_entry_price: Option<Decimal>,
+    pub average_exit_price: Option<Decimal>,
+    pub entry_notional: Decimal,
+    pub exit_notional: Decimal,
+    pub realized_gross_pnl: Decimal,
+    pub realized_commission: MonetaryAmount,
+    pub realized_fee: MonetaryAmount,
+    pub realized_cost: MonetaryAmount,
+    pub realized_net_pnl: MonetaryAmount,
+    pub open_commission: MonetaryAmount,
+    pub open_fee: MonetaryAmount,
+    pub open_cost: MonetaryAmount,
+    pub initial_risk: Option<Decimal>,
+    pub r_multiple: RMultiple,
+    pub has_missing_fee: bool,
+    pub has_missing_cost: bool,
+    pub execution_count: u64,
+}
+
+/// Paginated response returned by [`crate::JournalStore::query_trades`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradeLogPage {
+    pub items: Vec<TradeLogEntry>,
+    pub page: u32,
+    pub page_size: u32,
+    pub total_items: u64,
+    pub total_pages: u32,
+    pub has_previous_page: bool,
+    pub has_next_page: bool,
+    pub account_ids: Vec<String>,
+    pub instruments: Vec<String>,
+}
+
+/// Parses an inclusive UTC date/timestamp filter bound (`YYYY-MM-DD` or strict
+/// RFC 3339 UTC timestamp).
+pub(crate) fn parse_utc_date_bound(
+    field: &'static str,
+    raw: &str,
+    end_of_day: bool,
+) -> Result<UtcTimestamp, StorageError> {
+    if raw.trim().is_empty() {
+        return Err(StorageError::Validation {
+            field,
+            detail: "date filter must not be empty".to_string(),
+        });
+    }
+    if raw != raw.trim() {
+        return Err(StorageError::Validation {
+            field,
+            detail: "date filter must not contain leading or trailing whitespace".to_string(),
+        });
+    }
+
+    let bytes = raw.as_bytes();
+    if bytes.len() == 10
+        && raw.is_ascii()
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        let year = raw[0..4]
+            .parse::<i32>()
+            .map_err(|_| StorageError::Validation {
+                field,
+                detail: format!("invalid UTC date '{raw}'"),
+            })?;
+        let month = raw[5..7]
+            .parse::<u8>()
+            .map_err(|_| StorageError::Validation {
+                field,
+                detail: format!("invalid UTC date '{raw}'"),
+            })?;
+        let day = raw[8..10]
+            .parse::<u8>()
+            .map_err(|_| StorageError::Validation {
+                field,
+                detail: format!("invalid UTC date '{raw}'"),
+            })?;
+        let (hour, minute, second, nanos) = if end_of_day {
+            (23, 59, 59, 999_999_999)
+        } else {
+            (0, 0, 0, 0)
+        };
+        return UtcTimestamp::from_ymd_hms_nanos(year, month, day, hour, minute, second, nanos)
+            .map_err(|source| StorageError::TimestampParse { field, source });
+    }
+
+    UtcTimestamp::parse_rfc3339_utc(raw)
+        .map_err(|source| StorageError::TimestampParse { field, source })
 }
 
 pub(crate) fn validate_identifier(field: &'static str, value: &str) -> Result<(), StorageError> {

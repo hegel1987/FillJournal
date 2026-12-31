@@ -30,8 +30,9 @@ pub use models::{
     AccountKind, AccountRecord, AssetClass, CreateAccountInput, CreateInstrumentInput,
     ImportBatchAccountSummary, ImportBatchRecord, ImportBatchStatus, ImportCommitResult,
     ImportCommitStatus, ImportConfirmationExpectation, InstrumentRecord, JournalInfo, NewFillInput,
-    SaveImportMappingInput, StoredFill, StoredImportMapping, StoredTradeRisk, TradeRiskAnchor,
-    TradeRiskInput, UndoImportBatchResult, UpdateAccountInput, UpdateInstrumentInput,
-    MAX_SAFE_SEQUENCE,
+    SaveImportMappingInput, SortDirection, StoredFill, StoredImportMapping, StoredTradeRisk,
+    TradeIdentity, TradeLogEntry, TradeLogPage, TradeLogQuery, TradeRiskAnchor, TradeRiskInput,
+    TradeSortField, UndoImportBatchResult, UpdateAccountInput, UpdateInstrumentInput,
+    DEFAULT_TRADE_LOG_PAGE_SIZE, MAX_SAFE_SEQUENCE, MAX_TRADE_LOG_PAGE_SIZE,
 };
 pub use store::JournalStore;

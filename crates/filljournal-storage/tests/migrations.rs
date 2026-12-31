@@ -1,10 +1,10 @@
 use std::fs;
 use std::path::Path;
 
-use filljournal_calc::Side;
+use filljournal_calc::{LegRole, PositionSide, Side};
 use filljournal_storage::{
     sha256_hex, AccountKind, AssetClass, CreateAccountInput, CreateInstrumentInput, JournalStore,
-    Migration, NewFillInput, StorageError, TradeRiskInput, BUILTIN_MIGRATIONS,
+    Migration, NewFillInput, StorageError, TradeIdentity, TradeRiskInput, BUILTIN_MIGRATIONS,
     CURRENT_SCHEMA_VERSION, FILLJOURNAL_APPLICATION_ID,
 };
 use rusqlite::{Connection, OpenFlags};
@@ -1236,10 +1236,15 @@ fn migration_attempting_transaction_control_or_pragma_cannot_commit_destructive_
         seed_minimal_synthetic_journal(&mut store);
         store
             .upsert_trade_risk(&TradeRiskInput {
-                account_id: "DEMO-A".to_string(),
-                contract: "SYN-IDX".to_string(),
-                opening_fill_id: "FILL-0001".to_string(),
-                currency: "USD".to_string(),
+                expected_identity: TradeIdentity {
+                    account_id: "DEMO-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    opening_fill_id: "FILL-0001".to_string(),
+                    opening_side: PositionSide::Long,
+                    opening_role: LegRole::Open,
+                    opening_quantity: "2".to_string(),
+                    currency: "USD".to_string(),
+                },
                 initial_risk: Some("10.00".to_string()),
             })
             .expect("save baseline risk");

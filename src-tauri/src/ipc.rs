@@ -10,8 +10,8 @@ use filljournal_storage::{
     AccountRecord, CreateAccountInput, CreateInstrumentInput, ImportBatchRecord,
     ImportCommitResult, ImportConfirmationExpectation, InstrumentRecord, JournalInfo, JournalStore,
     NewFillInput, SaveImportMappingInput, StorageError, StoredFill, StoredImportMapping,
-    StoredTradeRisk, TradeRiskAnchor, TradeRiskInput, UndoImportBatchResult, UpdateAccountInput,
-    UpdateInstrumentInput,
+    StoredTradeRisk, TradeIdentity, TradeLogPage, TradeLogQuery, TradeRiskAnchor, TradeRiskInput,
+    UndoImportBatchResult, UpdateAccountInput, UpdateInstrumentInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -280,10 +280,20 @@ pub fn handle_v1_set_trade_risk(
 
 pub fn handle_v1_delete_trade_risk(
     state: &JournalState,
-    anchor: TradeRiskAnchor,
+    expected_identity: TradeIdentity,
 ) -> Result<IpcResponse<DeleteResult>, IpcError> {
     state.with_store(|store| {
-        let deleted = store.delete_trade_risk(&anchor)?;
+        let deleted = store.delete_trade_risk(&expected_identity)?;
+        Ok(DeleteResult { deleted })
+    })
+}
+
+pub fn handle_v1_delete_invalidated_trade_risk(
+    state: &JournalState,
+    expected_identity: TradeIdentity,
+) -> Result<IpcResponse<DeleteResult>, IpcError> {
+    state.with_store(|store| {
+        let deleted = store.delete_invalidated_trade_risk(&expected_identity)?;
         Ok(DeleteResult { deleted })
     })
 }
@@ -303,6 +313,64 @@ pub fn handle_v1_list_trades(
     account_id: Option<String>,
 ) -> Result<IpcResponse<Vec<Trade>>, IpcError> {
     state.with_store(|store| store.list_trades(account_id.as_deref()))
+}
+
+pub fn handle_v1_query_trades(
+    state: &JournalState,
+    query: Option<TradeLogQuery>,
+) -> Result<IpcResponse<TradeLogPage>, IpcError> {
+    let effective = query.unwrap_or_default();
+    state.with_store_readonly(|store| store.query_trades(&effective))
+}
+
+pub fn handle_v1_get_trade(
+    state: &JournalState,
+    trade_id: String,
+) -> Result<IpcResponse<Trade>, IpcError> {
+    state.with_store_readonly(|store| {
+        store
+            .get_trade(&trade_id)?
+            .ok_or_else(|| StorageError::TradeNotFound {
+                trade_id,
+                account_id: String::new(),
+            })
+    })
+}
+
+pub fn handle_v1_get_trade_by_anchor(
+    state: &JournalState,
+    anchor: TradeRiskAnchor,
+) -> Result<IpcResponse<Trade>, IpcError> {
+    state.with_store_readonly(|store| {
+        store
+            .get_trade_by_anchor(&anchor)?
+            .ok_or_else(|| StorageError::TradeNotFound {
+                trade_id: format!(
+                    "{}:{}:{}",
+                    anchor.account_id, anchor.contract, anchor.opening_fill_id
+                ),
+                account_id: anchor.account_id,
+            })
+    })
+}
+
+pub fn handle_v1_get_trade_by_identity(
+    state: &JournalState,
+    expected_identity: TradeIdentity,
+) -> Result<IpcResponse<Trade>, IpcError> {
+    state.with_store_readonly(|store| {
+        store
+            .get_trade_by_identity(&expected_identity)?
+            .ok_or_else(|| StorageError::TradeNotFound {
+                trade_id: format!(
+                    "{}:{}:{}",
+                    expected_identity.account_id,
+                    expected_identity.contract,
+                    expected_identity.opening_fill_id
+                ),
+                account_id: expected_identity.account_id,
+            })
+    })
 }
 
 pub fn handle_v1_list_positions(

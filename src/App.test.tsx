@@ -538,36 +538,43 @@ describe("IPC sequence validation", () => {
     });
   });
 
-  it("passes stable opening-fill anchors when setting and deleting trade risks", async () => {
-    const anchor = {
+  it("passes canonical trade identities when setting and deleting trade risks", async () => {
+    const expectedIdentity = {
       accountId: "ACC-A",
       contract: "SYN-Y",
       openingFillId: "M-3",
+      openingSide: "long" as const,
+      openingRole: "open" as const,
+      openingQuantity: "2",
+      currency: "USD",
     };
     invokeMock.mockResolvedValueOnce({
       apiVersion: IPC_API_VERSION,
-      schemaVersion: 1,
+      schemaVersion: 3,
       data: {
         tradeId: "ACC-A:SYN-Y:1",
-        ...anchor,
+        accountId: expectedIdentity.accountId,
+        contract: expectedIdentity.contract,
+        openingFillId: expectedIdentity.openingFillId,
+        tradeIdentity: expectedIdentity,
         currency: "USD",
         initialRisk: "4",
         updatedAtUtc: "2026-01-05T14:30:00Z",
       },
     });
-    await setTradeRisk({ ...anchor, currency: "USD", initialRisk: "4" });
+    await setTradeRisk({ expectedIdentity, initialRisk: "4" });
     expect(invokeMock).toHaveBeenCalledWith("v1_set_trade_risk", {
-      input: { ...anchor, currency: "USD", initialRisk: "4" },
+      input: { expectedIdentity, initialRisk: "4" },
     });
 
     invokeMock.mockResolvedValueOnce({
       apiVersion: IPC_API_VERSION,
-      schemaVersion: 1,
+      schemaVersion: 3,
       data: { deleted: true },
     });
-    await deleteTradeRisk(anchor);
+    await deleteTradeRisk(expectedIdentity);
     expect(invokeMock).toHaveBeenCalledWith("v1_delete_trade_risk", {
-      anchor,
+      expectedIdentity,
     });
   });
 });

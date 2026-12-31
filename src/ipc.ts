@@ -3,6 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 export const IPC_API_VERSION = 1 as const;
 export const MAX_SAFE_SEQUENCE = Number.MAX_SAFE_INTEGER;
 export const DEFAULT_MAX_CSV_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_TRADE_LOG_PAGE_SIZE = 25;
+export const MAX_TRADE_LOG_PAGE_SIZE = 200;
+
+export function hasTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
 
 export interface FillSummary {
   grossPnlCents: number;
@@ -169,11 +175,18 @@ export interface TradeRiskAnchor {
   openingFillId: string;
 }
 
-export interface TradeRiskInput {
+export interface TradeIdentity {
   accountId: string;
   contract: string;
   openingFillId: string;
+  openingSide: PositionSide;
+  openingRole: LegRole;
+  openingQuantity: string;
   currency: string;
+}
+
+export interface TradeRiskInput {
+  expectedIdentity: TradeIdentity;
   initialRisk?: string | null;
 }
 
@@ -182,6 +195,7 @@ export interface StoredTradeRisk {
   accountId: string;
   contract: string;
   openingFillId: string;
+  tradeIdentity: TradeIdentity;
   currency: string;
   initialRisk: string | null;
   updatedAtUtc: string;
@@ -302,6 +316,82 @@ export interface CalculationOutput {
   trades: Trade[];
   currencySummaries: CurrencySummary[];
   accountCurrencySummaries: AccountCurrencySummary[];
+}
+
+export type TradeSortField =
+  | "openedAt"
+  | "closedAt"
+  | "accountId"
+  | "contract"
+  | "side"
+  | "status"
+  | "entryQuantity"
+  | "realizedGrossPnl"
+  | "realizedCost"
+  | "realizedNetPnl"
+  | "rMultiple";
+
+export type SortDirection = "asc" | "desc";
+
+export interface TradeLogQuery {
+  accountId?: string | null;
+  instrument?: string | null;
+  status?: TradeStatus | null;
+  dateFrom?: string | null;
+  dateTo?: string | null;
+  sortBy?: TradeSortField;
+  sortDirection?: SortDirection;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface TradeLogEntry {
+  tradeId: string;
+  accountId: string;
+  contract: string;
+  instrument: string;
+  currency: string;
+  contractMultiplier: string;
+  side: PositionSide;
+  status: TradeStatus;
+  openedAt: string;
+  closedAt: string | null;
+  openingFillId: string;
+  tradeIdentity: TradeIdentity;
+  entryQuantity: string;
+  exitQuantity: string;
+  openQuantity: string;
+  maxQuantity: string;
+  averageEntryPrice: string;
+  openAverageEntryPrice: string | null;
+  averageExitPrice: string | null;
+  entryNotional: string;
+  exitNotional: string;
+  realizedGrossPnl: string;
+  realizedCommission: MonetaryAmount;
+  realizedFee: MonetaryAmount;
+  realizedCost: MonetaryAmount;
+  realizedNetPnl: MonetaryAmount;
+  openCommission: MonetaryAmount;
+  openFee: MonetaryAmount;
+  openCost: MonetaryAmount;
+  initialRisk: string | null;
+  rMultiple: RMultiple;
+  hasMissingFee: boolean;
+  hasMissingCost: boolean;
+  executionCount: number;
+}
+
+export interface TradeLogPage {
+  items: TradeLogEntry[];
+  page: number;
+  pageSize: number;
+  totalItems: number;
+  totalPages: number;
+  hasPreviousPage: boolean;
+  hasNextPage: boolean;
+  accountIds: string[];
+  instruments: string[];
 }
 
 export type RowMode = "execution" | "completedTrade";
@@ -721,11 +811,20 @@ export async function setTradeRisk(
 }
 
 export async function deleteTradeRisk(
-  anchor: TradeRiskAnchor,
+  expectedIdentity: TradeIdentity,
 ): Promise<IpcResponse<DeleteResult>> {
   return invoke<IpcResponse<DeleteResult>>("v1_delete_trade_risk", {
-    anchor,
+    expectedIdentity,
   });
+}
+
+export async function deleteInvalidatedTradeRisk(
+  expectedIdentity: TradeIdentity,
+): Promise<IpcResponse<DeleteResult>> {
+  return invoke<IpcResponse<DeleteResult>>(
+    "v1_delete_invalidated_trade_risk",
+    { expectedIdentity },
+  );
 }
 
 export async function recalculateTrades(
@@ -740,6 +839,110 @@ export async function listTrades(
   accountId: string | null = null,
 ): Promise<IpcResponse<Trade[]>> {
   return invoke<IpcResponse<Trade[]>>("v1_list_trades", { accountId });
+}
+
+export async function queryTrades(
+  query: TradeLogQuery = {},
+): Promise<IpcResponse<TradeLogPage>> {
+  return invoke<IpcResponse<TradeLogPage>>("v1_query_trades", { query });
+}
+
+export async function getTrade(tradeId: string): Promise<IpcResponse<Trade>> {
+  return invoke<IpcResponse<Trade>>("v1_get_trade", { tradeId });
+}
+
+export async function getTradeByAnchor(
+  anchor: TradeRiskAnchor,
+): Promise<IpcResponse<Trade>> {
+  return invoke<IpcResponse<Trade>>("v1_get_trade_by_anchor", { anchor });
+}
+
+export async function getTradeByIdentity(
+  expectedIdentity: TradeIdentity,
+): Promise<IpcResponse<Trade>> {
+  return invoke<IpcResponse<Trade>>("v1_get_trade_by_identity", {
+    expectedIdentity,
+  });
+}
+
+export function tradeAnchorKey(anchor: TradeRiskAnchor): string {
+  return `${anchor.accountId.length}:${anchor.accountId}:${anchor.contract.length}:${anchor.contract}:${anchor.openingFillId}`;
+}
+
+export function tradeAnchorFromTrade(trade: Trade): TradeRiskAnchor | null {
+  const openingLeg = trade.legs[0];
+  if (!openingLeg) {
+    return null;
+  }
+  return {
+    accountId: trade.accountId,
+    contract: trade.contract,
+    openingFillId: openingLeg.fillId,
+  };
+}
+
+/**
+ * Purely textual base-10 canonicalization for exact identity equality
+ * (e.g. "2.00" -> "2", "01.50" -> "1.5") without any numeric or floating-point
+ * conversion.
+ */
+function canonicalDecimalText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!/^[+-]?\d+(\.\d+)?$/.test(trimmed)) {
+    return trimmed;
+  }
+  const negative = trimmed.startsWith("-");
+  const unsigned =
+    trimmed.startsWith("+") || trimmed.startsWith("-")
+      ? trimmed.slice(1)
+      : trimmed;
+  const [rawInt, rawFrac = ""] = unsigned.split(".");
+  const intPart = rawInt.replace(/^0+(?=\d)/, "");
+  const fracPart = rawFrac.replace(/0+$/, "");
+  if (intPart === "0" && fracPart === "") {
+    return "0";
+  }
+  const sign = negative ? "-" : "";
+  return fracPart ? `${sign}${intPart}.${fracPart}` : `${sign}${intPart}`;
+}
+
+export function tradeIdentityKey(identity: TradeIdentity): string {
+  const qty = canonicalDecimalText(identity.openingQuantity);
+  return [
+    `${identity.accountId.length}:${identity.accountId}`,
+    `${identity.contract.length}:${identity.contract}`,
+    `${identity.openingFillId.length}:${identity.openingFillId}`,
+    identity.openingSide,
+    identity.openingRole,
+    `${qty.length}:${qty}`,
+    identity.currency,
+  ].join("|");
+}
+
+export function tradeIdentitiesEqual(
+  a: TradeIdentity | null,
+  b: TradeIdentity | null,
+): boolean {
+  if (!a || !b) {
+    return false;
+  }
+  return tradeIdentityKey(a) === tradeIdentityKey(b);
+}
+
+export function tradeIdentityFromTrade(trade: Trade): TradeIdentity | null {
+  const openingLeg = trade.legs[0];
+  if (!openingLeg) {
+    return null;
+  }
+  return {
+    accountId: trade.accountId,
+    contract: trade.contract,
+    openingFillId: openingLeg.fillId,
+    openingSide: trade.side,
+    openingRole: openingLeg.role,
+    openingQuantity: canonicalDecimalText(openingLeg.quantity),
+    currency: trade.currency,
+  };
 }
 
 export async function listPositions(
@@ -838,6 +1041,59 @@ export function formatMonetaryAmount(
     return "Unknown";
   }
   return currency ? `${amount.value} ${currency}` : amount.value;
+}
+
+export function formatOptionalMonetaryAmount(
+  amount: MonetaryAmount | null,
+  currency?: string,
+): string {
+  if (amount === null) {
+    return "—";
+  }
+  return formatMonetaryAmount(amount, currency);
+}
+
+export function formatOptionalDecimal(
+  value: string | null,
+  currency?: string,
+): string {
+  if (value === null) {
+    return "—";
+  }
+  return currency ? `${value} ${currency}` : value;
+}
+
+export function decimalSign(value: string): "positive" | "negative" | "zero" {
+  const trimmed = value.trim();
+  let hasNonZeroDigit = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch >= "1" && ch <= "9") {
+      hasNonZeroDigit = true;
+      break;
+    }
+  }
+  if (!hasNonZeroDigit) {
+    return "zero";
+  }
+  return trimmed.startsWith("-") ? "negative" : "positive";
+}
+
+export function formatLegRole(role: LegRole): string {
+  switch (role) {
+    case "open":
+      return "Open";
+    case "add":
+      return "Add";
+    case "partialClose":
+      return "Partial Close";
+    case "close":
+      return "Close";
+    case "reversalClose":
+      return "Reversal Close";
+    case "reversalOpen":
+      return "Reversal Open";
+  }
 }
 
 export function formatRMultiple(r: RMultiple): string {

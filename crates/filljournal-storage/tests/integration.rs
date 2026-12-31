@@ -2,7 +2,8 @@ use std::str::FromStr;
 
 use filljournal_calc::{
     calculate_positions_and_trades, calculate_positions_and_trades_with_risks, ContractSpec,
-    Decimal, Fill, MonetaryAmount, PositionSide, RMultiple, Side, TradeStatus, UtcTimestamp,
+    Decimal, Fill, LegRole, MonetaryAmount, PositionSide, RMultiple, Side, TradeStatus,
+    UtcTimestamp,
 };
 use filljournal_demo::{
     generate_default_dataset, AccountKind as DemoAccountKind, AssetClass as DemoAssetClass,
@@ -10,7 +11,7 @@ use filljournal_demo::{
 };
 use filljournal_storage::{
     AccountKind, AssetClass, CreateAccountInput, CreateInstrumentInput, JournalStore, NewFillInput,
-    StorageError, TradeRiskAnchor, TradeRiskInput, UpdateAccountInput, UpdateInstrumentInput,
+    StorageError, TradeIdentity, TradeRiskInput, UpdateAccountInput, UpdateInstrumentInput,
     MAX_SAFE_SEQUENCE,
 };
 use rusqlite::{Connection, OpenFlags};
@@ -138,10 +139,8 @@ fn schema_stores_all_decimals_as_text_never_real() {
 
     store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "DEMO-A".to_string(),
-            contract: "SYN-PREC".to_string(),
-            opening_fill_id: "F-1".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: TradeIdentity::from_trade(&output.trades[0])
+                .expect("trade 0 identity"),
             initial_risk: Some("3.00".to_string()),
         })
         .expect("upsert trade risk");
@@ -590,28 +589,19 @@ fn recalculate_reversal_missing_costs_and_r_multiples() {
     // Attach initial risks covering Calculated, NotCalculable (zero risk), and Unknown (positive risk + missing fee).
     store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "DEMO-A".to_string(),
-            contract: "SYN-REV".to_string(),
-            opening_fill_id: "R-1".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: TradeIdentity::from_trade(&initial.trades[0]).expect("id 0"),
             initial_risk: Some("2.00".to_string()),
         })
         .expect("risk 1");
     store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "DEMO-A".to_string(),
-            contract: "SYN-REV".to_string(),
-            opening_fill_id: "R-2".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: TradeIdentity::from_trade(&initial.trades[1]).expect("id 1"),
             initial_risk: Some("0".to_string()),
         })
         .expect("risk 2");
     store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "DEMO-A".to_string(),
-            contract: "SYN-MISS".to_string(),
-            opening_fill_id: "M-1".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: TradeIdentity::from_trade(&initial.trades[2]).expect("id 2"),
             initial_risk: Some("2.50".to_string()),
         })
         .expect("risk 3");
@@ -1035,10 +1025,15 @@ fn trade_risks_cannot_cross_account_boundaries_and_global_matches_account_recalc
     // Before fills or recalculation exist, saving a risk under ACC-B for A-1 must fail.
     let err = store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "ACC-B".to_string(),
-            contract: "SYN-X".to_string(),
-            opening_fill_id: "A-1".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: TradeIdentity {
+                account_id: "ACC-B".to_string(),
+                contract: "SYN-X".to_string(),
+                opening_fill_id: "A-1".to_string(),
+                opening_side: PositionSide::Long,
+                opening_role: LegRole::Open,
+                opening_quantity: "1".to_string(),
+                currency: "USD".to_string(),
+            },
             initial_risk: Some("5".to_string()),
         })
         .expect_err("cross-account risk before fills must be rejected");
@@ -1095,10 +1090,15 @@ fn trade_risks_cannot_cross_account_boundaries_and_global_matches_account_recalc
     // Attempting to save risk under ACC-B for ACC-A's opening fill A-1 before recalculation is rejected.
     let err = store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "ACC-B".to_string(),
-            contract: "SYN-X".to_string(),
-            opening_fill_id: "A-1".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: TradeIdentity {
+                account_id: "ACC-B".to_string(),
+                contract: "SYN-X".to_string(),
+                opening_fill_id: "A-1".to_string(),
+                opening_side: PositionSide::Long,
+                opening_role: LegRole::Open,
+                opening_quantity: "1".to_string(),
+                currency: "USD".to_string(),
+            },
             initial_risk: Some("5".to_string()),
         })
         .expect_err("cross-account risk before recalculation must be rejected");
@@ -1209,10 +1209,7 @@ fn historical_fill_insertion_preserves_risk_on_original_trade_and_invalidates_am
 
     let stored_risk = store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "ACC-A".to_string(),
-            contract: "SYN-X".to_string(),
-            opening_fill_id: "F-3".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: TradeIdentity::from_trade(&initial.trades[0]).expect("id F-3"),
             initial_risk: Some("5".to_string()),
         })
         .expect("assign risk USD 5 to original trade");
@@ -1289,10 +1286,8 @@ fn historical_fill_insertion_preserves_risk_on_original_trade_and_invalidates_am
     // Part B: Assign risk to #1 (F-1) as well, then insert an even earlier trade so #1->#2 and #2->#3 shift together.
     store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "ACC-A".to_string(),
-            contract: "SYN-X".to_string(),
-            opening_fill_id: "F-1".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: TradeIdentity::from_trade(&after_backfill.trades[0])
+                .expect("id F-1"),
             initial_risk: Some("2.5".to_string()),
         })
         .expect("assign risk to F-1");
@@ -1374,13 +1369,15 @@ fn historical_fill_insertion_preserves_risk_on_original_trade_and_invalidates_am
         ])
         .expect("insert SYN-Y round trip");
 
-    store.recalculate_all().expect("recalc SYN-Y");
+    let syn_y_calc = store.recalculate_all().expect("recalc SYN-Y");
+    let m3_trade = syn_y_calc
+        .trades
+        .iter()
+        .find(|t| t.contract == "SYN-Y")
+        .expect("SYN-Y trade");
     store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "ACC-A".to_string(),
-            contract: "SYN-Y".to_string(),
-            opening_fill_id: "M-3".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: TradeIdentity::from_trade(m3_trade).expect("id M-3"),
             initial_risk: Some("4".to_string()),
         })
         .expect("assign risk on M-3");
@@ -1557,13 +1554,19 @@ fn editing_or_deleting_risk_after_historical_backfill_targets_original_opening_f
         ])
         .expect("insert F-3..F-4");
 
+    let f3_identity = TradeIdentity {
+        account_id: "ACC-A".to_string(),
+        contract: "SYN-X".to_string(),
+        opening_fill_id: "F-3".to_string(),
+        opening_side: PositionSide::Long,
+        opening_role: LegRole::Open,
+        opening_quantity: "1".to_string(),
+        currency: "USD".to_string(),
+    };
     store.recalculate_all().expect("initial recalc");
     store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "ACC-A".to_string(),
-            contract: "SYN-X".to_string(),
-            opening_fill_id: "F-3".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: f3_identity.clone(),
             initial_risk: Some("5".to_string()),
         })
         .expect("assign USD 5 to F-3");
@@ -1613,10 +1616,7 @@ fn editing_or_deleting_risk_after_historical_backfill_targets_original_opening_f
     // Edit the listed risk to USD 7 BEFORE recalculating, using its stable identity.
     let edited = store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: listed_before_recalc[0].account_id.clone(),
-            contract: listed_before_recalc[0].contract.clone(),
-            opening_fill_id: listed_before_recalc[0].opening_fill_id.clone(),
-            currency: listed_before_recalc[0].currency.clone(),
+            expected_identity: listed_before_recalc[0].trade_identity.clone(),
             initial_risk: Some("7".to_string()),
         })
         .expect("edit F-3 risk to USD 7");
@@ -1675,12 +1675,8 @@ fn editing_or_deleting_risk_after_historical_backfill_targets_original_opening_f
         .expect("insert F-0A..F-0B");
 
     assert!(store
-        .delete_trade_risk(&TradeRiskAnchor {
-            account_id: "ACC-A".to_string(),
-            contract: "SYN-X".to_string(),
-            opening_fill_id: "F-3".to_string(),
-        })
-        .expect("delete F-3 risk by stable anchor before recalc"));
+        .delete_trade_risk(&f3_identity)
+        .expect("delete F-3 risk by canonical trade identity before recalc"));
     assert!(store
         .list_trade_risks(Some("ACC-A"))
         .expect("risks empty")
@@ -1768,12 +1764,18 @@ fn instrument_currency_update_rejects_conflicting_risks_atomically_and_preserves
         ])
         .expect("insert fills");
 
+    let a1_usd_identity = TradeIdentity {
+        account_id: "ACC-A".to_string(),
+        contract: "SYN-X".to_string(),
+        opening_fill_id: "A-1".to_string(),
+        opening_side: PositionSide::Long,
+        opening_role: LegRole::Open,
+        opening_quantity: "1".to_string(),
+        currency: "USD".to_string(),
+    };
     store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "ACC-A".to_string(),
-            contract: "SYN-X".to_string(),
-            opening_fill_id: "A-1".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: a1_usd_identity.clone(),
             initial_risk: Some("5".to_string()),
         })
         .expect("assign USD 5 risk");
@@ -1816,11 +1818,7 @@ fn instrument_currency_update_rejects_conflicting_risks_atomically_and_preserves
 
     // After removing the conflicting USD risk, updating currency to EUR succeeds cleanly.
     store
-        .delete_trade_risk(&TradeRiskAnchor {
-            account_id: "ACC-A".to_string(),
-            contract: "SYN-X".to_string(),
-            opening_fill_id: "A-1".to_string(),
-        })
+        .delete_trade_risk(&a1_usd_identity)
         .expect("delete USD risk");
 
     let updated = store
@@ -1840,10 +1838,10 @@ fn instrument_currency_update_rejects_conflicting_risks_atomically_and_preserves
     // recalculation still invalidates the mismatched risk rather than crashing unrelated accounts.
     store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "ACC-A".to_string(),
-            contract: "SYN-X".to_string(),
-            opening_fill_id: "A-1".to_string(),
-            currency: "EUR".to_string(),
+            expected_identity: TradeIdentity {
+                currency: "EUR".to_string(),
+                ..a1_usd_identity
+            },
             initial_risk: Some("5".to_string()),
         })
         .expect("assign EUR risk");

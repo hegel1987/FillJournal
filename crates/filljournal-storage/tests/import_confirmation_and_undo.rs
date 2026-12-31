@@ -2,14 +2,17 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use filljournal_calc::{Decimal, MonetaryAmount, PositionSide, RMultiple, Side, TradeStatus};
+use filljournal_calc::{
+    Decimal, LegRole, MonetaryAmount, PositionSide, RMultiple, Side, TradeStatus,
+};
 use filljournal_import::{
     get_builtin_csv_mapping, DstResolutionChoice, ImportInput, ImportPreviewOptions,
 };
 use filljournal_storage::{
     sha256_hex, AccountKind, AssetClass, CreateAccountInput, CreateInstrumentInput,
     ImportBatchStatus, ImportCommitStatus, ImportConfirmationExpectation, JournalStore,
-    NewFillInput, SaveImportMappingInput, StorageError, TradeRiskInput, UpdateInstrumentInput,
+    NewFillInput, SaveImportMappingInput, StorageError, TradeIdentity, TradeRiskInput,
+    UpdateInstrumentInput,
 };
 use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
@@ -318,10 +321,15 @@ fn forced_failure_during_import_leaves_no_partial_rows() {
         store.recalculate_all().expect("recalculate baseline");
         store
             .upsert_trade_risk(&TradeRiskInput {
-                account_id: "DEMO-A".to_string(),
-                contract: "SYN-IDX".to_string(),
-                opening_fill_id: "BASE-1".to_string(),
-                currency: "USD".to_string(),
+                expected_identity: TradeIdentity {
+                    account_id: "DEMO-A".to_string(),
+                    contract: "SYN-IDX".to_string(),
+                    opening_fill_id: "BASE-1".to_string(),
+                    opening_side: PositionSide::Long,
+                    opening_role: LegRole::Open,
+                    opening_quantity: "2".to_string(),
+                    currency: "USD".to_string(),
+                },
                 initial_risk: Some("18.50".to_string()),
             })
             .expect("seed baseline risk");
@@ -585,10 +593,15 @@ fn undo_restores_previous_calculation_state_and_preserves_other_batches() {
     // Attach initial risk on DEMO-A's opening fill B1-A1 and recalculate so R-multiple is active.
     store
         .upsert_trade_risk(&TradeRiskInput {
-            account_id: "DEMO-A".to_string(),
-            contract: "SYN-IDX".to_string(),
-            opening_fill_id: "B1-A1".to_string(),
-            currency: "USD".to_string(),
+            expected_identity: TradeIdentity {
+                account_id: "DEMO-A".to_string(),
+                contract: "SYN-IDX".to_string(),
+                opening_fill_id: "B1-A1".to_string(),
+                opening_side: PositionSide::Long,
+                opening_role: LegRole::Open,
+                opening_quantity: "2".to_string(),
+                currency: "USD".to_string(),
+            },
             initial_risk: Some("9.25".to_string()),
         })
         .expect("attach trade risk on B1-A1");
