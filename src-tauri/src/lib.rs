@@ -7,17 +7,17 @@ use filljournal_calc::{
 };
 use filljournal_import::ImportPreviewResult;
 use filljournal_storage::{
-    AccountRecord, CreateAccountInput, CreateInstrumentInput, InstrumentRecord, JournalInfo,
-    NewFillInput, SaveImportMappingInput, StoredFill, StoredImportMapping, StoredTradeRisk,
-    TradeRiskAnchor, TradeRiskInput, UpdateAccountInput, UpdateInstrumentInput,
-    CURRENT_SCHEMA_VERSION,
+    AccountRecord, CreateAccountInput, CreateInstrumentInput, ImportBatchRecord,
+    ImportCommitResult, InstrumentRecord, JournalInfo, NewFillInput, SaveImportMappingInput,
+    StoredFill, StoredImportMapping, StoredTradeRisk, TradeRiskAnchor, TradeRiskInput,
+    UndoImportBatchResult, UpdateAccountInput, UpdateInstrumentInput, CURRENT_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
 pub use ipc::{
-    CsvImportPreviewRequest, CsvPreviewMapping, CsvPreviewSource, DeleteResult, IpcError,
-    IpcResponse, JournalState, IPC_API_VERSION,
+    CsvImportConfirmRequest, CsvImportPreviewRequest, CsvPreviewMapping, CsvPreviewSource,
+    DeleteResult, IpcError, IpcResponse, JournalState, IPC_API_VERSION,
 };
 
 /// Dedicated filename for FillJournal's local SQLite database inside the
@@ -260,6 +260,30 @@ fn v1_preview_csv_import(
     ipc::handle_v1_preview_csv_import(&state, request)
 }
 
+#[tauri::command]
+fn v1_confirm_csv_import(
+    state: State<'_, JournalState>,
+    request: CsvImportConfirmRequest,
+) -> Result<IpcResponse<ImportCommitResult>, IpcError> {
+    ipc::handle_v1_confirm_csv_import(&state, request)
+}
+
+#[tauri::command]
+fn v1_list_import_batches(
+    state: State<'_, JournalState>,
+    include_undone: Option<bool>,
+) -> Result<IpcResponse<Vec<ImportBatchRecord>>, IpcError> {
+    ipc::handle_v1_list_import_batches(&state, include_undone)
+}
+
+#[tauri::command]
+fn v1_undo_import_batch(
+    state: State<'_, JournalState>,
+    batch_id: String,
+) -> Result<IpcResponse<UndoImportBatchResult>, IpcError> {
+    ipc::handle_v1_undo_import_batch(&state, batch_id)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -304,6 +328,9 @@ pub fn run() {
             v1_save_import_mapping,
             v1_delete_import_mapping,
             v1_preview_csv_import,
+            v1_confirm_csv_import,
+            v1_list_import_batches,
+            v1_undo_import_batch,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FillJournal desktop application");
@@ -1149,5 +1176,367 @@ mod tests {
         // Preview wrote nothing to SQLite.
         let info_after = ipc::handle_v1_get_journal_info(&state).expect("info after");
         assert_eq!(info_after.data, info_before.data);
+    }
+
+    #[test]
+    fn v1_ipc_confirms_csv_import_handles_reimport_detects_db_change_and_undoes_batch() {
+        let temp = temp_state();
+        let state = &temp.state;
+
+        ipc::handle_v1_create_account(
+            state,
+            CreateAccountInput {
+                account_id: "DEMO-A".to_string(),
+                display_name: "Demo Primary".to_string(),
+                account_kind: AccountKind::Demo,
+                base_currency: "USD".to_string(),
+                broker: None,
+                notes: None,
+            },
+        )
+        .expect("create DEMO-A");
+        ipc::handle_v1_create_account(
+            state,
+            CreateAccountInput {
+                account_id: "DEMO-B".to_string(),
+                display_name: "Demo Secondary".to_string(),
+                account_kind: AccountKind::Paper,
+                base_currency: "USD".to_string(),
+                broker: None,
+                notes: None,
+            },
+        )
+        .expect("create DEMO-B");
+        ipc::handle_v1_create_instrument(
+            state,
+            CreateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: Some("SYN-IDX".to_string()),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("create SYN-IDX");
+
+        let csv_text = concat!(
+            "fill_id,timestamp,account_id,contract,side,quantity,price,commission,fee\n",
+            "IPC-1,2026-01-05T14:30:00Z,DEMO-A,SYN-IDX,buy,2,4200,1.00,0.50\n",
+            "IPC-2,2026-01-05T14:35:00Z,DEMO-A,SYN-IDX,sell,2,4204,1.00,0.50\n",
+            "IPC-1,2026-01-05T14:30:00Z,DEMO-B,SYN-IDX,buy,1,4200,0.50,\n",
+        );
+
+        let preview1 = ipc::handle_v1_preview_csv_import(
+            state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "ipc_batch.csv".to_string(),
+                    content: csv_text.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions::default(),
+            },
+        )
+        .expect("preview 1");
+        assert!(preview1.data.ready_to_import);
+        let expect1 =
+            filljournal_storage::ImportConfirmationExpectation::from_preview(&preview1.data)
+                .expect("expect 1");
+
+        // Confirm import #1 atomically.
+        let commit1 = ipc::handle_v1_confirm_csv_import(
+            state,
+            CsvImportConfirmRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "ipc_batch.csv".to_string(),
+                    content: csv_text.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions::default(),
+                expectation: expect1.clone(),
+            },
+        )
+        .expect("confirm 1");
+        assert_eq!(commit1.api_version, IPC_API_VERSION);
+        assert_eq!(commit1.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            commit1.data.status,
+            filljournal_storage::ImportCommitStatus::Committed
+        );
+        assert_eq!(commit1.data.imported_executions, 3);
+        let batch_id = commit1.data.batch.as_ref().expect("batch").batch_id.clone();
+
+        // Stale fingerprint replay fails with DATABASE_STATE_CHANGED.
+        let stale_err = ipc::handle_v1_confirm_csv_import(
+            state,
+            CsvImportConfirmRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "ipc_batch.csv".to_string(),
+                    content: csv_text.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions::default(),
+                expectation: expect1,
+            },
+        )
+        .expect_err("stale confirm must fail");
+        assert_eq!(stale_err.code, "DATABASE_STATE_CHANGED");
+
+        // Re-preview & re-confirm same file -> NoNewExecutions, zero added fills.
+        let preview2 = ipc::handle_v1_preview_csv_import(
+            state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "ipc_batch.csv".to_string(),
+                    content: csv_text.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions::default(),
+            },
+        )
+        .expect("preview 2");
+        assert_eq!(preview2.data.summary.new_executions, 0);
+        assert_eq!(preview2.data.summary.duplicate_in_database_executions, 3);
+        let expect2 =
+            filljournal_storage::ImportConfirmationExpectation::from_preview(&preview2.data)
+                .expect("expect 2");
+        let commit2 = ipc::handle_v1_confirm_csv_import(
+            state,
+            CsvImportConfirmRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "ipc_batch.csv".to_string(),
+                    content: csv_text.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions::default(),
+                expectation: expect2,
+            },
+        )
+        .expect("confirm 2");
+        assert_eq!(
+            commit2.data.status,
+            filljournal_storage::ImportCommitStatus::NoNewExecutions
+        );
+        assert_eq!(commit2.data.imported_executions, 0);
+        assert_eq!(
+            ipc::handle_v1_list_fills(state, None, None)
+                .expect("fills")
+                .data
+                .len(),
+            3
+        );
+
+        // List batches & undo batch via IPC.
+        let batches = ipc::handle_v1_list_import_batches(state, Some(false)).expect("list batches");
+        assert_eq!(batches.data.len(), 1);
+        assert_eq!(batches.data[0].batch_id, batch_id);
+
+        let undone = ipc::handle_v1_undo_import_batch(state, batch_id.clone()).expect("undo");
+        assert_eq!(undone.data.removed_executions, 3);
+        assert_eq!(
+            undone.data.batch.status,
+            filljournal_storage::ImportBatchStatus::Undone
+        );
+        assert!(ipc::handle_v1_list_fills(state, None, None)
+            .expect("fills after undo")
+            .data
+            .is_empty());
+        assert!(ipc::handle_v1_list_trades(state, None)
+            .expect("trades after undo")
+            .data
+            .is_empty());
+        assert!(ipc::handle_v1_list_import_batches(state, Some(false))
+            .expect("committed batches after undo")
+            .data
+            .is_empty());
+        assert_eq!(
+            ipc::handle_v1_list_import_batches(state, Some(true))
+                .expect("all batches after undo")
+                .data
+                .len(),
+            1
+        );
+
+        let double_undo =
+            ipc::handle_v1_undo_import_batch(state, batch_id).expect_err("double undo fails");
+        assert_eq!(double_undo.code, "IMPORT_BATCH_ALREADY_UNDONE");
+    }
+
+    #[test]
+    fn v1_ipc_confirm_rejects_arbitrary_file_path_source_and_never_echoes_file_contents() {
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let private_file = temp_dir.path().join("synthetic-private-confirm.txt");
+        std::fs::write(&private_file, "synthetic-confirm-secret\n")
+            .expect("write synthetic private file");
+
+        let hostile_payload = serde_json::json!({
+            "source": {
+                "kind": "filePath",
+                "path": private_file.to_string_lossy(),
+            },
+            "mapping": {
+                "kind": "byId",
+                "mappingId": "generic-executions-iso",
+            },
+            "options": {},
+            "expectation": {
+                "expectedDatabaseStateFingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+                "expectedSourceSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "expectedDecisionFingerprint": "2222222222222222222222222222222222222222222222222222222222222222"
+            }
+        });
+
+        let err = serde_json::from_value::<CsvImportConfirmRequest>(hostile_payload)
+            .expect_err("confirm IPC must reject arbitrary filePath source");
+        let err_text = err.to_string();
+        assert!(
+            err_text.contains("filePath") || err_text.contains("unknown variant"),
+            "unexpected deserialization error: {err_text}"
+        );
+        assert!(
+            !err_text.contains("synthetic-confirm-secret"),
+            "error must never contain local file contents"
+        );
+    }
+
+    #[test]
+    fn v1_ipc_confirm_rejects_omitted_source_or_decision_fingerprint_and_swapped_csv() {
+        let temp = temp_state();
+        let state = &temp.state;
+
+        for (id, name) in [("DEMO-A", "Demo Primary"), ("DEMO-B", "Demo Secondary")] {
+            ipc::handle_v1_create_account(
+                state,
+                CreateAccountInput {
+                    account_id: id.to_string(),
+                    display_name: name.to_string(),
+                    account_kind: AccountKind::Demo,
+                    base_currency: "USD".to_string(),
+                    broker: None,
+                    notes: None,
+                },
+            )
+            .expect("create account");
+        }
+        ipc::handle_v1_create_instrument(
+            state,
+            CreateInstrumentInput {
+                symbol: "SYN-IDX".to_string(),
+                root_symbol: Some("SYN-IDX".to_string()),
+                name: "Synthetic Index".to_string(),
+                asset_class: AssetClass::Future,
+                currency: "USD".to_string(),
+                multiplier: "5".to_string(),
+                tick_size: Some("0.25".to_string()),
+            },
+        )
+        .expect("create SYN-IDX");
+
+        let csv_a = concat!(
+            "fill_id,timestamp,account_id,contract,side,quantity,price\n",
+            "IPC-A1,2026-01-05T14:30:00Z,DEMO-A,SYN-IDX,buy,1,4200\n",
+            "IPC-A2,2026-01-05T14:35:00Z,DEMO-A,SYN-IDX,sell,1,4204\n",
+        );
+        let csv_b = concat!(
+            "fill_id,timestamp,account_id,contract,side,quantity,price\n",
+            "IPC-B1,2026-01-05T14:30:00Z,DEMO-B,SYN-IDX,buy,1,4210\n",
+            "IPC-B2,2026-01-05T14:35:00Z,DEMO-B,SYN-IDX,sell,1,4214\n",
+        );
+
+        let preview_a = ipc::handle_v1_preview_csv_import(
+            state,
+            CsvImportPreviewRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "demo_a.csv".to_string(),
+                    content: csv_a.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions::default(),
+            },
+        )
+        .expect("preview DEMO-A");
+        let db_fp = preview_a
+            .data
+            .database_state_fingerprint
+            .clone()
+            .expect("db fp");
+
+        // IPC payloads omitting expectedSourceSha256 and/or expectedDecisionFingerprint must be rejected.
+        let incomplete_expectations = [
+            serde_json::json!({
+                "expectedDatabaseStateFingerprint": db_fp,
+            }),
+            serde_json::json!({
+                "expectedDatabaseStateFingerprint": db_fp,
+                "expectedSourceSha256": preview_a.data.source_sha256,
+            }),
+            serde_json::json!({
+                "expectedDatabaseStateFingerprint": db_fp,
+                "expectedDecisionFingerprint": preview_a.data.decision_fingerprint,
+            }),
+            serde_json::json!({
+                "expectedDatabaseStateFingerprint": db_fp,
+                "expectedSourceSha256": null,
+                "expectedDecisionFingerprint": null,
+            }),
+        ];
+        for expectation in incomplete_expectations {
+            let payload = serde_json::json!({
+                "source": {
+                    "kind": "inlineText",
+                    "label": "demo_b.csv",
+                    "content": csv_b,
+                },
+                "mapping": {
+                    "kind": "byId",
+                    "mappingId": "generic-executions-iso",
+                },
+                "options": {},
+                "expectation": expectation,
+            });
+            assert!(
+                serde_json::from_value::<CsvImportConfirmRequest>(payload).is_err(),
+                "IPC must reject confirmation payload missing source or decision fingerprint"
+            );
+        }
+
+        // Confirming DEMO-B CSV using DEMO-A's full expectation must fail with IMPORT_INPUT_CHANGED.
+        let expect_a =
+            filljournal_storage::ImportConfirmationExpectation::from_preview(&preview_a.data)
+                .expect("expect A");
+        let swapped_err = ipc::handle_v1_confirm_csv_import(
+            state,
+            CsvImportConfirmRequest {
+                source: CsvPreviewSource::InlineText {
+                    label: "demo_b.csv".to_string(),
+                    content: csv_b.to_string(),
+                },
+                mapping: CsvPreviewMapping::ById {
+                    mapping_id: "generic-executions-iso".to_string(),
+                },
+                options: filljournal_import::ImportPreviewOptions::default(),
+                expectation: expect_a,
+            },
+        )
+        .expect_err("swapped CSV must fail confirmation");
+        assert_eq!(swapped_err.code, "IMPORT_INPUT_CHANGED");
+        assert!(ipc::handle_v1_list_fills(state, None, None)
+            .expect("fills")
+            .data
+            .is_empty());
     }
 }

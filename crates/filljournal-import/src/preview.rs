@@ -300,12 +300,25 @@ pub struct ImportPreviewResult {
     pub mapping_name: String,
     pub row_mode: RowMode,
     pub source_label: String,
+    /// Deterministic SHA-256 hex digest of the exact bounded raw CSV bytes read
+    /// during preview.
+    pub source_sha256: String,
+    /// Deterministic SHA-256 hex digest of the persisted database state seen
+    /// inside the read-only preview snapshot (`Some` when backed by SQLite,
+    /// `None` for standalone in-memory previews).
+    #[serde(default)]
+    pub database_state_fingerprint: Option<String>,
+    /// Deterministic SHA-256 hex digest binding the mapping profile, raw CSV
+    /// input, database state fingerprint, summary, pending questions, row
+    /// classifications, and candidate executions produced by this preview.
+    pub decision_fingerprint: String,
     pub file_size_bytes: u64,
     pub max_file_bytes: u64,
     pub headers: Vec<String>,
     pub warnings: Vec<String>,
-    /// True when there are zero pending user questions, zero invalid rows, and
-    /// at least one new execution ready to import.
+    /// True when there are zero pending user questions, zero invalid rows,
+    /// zero missing accounts or instruments, no calculation simulation failure,
+    /// and at least one new execution ready to import.
     pub ready_to_import: bool,
     pub summary: ImportPreviewSummary,
     pub account_summaries: Vec<AccountPreviewSummary>,

@@ -99,6 +99,8 @@ impl Importer for CsvImporter {
         if file_size_bytes == 0 {
             return Err(ImportError::EmptyInput);
         }
+        let source_sha256 = sha256_hex(&raw_bytes);
+        let database_state_fingerprint = lookup.database_state_fingerprint()?;
 
         // Strip UTF-8 BOM if present so first column headers match cleanly.
         let payload = raw_bytes
@@ -407,8 +409,12 @@ impl Importer for CsvImporter {
         };
 
         let pending_question_count = questions.len();
-        let ready_to_import =
-            pending_question_count == 0 && invalid_rows == 0 && new_executions > 0;
+        let ready_to_import = pending_question_count == 0
+            && invalid_rows == 0
+            && new_executions > 0
+            && missing_accounts.is_empty()
+            && missing_instruments.is_empty()
+            && !matches!(simulation, PreviewSimulation::Failed { .. });
 
         let summary = ImportPreviewSummary {
             total_data_rows: rows.len(),
@@ -426,12 +432,28 @@ impl Importer for CsvImporter {
             missing_instruments,
         };
 
+        let decision_fingerprint = compute_preview_decision_fingerprint(
+            self.importer_id(),
+            config,
+            &source_label,
+            &source_sha256,
+            database_state_fingerprint.as_deref(),
+            &summary,
+            &account_summaries,
+            &questions,
+            &rows,
+            &candidate_fills,
+        )?;
+
         Ok(ImportPreviewResult {
             importer_id: self.importer_id().to_string(),
             mapping_id: config.mapping_id.clone(),
             mapping_name: config.name.clone(),
             row_mode: config.row_mode(),
             source_label,
+            source_sha256,
+            database_state_fingerprint,
+            decision_fingerprint,
             file_size_bytes,
             max_file_bytes,
             headers,
@@ -2389,6 +2411,64 @@ fn synthetic_completed_trade_base_id(
 
     let digest = sha256_hex(&payload);
     format!("csv-trade:{}", &digest[..16])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_preview_decision_fingerprint(
+    importer_id: &str,
+    config: &CsvMappingProfile,
+    source_label: &str,
+    source_sha256: &str,
+    database_state_fingerprint: Option<&str>,
+    summary: &ImportPreviewSummary,
+    account_summaries: &[AccountPreviewSummary],
+    questions: &[ImportQuestion],
+    rows: &[PreviewRow],
+    candidate_fills: &[PreviewExecution],
+) -> Result<String, ImportError> {
+    let mapping_json = config.to_json_pretty()?;
+    let summary_json = serde_json::to_vec(summary).map_err(|err| ImportError::LookupError {
+        detail: format!("failed to serialize preview summary for decision fingerprint: {err}"),
+    })?;
+    let accounts_json =
+        serde_json::to_vec(account_summaries).map_err(|err| ImportError::LookupError {
+            detail: format!(
+                "failed to serialize preview account summaries for decision fingerprint: {err}"
+            ),
+        })?;
+    let questions_json = serde_json::to_vec(questions).map_err(|err| ImportError::LookupError {
+        detail: format!("failed to serialize preview questions for decision fingerprint: {err}"),
+    })?;
+    let rows_json = serde_json::to_vec(rows).map_err(|err| ImportError::LookupError {
+        detail: format!("failed to serialize preview rows for decision fingerprint: {err}"),
+    })?;
+    let candidates_json =
+        serde_json::to_vec(candidate_fills).map_err(|err| ImportError::LookupError {
+            detail: format!("failed to serialize candidate fills for decision fingerprint: {err}"),
+        })?;
+
+    let mut payload = Vec::with_capacity(
+        mapping_json.len()
+            + summary_json.len()
+            + accounts_json.len()
+            + questions_json.len()
+            + rows_json.len()
+            + candidates_json.len()
+            + 256,
+    );
+    push_len_prefixed(&mut payload, b"filljournal-import-decision-v1");
+    push_len_prefixed(&mut payload, importer_id.as_bytes());
+    push_len_prefixed(&mut payload, mapping_json.as_bytes());
+    push_len_prefixed(&mut payload, source_label.as_bytes());
+    push_len_prefixed(&mut payload, source_sha256.as_bytes());
+    push_opt_len_prefixed(&mut payload, database_state_fingerprint.map(str::as_bytes));
+    push_len_prefixed(&mut payload, &summary_json);
+    push_len_prefixed(&mut payload, &accounts_json);
+    push_len_prefixed(&mut payload, &questions_json);
+    push_len_prefixed(&mut payload, &rows_json);
+    push_len_prefixed(&mut payload, &candidates_json);
+
+    Ok(sha256_hex(&payload))
 }
 
 fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {

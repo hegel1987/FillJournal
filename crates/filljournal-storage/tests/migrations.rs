@@ -414,6 +414,50 @@ fn forward_upgrade_v1_to_v2_is_transactional_and_idempotent() {
 }
 
 #[test]
+fn forward_upgrade_v2_to_v3_is_transactional_and_idempotent() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+    let db_path = temp_db_path(&temp_dir);
+
+    // Initialize an authentic Phase 8 v2 database with existing fills, trades, and custom mapping.
+    {
+        let mut store = JournalStore::open_with_migrations(&db_path, &BUILTIN_MIGRATIONS[..2])
+            .expect("open v2");
+        assert_eq!(store.schema_version(), 2);
+        seed_minimal_synthetic_journal(&mut store);
+        assert!(store
+            .list_import_batches(true)
+            .expect("v2 batches")
+            .is_empty());
+    }
+
+    // Upgrade to Phase 9 v3 via normal JournalStore::open.
+    let upgraded = JournalStore::open(&db_path).expect("upgrade v2 -> v3");
+    assert_eq!(upgraded.schema_version(), CURRENT_SCHEMA_VERSION);
+    let applied = upgraded.applied_migrations().expect("applied");
+    assert_eq!(applied.len(), BUILTIN_MIGRATIONS.len());
+    assert_eq!(applied[2].version, 3);
+    assert_eq!(applied[2].name, "add_import_batches");
+
+    let fills = upgraded.list_fills(None, None).expect("fills preserved");
+    assert_eq!(fills.len(), 2);
+    assert!(
+        fills.iter().all(|f| f.import_batch_id.is_none()),
+        "pre-existing fills upgraded from v2 must carry NULL import_batch_id"
+    );
+    assert!(upgraded
+        .list_import_batches(true)
+        .expect("empty v3 batches")
+        .is_empty());
+    upgraded.integrity_check().expect("integrity check");
+    drop(upgraded);
+
+    // Reopening at v3 is idempotent.
+    let reopened = JournalStore::open(&db_path).expect("reopen v3");
+    assert_eq!(reopened.schema_version(), CURRENT_SCHEMA_VERSION);
+    assert_eq!(reopened.applied_migrations().expect("applied"), applied);
+}
+
+#[test]
 fn newer_schema_version_via_user_version_is_not_overwritten() {
     let temp_dir = TempDir::new().expect("create temp dir");
     let db_path = temp_db_path(&temp_dir);

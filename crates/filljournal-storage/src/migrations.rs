@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::StorageError;
 
 /// Current SQLite schema version supported by this release of FillJournal.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// SQLite `PRAGMA application_id` marker (`0x464A524E`, ASCII `"FJRN"`) used to
 /// distinguish FillJournal databases from unrelated SQLite files.
@@ -60,6 +60,11 @@ pub const BUILTIN_MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "add_import_mappings",
         sql: include_str!("migrations/v2_import_mappings.sql"),
+    },
+    Migration {
+        version: 3,
+        name: "add_import_batches",
+        sql: include_str!("migrations/v3_import_batches.sql"),
     },
 ];
 
@@ -759,9 +764,17 @@ pub(crate) fn current_utc_timestamp_string() -> String {
         .to_string()
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest for deterministic migration checksums
-/// without external crypto crate dependencies.
-pub fn sha256_hex(input: &[u8]) -> String {
+/// Pure-Rust streaming FIPS 180-4 SHA-256 hasher using O(1) memory for
+/// deterministic migration checksums and database state fingerprints without
+/// external crypto dependencies.
+pub(crate) struct Sha256Hasher {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Sha256Hasher {
     const K: [u32; 64] = [
         0x428a_2f98,
         0x7137_4491,
@@ -829,27 +842,70 @@ pub fn sha256_hex(input: &[u8]) -> String {
         0xc671_78f2,
     ];
 
-    let mut state: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((input.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(input);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0x00);
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            buffer: [0; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.as_chunks::<64>().0 {
+    pub(crate) fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(input.len() as u64);
+
+        if self.buffer_len > 0 {
+            let needed = 64 - self.buffer_len;
+            if input.len() < needed {
+                self.buffer[self.buffer_len..self.buffer_len + input.len()].copy_from_slice(input);
+                self.buffer_len += input.len();
+                return;
+            }
+            self.buffer[self.buffer_len..64].copy_from_slice(&input[..needed]);
+            let block = self.buffer;
+            self.compress_block(&block);
+            self.buffer_len = 0;
+            input = &input[needed..];
+        }
+
+        let (chunks, remainder) = input.as_chunks::<64>();
+        for chunk in chunks {
+            self.compress_block(chunk);
+        }
+
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buffer_len = remainder.len();
+        }
+    }
+
+    pub(crate) fn update_tag(&mut self, tag: &[u8]) {
+        self.update(&[0xFF]);
+        let len = u64::try_from(tag.len()).unwrap_or(u64::MAX);
+        self.update(&len.to_be_bytes());
+        self.update(tag);
+    }
+
+    pub(crate) fn update_i64(&mut self, value: i64) {
+        self.update(&[2]);
+        self.update(&value.to_be_bytes());
+    }
+
+    pub(crate) fn update_u32(&mut self, value: u32) {
+        self.update(&[3]);
+        self.update(&value.to_be_bytes());
+    }
+
+    fn compress_block(&mut self, chunk: &[u8; 64]) {
         let mut w = [0_u32; 64];
         for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes(*word);
@@ -863,16 +919,16 @@ pub fn sha256_hex(input: &[u8]) -> String {
                 .wrapping_add(s1);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
 
-        for i in 0..64 {
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -887,22 +943,42 @@ pub fn sha256_hex(input: &[u8]) -> String {
             a = temp1.wrapping_add(temp2);
         }
 
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
     }
 
-    let mut hex = String::with_capacity(64);
-    for word in state {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{word:08x}");
+    pub(crate) fn finalize(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        let mut block = [0_u8; 64];
+        block[..self.buffer_len].copy_from_slice(&self.buffer[..self.buffer_len]);
+        block[self.buffer_len] = 0x80;
+        if self.buffer_len >= 56 {
+            self.compress_block(&block);
+            block = [0_u8; 64];
+        }
+        block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        self.compress_block(&block);
+
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            let _ = write!(&mut hex, "{word:08x}");
+        }
+        hex
     }
-    hex
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest for deterministic migration checksums
+/// without external crypto crate dependencies.
+pub fn sha256_hex(input: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(input);
+    hasher.finalize()
 }
 
 #[cfg(test)]
@@ -923,6 +999,13 @@ mod tests {
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+        // Verify streaming chunked updates match single-shot hashing across block boundaries.
+        let sample = b"FillJournal streaming SHA-256 verification payload crossing 64-byte block boundaries cleanly!";
+        let mut streamed = Sha256Hasher::new();
+        for chunk in sample.chunks(7) {
+            streamed.update(chunk);
+        }
+        assert_eq!(streamed.finalize(), sha256_hex(sample));
     }
 
     #[test]

@@ -104,6 +104,14 @@ pub trait JournalLookup {
         let _ = account_id;
         Ok(Vec::new())
     }
+
+    /// Returns a deterministic SHA-256 fingerprint of the current persisted
+    /// database state observed in the active read snapshot, if backed by
+    /// storage. Used by import confirmation to verify that the database has
+    /// not changed between preview and confirmation.
+    fn database_state_fingerprint(&self) -> Result<Option<String>, ImportError> {
+        Ok(None)
+    }
 }
 
 /// Common Rust interface implemented by FillJournal importers.

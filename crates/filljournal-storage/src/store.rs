@@ -11,7 +11,7 @@ use filljournal_calc::{
 use filljournal_import::{
     builtin_csv_mappings, get_builtin_csv_mapping, is_builtin_mapping_id, CsvImporter,
     CsvMappingProfile, ImportError, ImportInput, ImportPreviewOptions, ImportPreviewResult,
-    Importer, JournalLookup, RowMode,
+    Importer, JournalLookup, PreviewRowStatus, RowMode,
 };
 use rusqlite::config::DbConfig;
 use rusqlite::{
@@ -23,15 +23,17 @@ use crate::migrations::{
     apply_pending_migrations, build_readonly_immutable_uri, configure_and_verify_pragmas,
     current_utc_timestamp_string, inspect_database_state, probe_active_wal_readonly_if_present,
     probe_existing_database_immutable, sidecar_path, validate_migration_list, AppliedMigration,
-    Migration, BUILTIN_MIGRATIONS,
+    Migration, Sha256Hasher, BUILTIN_MIGRATIONS,
 };
 use crate::models::{
     canonical_decimal_string, normalize_optional_text, parse_tick_size, parse_trade_id_parts,
     validate_currency, validate_identifier, validate_non_empty_text, validate_sequence,
     AccountKind, AccountRecord, AssetClass, CreateAccountInput, CreateInstrumentInput,
-    InstrumentRecord, JournalInfo, NewFillInput, SaveImportMappingInput, StoredFill,
-    StoredImportMapping, StoredTradeRisk, TradeRiskAnchor, TradeRiskInput, UpdateAccountInput,
-    UpdateInstrumentInput, MAX_SAFE_SEQUENCE,
+    ImportBatchAccountSummary, ImportBatchRecord, ImportBatchStatus, ImportCommitResult,
+    ImportCommitStatus, ImportConfirmationExpectation, InstrumentRecord, JournalInfo, NewFillInput,
+    SaveImportMappingInput, StoredFill, StoredImportMapping, StoredTradeRisk, TradeRiskAnchor,
+    TradeRiskInput, UndoImportBatchResult, UpdateAccountInput, UpdateInstrumentInput,
+    MAX_SAFE_SEQUENCE,
 };
 
 /// Local SQLite journal store backed by WAL mode, foreign keys, versioned
@@ -71,6 +73,39 @@ impl Drop for QueryOnlyGuard<'_> {
     fn drop(&mut self) {
         if self.restore_writable_on_drop {
             let _ = self.conn.execute_batch("PRAGMA query_only = OFF;");
+        }
+    }
+}
+
+/// Pins a consistent read-only SQLite snapshot (`BEGIN DEFERRED` .. `ROLLBACK`)
+/// across all lookups and database-state fingerprinting performed during a
+/// Phase 8 read-only preview.
+struct ReadSnapshotGuard<'a> {
+    conn: &'a Connection,
+    started_tx: bool,
+}
+
+impl<'a> ReadSnapshotGuard<'a> {
+    fn enter(conn: &'a Connection) -> Result<Self, StorageError> {
+        if conn.is_autocommit() {
+            conn.execute_batch("BEGIN DEFERRED;")?;
+            Ok(Self {
+                conn,
+                started_tx: true,
+            })
+        } else {
+            Ok(Self {
+                conn,
+                started_tx: false,
+            })
+        }
+    }
+}
+
+impl Drop for ReadSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if self.started_tx && !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
         }
     }
 }
@@ -890,6 +925,7 @@ impl JournalStore {
                 price: fill.price,
                 commission: fill.commission,
                 fee: fill.fee,
+                import_batch_id: None,
                 created_at_utc: now.clone(),
             });
         }
@@ -931,24 +967,29 @@ impl JournalStore {
         };
 
         tx.execute("DELETE FROM fills WHERE id = ?1;", params![fill_row_id])?;
-        recalculate_account_in_tx(&tx, &account_id)?;
+        recalculate_account_in_tx(&tx, self.schema_version, &account_id)?;
         tx.commit()?;
         Ok(true)
     }
 
     /// Fetches a single stored fill by row ID.
     pub fn get_fill(&self, fill_row_id: i64) -> Result<Option<StoredFill>, StorageError> {
+        let sql = if self.schema_version >= 3 {
+            "SELECT id, fill_id, order_id, sequence, timestamp_utc,
+                    account_id, contract, side, quantity, price,
+                    commission, fee, import_batch_id, created_at_utc
+             FROM fills
+             WHERE id = ?1;"
+        } else {
+            "SELECT id, fill_id, order_id, sequence, timestamp_utc,
+                    account_id, contract, side, quantity, price,
+                    commission, fee, NULL, created_at_utc
+             FROM fills
+             WHERE id = ?1;"
+        };
         let row = self
             .conn
-            .query_row(
-                "SELECT id, fill_id, order_id, sequence, timestamp_utc,
-                        account_id, contract, side, quantity, price,
-                        commission, fee, created_at_utc
-                 FROM fills
-                 WHERE id = ?1;",
-                params![fill_row_id],
-                read_fill_row,
-            )
+            .query_row(sql, params![fill_row_id], read_fill_row)
             .optional()?;
         row.transpose()
     }
@@ -960,10 +1001,10 @@ impl JournalStore {
         account_id: Option<&str>,
         contract: Option<&str>,
     ) -> Result<Vec<StoredFill>, StorageError> {
-        let mut stmt = self.conn.prepare(
+        let sql = if self.schema_version >= 3 {
             "SELECT id, fill_id, order_id, sequence, timestamp_utc,
                     account_id, contract, side, quantity, price,
-                    commission, fee, created_at_utc
+                    commission, fee, import_batch_id, created_at_utc
              FROM fills
              WHERE (?1 IS NULL OR account_id = ?1)
                AND (?2 IS NULL OR contract = ?2)
@@ -973,8 +1014,23 @@ impl JournalStore {
                       sequence ASC,
                       fill_id ASC,
                       account_id ASC,
-                      contract ASC;",
-        )?;
+                      contract ASC;"
+        } else {
+            "SELECT id, fill_id, order_id, sequence, timestamp_utc,
+                    account_id, contract, side, quantity, price,
+                    commission, fee, NULL, created_at_utc
+             FROM fills
+             WHERE (?1 IS NULL OR account_id = ?1)
+               AND (?2 IS NULL OR contract = ?2)
+             ORDER BY timestamp_secs ASC,
+                      timestamp_subsec_nanos ASC,
+                      (sequence IS NULL) ASC,
+                      sequence ASC,
+                      fill_id ASC,
+                      account_id ASC,
+                      contract ASC;"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![account_id, contract], read_fill_row)?;
         let mut fills = Vec::new();
         for row in rows {
@@ -1039,7 +1095,7 @@ impl JournalStore {
         // Resolve the opening fill strictly within `input.account_id`'s live fills
         // so cross-account anchors, missing fills, and non-opening fills are rejected.
         let contracts = load_contract_specs_tx(&tx)?;
-        let account_fills = load_calc_fills_tx(&tx, Some(&input.account_id))?;
+        let account_fills = load_calc_fills_tx(&tx, self.schema_version, Some(&input.account_id))?;
         let account_calc = calculate_positions_and_trades(&account_fills, &contracts)?;
         let trade = account_calc
             .trades
@@ -1202,7 +1258,7 @@ impl JournalStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let output = recalculate_all_in_tx(&tx)?;
+        let output = recalculate_all_in_tx(&tx, self.schema_version)?;
         tx.commit()?;
         Ok(output)
     }
@@ -1232,7 +1288,7 @@ impl JournalStore {
             });
         }
 
-        let output = recalculate_account_in_tx(&tx, account_id)?;
+        let output = recalculate_account_in_tx(&tx, self.schema_version, account_id)?;
         tx.commit()?;
         Ok(output)
     }
@@ -1468,11 +1524,20 @@ impl JournalStore {
         Ok(profile)
     }
 
+    /// Computes a deterministic SHA-256 fingerprint of the current persisted
+    /// database state strictly in read-only mode.
+    pub fn database_state_fingerprint(&self) -> Result<String, StorageError> {
+        let _query_only_guard = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
+        let _snapshot_guard = ReadSnapshotGuard::enter(&self.conn)?;
+        compute_database_state_fingerprint_conn(&self.conn, self.schema_version)
+    }
+
     /// Runs a strictly read-only CSV import preview using the supplied
     /// declarative [`CsvMappingProfile`] without writing to SQLite.
     ///
-    /// Enforces `PRAGMA query_only = ON` at the SQLite engine level for the
-    /// full duration of the preview.
+    /// Enforces `PRAGMA query_only = ON` and pins a read snapshot at the SQLite
+    /// engine level for the full duration of the preview so the returned
+    /// `database_state_fingerprint` matches the exact snapshot evaluated.
     pub fn preview_csv_import(
         &self,
         input: ImportInput<'_>,
@@ -1480,6 +1545,7 @@ impl JournalStore {
         options: &ImportPreviewOptions,
     ) -> Result<ImportPreviewResult, StorageError> {
         let _query_only_guard = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
+        let _snapshot_guard = ReadSnapshotGuard::enter(&self.conn)?;
         let importer = CsvImporter::new();
         let preview = importer.preview(input, profile, options, self)?;
         Ok(preview)
@@ -1488,8 +1554,10 @@ impl JournalStore {
     /// Runs a strictly read-only CSV import preview by looking up a built-in or
     /// stored declarative JSON column mapping by `mapping_id`.
     ///
-    /// Enforces `PRAGMA query_only = ON` at the SQLite engine level for the
-    /// full duration of the preview.
+    /// Enforces `PRAGMA query_only = ON` and pins a read snapshot at the SQLite
+    /// engine level for the full duration of the preview so mapping lookup,
+    /// duplicate detection, and `database_state_fingerprint` observe one
+    /// consistent snapshot.
     pub fn preview_csv_import_by_mapping_id(
         &self,
         input: ImportInput<'_>,
@@ -1497,10 +1565,619 @@ impl JournalStore {
         options: &ImportPreviewOptions,
     ) -> Result<ImportPreviewResult, StorageError> {
         let _query_only_guard = QueryOnlyGuard::enter(&self.conn, self.read_only)?;
+        let _snapshot_guard = ReadSnapshotGuard::enter(&self.conn)?;
         let profile = self.resolve_csv_mapping(mapping_id)?;
         let importer = CsvImporter::new();
         let preview = importer.preview(input, &profile, options, self)?;
         Ok(preview)
+    }
+
+    /// Confirms and atomically commits a CSV import using the supplied
+    /// declarative [`CsvMappingProfile`] in a single `BEGIN IMMEDIATE`
+    /// transaction.
+    ///
+    /// Re-runs the exact Phase 8 preview decision logic inside the write
+    /// transaction, verifies that the database state (and optionally CSV input
+    /// and preview decision) has not changed since preview, and saves the
+    /// import batch, executions, and `filljournal-calc` recalculation together
+    /// atomically. If any step fails, the entire transaction rolls back with
+    /// zero partial rows.
+    pub fn confirm_csv_import(
+        &mut self,
+        input: ImportInput<'_>,
+        profile: &CsvMappingProfile,
+        options: &ImportPreviewOptions,
+        expectation: &ImportConfirmationExpectation,
+    ) -> Result<ImportCommitResult, StorageError> {
+        self.confirm_csv_import_inner(
+            input,
+            ConfirmMappingSource::Profile(profile),
+            options,
+            expectation,
+        )
+    }
+
+    /// Confirms and atomically commits a CSV import by looking up a built-in or
+    /// stored declarative JSON column mapping by `mapping_id` inside the same
+    /// `BEGIN IMMEDIATE` write transaction.
+    pub fn confirm_csv_import_by_mapping_id(
+        &mut self,
+        input: ImportInput<'_>,
+        mapping_id: &str,
+        options: &ImportPreviewOptions,
+        expectation: &ImportConfirmationExpectation,
+    ) -> Result<ImportCommitResult, StorageError> {
+        self.confirm_csv_import_inner(
+            input,
+            ConfirmMappingSource::ById(mapping_id),
+            options,
+            expectation,
+        )
+    }
+
+    fn confirm_csv_import_inner(
+        &mut self,
+        input: ImportInput<'_>,
+        mapping_source: ConfirmMappingSource<'_>,
+        options: &ImportPreviewOptions,
+        expectation: &ImportConfirmationExpectation,
+    ) -> Result<ImportCommitResult, StorageError> {
+        if self.schema_version < 3 {
+            return Err(StorageError::CorruptMigrationState {
+                detail: format!(
+                    "import confirmation requires schema v3 or newer (current schema is v{})",
+                    self.schema_version
+                ),
+            });
+        }
+
+        validate_identifier(
+            "expected_database_state_fingerprint",
+            &expectation.expected_database_state_fingerprint,
+        )?;
+        validate_identifier(
+            "expected_source_sha256",
+            &expectation.expected_source_sha256,
+        )?;
+        validate_identifier(
+            "expected_decision_fingerprint",
+            &expectation.expected_decision_fingerprint,
+        )?;
+
+        let schema_version = self.schema_version;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let actual_db_fingerprint = compute_database_state_fingerprint_conn(&tx, schema_version)?;
+        if actual_db_fingerprint != expectation.expected_database_state_fingerprint {
+            return Err(StorageError::DatabaseStateChanged {
+                expected: expectation.expected_database_state_fingerprint.clone(),
+                actual: actual_db_fingerprint,
+            });
+        }
+
+        let profile = match mapping_source {
+            ConfirmMappingSource::Profile(p) => p.clone(),
+            ConfirmMappingSource::ById(mapping_id) => {
+                resolve_csv_mapping_conn(&tx, schema_version, mapping_id)?
+            }
+        };
+
+        let tx_lookup = TxJournalLookup {
+            tx: &tx,
+            schema_version,
+            database_state_fingerprint: actual_db_fingerprint.clone(),
+        };
+        let mut confirm_options = options.clone();
+        confirm_options.include_calc_simulation = false;
+
+        let live_preview =
+            CsvImporter::new().preview(input, &profile, &confirm_options, &tx_lookup)?;
+
+        if live_preview.source_sha256 != expectation.expected_source_sha256 {
+            return Err(StorageError::ImportInputChanged {
+                expected: expectation.expected_source_sha256.clone(),
+                actual: live_preview.source_sha256,
+            });
+        }
+        if live_preview.decision_fingerprint != expectation.expected_decision_fingerprint {
+            return Err(StorageError::PreviewDecisionMismatch {
+                expected: expectation.expected_decision_fingerprint.clone(),
+                actual: live_preview.decision_fingerprint,
+            });
+        }
+
+        if !live_preview.questions.is_empty() {
+            return Err(StorageError::ImportBlockedByPendingQuestions {
+                count: live_preview.questions.len(),
+            });
+        }
+        if live_preview.summary.invalid_rows > 0 {
+            let first_line_number = live_preview
+                .rows
+                .iter()
+                .find(|row| !row.issues.is_empty() || row.status == PreviewRowStatus::Invalid)
+                .map(|row| row.line_number)
+                .unwrap_or(0);
+            return Err(StorageError::ImportBlockedByInvalidRows {
+                count: live_preview.summary.invalid_rows,
+                first_line_number,
+            });
+        }
+
+        let dup_db_count = u64::try_from(live_preview.summary.duplicate_in_database_executions)
+            .unwrap_or(u64::MAX);
+        let dup_file_count =
+            u64::try_from(live_preview.summary.duplicate_in_file_executions).unwrap_or(u64::MAX);
+
+        if live_preview.candidate_fills.is_empty() {
+            drop(tx);
+            return Ok(ImportCommitResult {
+                status: ImportCommitStatus::NoNewExecutions,
+                batch: None,
+                imported_executions: 0,
+                duplicate_in_database_executions: dup_db_count,
+                duplicate_in_file_executions: dup_file_count,
+                affected_accounts: Vec::new(),
+                calculation: None,
+                database_state_fingerprint: actual_db_fingerprint,
+            });
+        }
+
+        if !live_preview.summary.missing_accounts.is_empty() {
+            return Err(StorageError::ImportBlockedByMissingAccounts {
+                accounts: live_preview.summary.missing_accounts,
+            });
+        }
+        if !live_preview.summary.missing_instruments.is_empty() {
+            return Err(StorageError::ImportBlockedByMissingInstruments {
+                instruments: live_preview.summary.missing_instruments,
+            });
+        }
+
+        let validated_fills: Vec<ValidatedFill> = live_preview
+            .candidate_fills
+            .iter()
+            .map(|exec| {
+                validate_new_fill(&NewFillInput {
+                    fill_id: exec.fill_id.clone(),
+                    order_id: exec.order_id.clone(),
+                    sequence: exec.sequence,
+                    timestamp_utc: exec.timestamp_utc.clone(),
+                    account_id: exec.account_id.clone(),
+                    contract: exec.contract.clone(),
+                    side: exec.side,
+                    quantity: exec.quantity.clone(),
+                    price: exec.price.clone(),
+                    commission: exec.commission.clone(),
+                    fee: exec.fee.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut account_counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut affected_accounts: BTreeSet<String> = BTreeSet::new();
+        for fill in &validated_fills {
+            *account_counts.entry(fill.account_id.clone()).or_insert(0) += 1;
+            affected_accounts.insert(fill.account_id.clone());
+        }
+
+        let batch_id = generate_unique_batch_id_tx(&tx, &live_preview.source_sha256)?;
+        let now = current_utc_timestamp_string();
+        let source_label = if live_preview.source_label.trim().is_empty() {
+            "unnamed.csv".to_string()
+        } else {
+            live_preview.source_label.trim().to_string()
+        };
+        let file_size_i64 =
+            i64::try_from(live_preview.file_size_bytes).map_err(|_| StorageError::Validation {
+                field: "file_size_bytes",
+                detail: "file size exceeds SQLite signed 64-bit integer range".to_string(),
+            })?;
+        let total_data_rows =
+            u64::try_from(live_preview.summary.total_data_rows).unwrap_or(u64::MAX);
+        let total_data_rows_i64 =
+            i64::try_from(total_data_rows).map_err(|_| StorageError::Validation {
+                field: "total_data_rows",
+                detail: "row count exceeds SQLite signed 64-bit integer range".to_string(),
+            })?;
+        let imported_executions = u64::try_from(validated_fills.len()).unwrap_or(u64::MAX);
+        let imported_executions_i64 =
+            i64::try_from(imported_executions).map_err(|_| StorageError::Validation {
+                field: "imported_executions",
+                detail: "imported execution count exceeds SQLite signed 64-bit integer range"
+                    .to_string(),
+            })?;
+        let dup_db_i64 = i64::try_from(dup_db_count).map_err(|_| StorageError::Validation {
+            field: "duplicate_in_database_executions",
+            detail: "duplicate count exceeds SQLite signed 64-bit integer range".to_string(),
+        })?;
+        let dup_file_i64 = i64::try_from(dup_file_count).map_err(|_| StorageError::Validation {
+            field: "duplicate_in_file_executions",
+            detail: "duplicate count exceeds SQLite signed 64-bit integer range".to_string(),
+        })?;
+
+        tx.execute(
+            "INSERT INTO import_batches (
+                batch_id, importer_id, mapping_id, mapping_name, row_mode,
+                source_label, source_sha256, file_size_bytes, total_data_rows,
+                imported_executions, duplicate_in_database_executions,
+                duplicate_in_file_executions, status, imported_at_utc, undone_at_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'committed', ?13, NULL);",
+            params![
+                batch_id,
+                live_preview.importer_id,
+                live_preview.mapping_id,
+                live_preview.mapping_name,
+                row_mode_as_str(live_preview.row_mode),
+                source_label,
+                live_preview.source_sha256,
+                file_size_i64,
+                total_data_rows_i64,
+                imported_executions_i64,
+                dup_db_i64,
+                dup_file_i64,
+                now,
+            ],
+        )
+        .map_err(map_sqlite_error)?;
+
+        let mut account_summaries = Vec::with_capacity(account_counts.len());
+        {
+            let mut batch_acc_stmt = tx.prepare(
+                "INSERT INTO import_batch_accounts (batch_id, account_id, imported_executions)
+                 VALUES (?1, ?2, ?3);",
+            )?;
+            for (account_id, count) in &account_counts {
+                let count_i64 = i64::try_from(*count).map_err(|_| StorageError::Validation {
+                    field: "imported_executions",
+                    detail:
+                        "per-account execution count exceeds SQLite signed 64-bit integer range"
+                            .to_string(),
+                })?;
+                batch_acc_stmt
+                    .execute(params![batch_id, account_id, count_i64])
+                    .map_err(map_sqlite_error)?;
+                account_summaries.push(ImportBatchAccountSummary {
+                    account_id: account_id.clone(),
+                    imported_executions: *count,
+                });
+            }
+        }
+
+        let mut touched_groups: BTreeSet<(String, String)> = BTreeSet::new();
+        {
+            let mut fill_stmt = tx.prepare(
+                "INSERT INTO fills (
+                    account_id, contract, fill_id, order_id, sequence,
+                    timestamp_utc, timestamp_secs, timestamp_subsec_nanos,
+                    side, quantity, price, commission, fee, import_batch_id, created_at_utc
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15);",
+            )?;
+            for fill in validated_fills {
+                let result = fill_stmt.execute(params![
+                    fill.account_id,
+                    fill.contract,
+                    fill.fill_id,
+                    fill.order_id,
+                    fill.sequence_i64,
+                    fill.timestamp_utc,
+                    fill.timestamp_secs,
+                    fill.timestamp_subsec_nanos,
+                    side_as_str(fill.side),
+                    fill.quantity,
+                    fill.price,
+                    fill.commission,
+                    fill.fee,
+                    batch_id,
+                    now,
+                ]);
+                if let Err(err) = result {
+                    if is_unique_or_pk_violation(&err) {
+                        return Err(StorageError::DuplicateFill {
+                            account_id: fill.account_id,
+                            contract: fill.contract,
+                            fill_id: fill.fill_id,
+                        });
+                    }
+                    return Err(map_sqlite_error(err));
+                }
+                touched_groups.insert((fill.account_id, fill.contract));
+            }
+        }
+
+        for (account_id, contract) in touched_groups {
+            tx.execute(
+                "UPDATE trade_risks
+                 SET trade_id = NULL
+                 WHERE account_id = ?1 AND contract = ?2;",
+                params![account_id, contract],
+            )?;
+        }
+
+        let calculation = recalculate_scope_in_tx(
+            &tx,
+            schema_version,
+            RecalcScope::Accounts(&affected_accounts),
+        )?;
+
+        let new_db_fingerprint = compute_database_state_fingerprint_conn(&tx, schema_version)?;
+        tx.commit()?;
+
+        let batch = ImportBatchRecord {
+            batch_id,
+            importer_id: live_preview.importer_id,
+            mapping_id: live_preview.mapping_id,
+            mapping_name: live_preview.mapping_name,
+            row_mode: live_preview.row_mode,
+            source_label,
+            source_sha256: live_preview.source_sha256,
+            file_size_bytes: live_preview.file_size_bytes,
+            total_data_rows,
+            imported_executions,
+            duplicate_in_database_executions: dup_db_count,
+            duplicate_in_file_executions: dup_file_count,
+            status: ImportBatchStatus::Committed,
+            imported_at_utc: now,
+            undone_at_utc: None,
+            accounts: account_summaries,
+        };
+
+        Ok(ImportCommitResult {
+            status: ImportCommitStatus::Committed,
+            batch: Some(batch),
+            imported_executions,
+            duplicate_in_database_executions: dup_db_count,
+            duplicate_in_file_executions: dup_file_count,
+            affected_accounts: affected_accounts.into_iter().collect(),
+            calculation: Some(calculation),
+            database_state_fingerprint: new_db_fingerprint,
+        })
+    }
+
+    /// Fetches a persisted import batch by `batch_id`.
+    pub fn get_import_batch(
+        &self,
+        batch_id: &str,
+    ) -> Result<Option<ImportBatchRecord>, StorageError> {
+        if self.schema_version < 3 {
+            return Ok(None);
+        }
+        load_import_batch_conn(&self.conn, batch_id)
+    }
+
+    /// Lists persisted import batches ordered newest-first (`rowid DESC, batch_id DESC`).
+    pub fn list_import_batches(
+        &self,
+        include_undone: bool,
+    ) -> Result<Vec<ImportBatchRecord>, StorageError> {
+        if self.schema_version < 3 {
+            return Ok(Vec::new());
+        }
+        let sql = if include_undone {
+            "SELECT batch_id, importer_id, mapping_id, mapping_name, row_mode,
+                    source_label, source_sha256, file_size_bytes, total_data_rows,
+                    imported_executions, duplicate_in_database_executions,
+                    duplicate_in_file_executions, status, imported_at_utc, undone_at_utc
+             FROM import_batches
+             ORDER BY rowid DESC, batch_id DESC;"
+        } else {
+            "SELECT batch_id, importer_id, mapping_id, mapping_name, row_mode,
+                    source_label, source_sha256, file_size_bytes, total_data_rows,
+                    imported_executions, duplicate_in_database_executions,
+                    duplicate_in_file_executions, status, imported_at_utc, undone_at_utc
+             FROM import_batches
+             WHERE status = 'committed'
+             ORDER BY rowid DESC, batch_id DESC;"
+        };
+
+        let mut accounts_by_batch: BTreeMap<String, Vec<ImportBatchAccountSummary>> =
+            BTreeMap::new();
+        {
+            let mut acc_stmt = self.conn.prepare(
+                "SELECT batch_id, account_id, imported_executions
+                 FROM import_batch_accounts
+                 ORDER BY batch_id ASC, account_id ASC;",
+            )?;
+            let acc_rows = acc_stmt.query_map([], read_import_batch_account_row)?;
+            for row in acc_rows {
+                let (bid, summary) = row??;
+                accounts_by_batch.entry(bid).or_default().push(summary);
+            }
+        }
+
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], read_import_batch_row)?;
+        let mut batches = Vec::new();
+        for row in rows {
+            let mut record = row??;
+            record.accounts = accounts_by_batch
+                .remove(&record.batch_id)
+                .unwrap_or_default();
+            batches.push(record);
+        }
+        Ok(batches)
+    }
+
+    /// Atomically undoes a committed import batch in a single `BEGIN IMMEDIATE`
+    /// transaction: deletes ONLY fills belonging to `batch_id`, preserves all
+    /// manual fills and fills from other batches, recalculates affected
+    /// accounts via `filljournal-calc`, and marks the batch as `undone`.
+    pub fn undo_import_batch(
+        &mut self,
+        batch_id: &str,
+    ) -> Result<UndoImportBatchResult, StorageError> {
+        validate_identifier("batch_id", batch_id)?;
+        if self.schema_version < 3 {
+            return Err(StorageError::ImportBatchNotFound {
+                batch_id: batch_id.to_string(),
+            });
+        }
+
+        let schema_version = self.schema_version;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut batch = load_import_batch_conn(&tx, batch_id)?.ok_or_else(|| {
+            StorageError::ImportBatchNotFound {
+                batch_id: batch_id.to_string(),
+            }
+        })?;
+        if batch.status == ImportBatchStatus::Undone {
+            return Err(StorageError::ImportBatchAlreadyUndone {
+                batch_id: batch_id.to_string(),
+            });
+        }
+
+        let mut affected_accounts: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT account_id FROM fills WHERE import_batch_id = ?1 ORDER BY account_id ASC;",
+            )?;
+            let rows = stmt.query_map(params![batch_id], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                affected_accounts.insert(row?);
+            }
+        }
+        for acc in &batch.accounts {
+            let still_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE account_id = ?1);",
+                params![acc.account_id],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
+            )?;
+            if still_exists {
+                affected_accounts.insert(acc.account_id.clone());
+            }
+        }
+
+        let removed_usize = tx
+            .execute(
+                "DELETE FROM fills WHERE import_batch_id = ?1;",
+                params![batch_id],
+            )
+            .map_err(map_sqlite_error)?;
+        let removed_executions = u64::try_from(removed_usize).unwrap_or(u64::MAX);
+
+        let calculation = recalculate_scope_in_tx(
+            &tx,
+            schema_version,
+            RecalcScope::Accounts(&affected_accounts),
+        )?;
+
+        let undone_at_utc = current_utc_timestamp_string();
+        tx.execute(
+            "UPDATE import_batches
+             SET status = 'undone', undone_at_utc = ?2
+             WHERE batch_id = ?1;",
+            params![batch_id, undone_at_utc],
+        )
+        .map_err(map_sqlite_error)?;
+
+        let new_db_fingerprint = compute_database_state_fingerprint_conn(&tx, schema_version)?;
+        tx.commit()?;
+
+        batch.status = ImportBatchStatus::Undone;
+        batch.undone_at_utc = Some(undone_at_utc);
+
+        Ok(UndoImportBatchResult {
+            batch,
+            removed_executions,
+            affected_accounts: affected_accounts.into_iter().collect(),
+            calculation,
+            database_state_fingerprint: new_db_fingerprint,
+        })
+    }
+}
+
+enum ConfirmMappingSource<'a> {
+    Profile(&'a CsvMappingProfile),
+    ById(&'a str),
+}
+
+struct TxJournalLookup<'a> {
+    tx: &'a Transaction<'a>,
+    schema_version: u32,
+    database_state_fingerprint: String,
+}
+
+impl JournalLookup for TxJournalLookup<'_> {
+    fn fill_exists(
+        &self,
+        account_id: &str,
+        contract: &str,
+        fill_id: &str,
+    ) -> Result<bool, ImportError> {
+        let exists: i64 = self
+            .tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM fills
+                    WHERE account_id = ?1 AND contract = ?2 AND fill_id = ?3
+                 );",
+                params![account_id, contract, fill_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| ImportError::LookupError {
+                detail: err.to_string(),
+            })?;
+        Ok(exists != 0)
+    }
+
+    fn account_exists(&self, account_id: &str) -> Result<bool, ImportError> {
+        let exists: i64 = self
+            .tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE account_id = ?1);",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| ImportError::LookupError {
+                detail: err.to_string(),
+            })?;
+        Ok(exists != 0)
+    }
+
+    fn contract_spec(&self, symbol: &str) -> Result<Option<ContractSpec>, ImportError> {
+        let row = self
+            .tx
+            .query_row(
+                "SELECT symbol, root_symbol, name, asset_class, currency,
+                        multiplier, tick_size, created_at_utc, updated_at_utc
+                 FROM instruments
+                 WHERE symbol = ?1;",
+                params![symbol],
+                read_instrument_row,
+            )
+            .optional()
+            .map_err(|err| ImportError::LookupError {
+                detail: err.to_string(),
+            })?;
+        match row.transpose().map_err(|err| ImportError::LookupError {
+            detail: err.to_string(),
+        })? {
+            None => Ok(None),
+            Some(inst) => {
+                inst.to_contract_spec()
+                    .map(Some)
+                    .map_err(|err| ImportError::LookupError {
+                        detail: err.to_string(),
+                    })
+            }
+        }
+    }
+
+    fn existing_fills_for_account(&self, account_id: &str) -> Result<Vec<Fill>, ImportError> {
+        load_calc_fills_tx(self.tx, self.schema_version, Some(account_id)).map_err(|err| {
+            ImportError::LookupError {
+                detail: err.to_string(),
+            }
+        })
+    }
+
+    fn database_state_fingerprint(&self) -> Result<Option<String>, ImportError> {
+        Ok(Some(self.database_state_fingerprint.clone()))
     }
 }
 
@@ -1574,6 +2251,321 @@ impl JournalLookup for JournalStore {
             })
             .collect()
     }
+
+    fn database_state_fingerprint(&self) -> Result<Option<String>, ImportError> {
+        compute_database_state_fingerprint_conn(&self.conn, self.schema_version)
+            .map(Some)
+            .map_err(|err| ImportError::LookupError {
+                detail: err.to_string(),
+            })
+    }
+}
+
+fn resolve_csv_mapping_conn(
+    conn: &Connection,
+    schema_version: u32,
+    mapping_id: &str,
+) -> Result<CsvMappingProfile, StorageError> {
+    if let Some(builtin) = get_builtin_csv_mapping(mapping_id) {
+        return Ok(builtin);
+    }
+    if schema_version < 2 {
+        return Err(StorageError::ImportMappingNotFound {
+            mapping_id: mapping_id.to_string(),
+        });
+    }
+    let row = conn
+        .query_row(
+            "SELECT mapping_id, name, description, source_format, row_mode,
+                    mapping_schema_version, mapping_json, created_at_utc, updated_at_utc
+             FROM import_mappings
+             WHERE mapping_id = ?1;",
+            params![mapping_id],
+            read_import_mapping_row,
+        )
+        .optional()?;
+    let record = row
+        .transpose()?
+        .ok_or_else(|| StorageError::ImportMappingNotFound {
+            mapping_id: mapping_id.to_string(),
+        })?;
+    let profile = CsvMappingProfile::from_json_str(&record.mapping_json)?;
+    Ok(profile)
+}
+
+fn generate_unique_batch_id_tx(
+    tx: &Transaction<'_>,
+    source_sha256: &str,
+) -> Result<String, StorageError> {
+    let prefix = &source_sha256[..source_sha256.len().min(12)];
+    let mut seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(rowid), 0) + 1 FROM import_batches;",
+        [],
+        |row| row.get(0),
+    )?;
+    loop {
+        let candidate = format!("imp-{seq:06}-{prefix}");
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM import_batches WHERE batch_id = ?1);",
+            params![candidate],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if !exists {
+            return Ok(candidate);
+        }
+        seq = seq
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptData {
+                context: "import_batches.batch_id",
+                detail: "import batch sequence counter overflow".to_string(),
+            })?;
+    }
+}
+
+fn load_import_batch_conn(
+    conn: &Connection,
+    batch_id: &str,
+) -> Result<Option<ImportBatchRecord>, StorageError> {
+    let row = conn
+        .query_row(
+            "SELECT batch_id, importer_id, mapping_id, mapping_name, row_mode,
+                    source_label, source_sha256, file_size_bytes, total_data_rows,
+                    imported_executions, duplicate_in_database_executions,
+                    duplicate_in_file_executions, status, imported_at_utc, undone_at_utc
+             FROM import_batches
+             WHERE batch_id = ?1;",
+            params![batch_id],
+            read_import_batch_row,
+        )
+        .optional()?;
+    let Some(mut record) = row.transpose()? else {
+        return Ok(None);
+    };
+
+    let mut acc_stmt = conn.prepare(
+        "SELECT batch_id, account_id, imported_executions
+         FROM import_batch_accounts
+         WHERE batch_id = ?1
+         ORDER BY account_id ASC;",
+    )?;
+    let acc_rows = acc_stmt.query_map(params![batch_id], read_import_batch_account_row)?;
+    for acc in acc_rows {
+        let (_, summary) = acc??;
+        record.accounts.push(summary);
+    }
+
+    Ok(Some(record))
+}
+
+fn read_import_batch_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<Result<ImportBatchRecord, StorageError>> {
+    let batch_id: String = row.get(0)?;
+    let importer_id: String = row.get(1)?;
+    let mapping_id: String = row.get(2)?;
+    let mapping_name: String = row.get(3)?;
+    let row_mode_raw: String = row.get(4)?;
+    let source_label: String = row.get(5)?;
+    let source_sha256: String = row.get(6)?;
+    let file_size_bytes_raw: i64 = row.get(7)?;
+    let total_data_rows_raw: i64 = row.get(8)?;
+    let imported_executions_raw: i64 = row.get(9)?;
+    let duplicate_in_db_raw: i64 = row.get(10)?;
+    let duplicate_in_file_raw: i64 = row.get(11)?;
+    let status_raw: String = row.get(12)?;
+    let imported_at_utc: String = row.get(13)?;
+    let undone_at_utc: Option<String> = row.get(14)?;
+
+    Ok((|| {
+        let row_mode = parse_row_mode(&row_mode_raw)?;
+        let status = ImportBatchStatus::from_str(&status_raw)?;
+        Ok(ImportBatchRecord {
+            batch_id,
+            importer_id,
+            mapping_id,
+            mapping_name,
+            row_mode,
+            source_label,
+            source_sha256,
+            file_size_bytes: decode_non_negative_u64(
+                "import_batches.file_size_bytes",
+                file_size_bytes_raw,
+            )?,
+            total_data_rows: decode_non_negative_u64(
+                "import_batches.total_data_rows",
+                total_data_rows_raw,
+            )?,
+            imported_executions: decode_non_negative_u64(
+                "import_batches.imported_executions",
+                imported_executions_raw,
+            )?,
+            duplicate_in_database_executions: decode_non_negative_u64(
+                "import_batches.duplicate_in_database_executions",
+                duplicate_in_db_raw,
+            )?,
+            duplicate_in_file_executions: decode_non_negative_u64(
+                "import_batches.duplicate_in_file_executions",
+                duplicate_in_file_raw,
+            )?,
+            status,
+            imported_at_utc,
+            undone_at_utc,
+            accounts: Vec::new(),
+        })
+    })())
+}
+
+fn read_import_batch_account_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<Result<(String, ImportBatchAccountSummary), StorageError>> {
+    let batch_id: String = row.get(0)?;
+    let account_id: String = row.get(1)?;
+    let count_raw: i64 = row.get(2)?;
+    Ok((|| {
+        let imported_executions =
+            decode_non_negative_u64("import_batch_accounts.imported_executions", count_raw)?;
+        Ok((
+            batch_id,
+            ImportBatchAccountSummary {
+                account_id,
+                imported_executions,
+            },
+        ))
+    })())
+}
+
+fn decode_non_negative_u64(context: &'static str, value: i64) -> Result<u64, StorageError> {
+    u64::try_from(value).map_err(|_| StorageError::CorruptData {
+        context,
+        detail: format!("negative integer value {value}"),
+    })
+}
+
+fn hash_table_rows(
+    conn: &Connection,
+    hasher: &mut Sha256Hasher,
+    tag: &[u8],
+    sql: &str,
+) -> Result<(), StorageError> {
+    hasher.update_tag(tag);
+    let mut stmt = conn.prepare(sql)?;
+    let col_count = stmt.column_count();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        hasher.update(&[0xFE]);
+        for col_idx in 0..col_count {
+            match row.get_ref(col_idx)? {
+                rusqlite::types::ValueRef::Null => hasher.update(&[0]),
+                rusqlite::types::ValueRef::Integer(value) => hasher.update_i64(value),
+                rusqlite::types::ValueRef::Real(value) => {
+                    hasher.update(&[4]);
+                    hasher.update(&value.to_bits().to_be_bytes());
+                }
+                rusqlite::types::ValueRef::Text(bytes) => {
+                    hasher.update(&[1]);
+                    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    hasher.update(&len.to_be_bytes());
+                    hasher.update(bytes);
+                }
+                rusqlite::types::ValueRef::Blob(bytes) => {
+                    hasher.update(&[5]);
+                    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    hasher.update(&len.to_be_bytes());
+                    hasher.update(bytes);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Computes a deterministic SHA-256 fingerprint over all persisted journal
+/// tables and columns using O(1) streaming memory so confirmation can guarantee
+/// the database did not change between preview and confirmation.
+fn compute_database_state_fingerprint_conn(
+    conn: &Connection,
+    schema_version: u32,
+) -> Result<String, StorageError> {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update_tag(b"filljournal-db-state-v2");
+    hasher.update_u32(schema_version);
+    let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    hasher.update_i64(user_version);
+
+    hash_table_rows(
+        conn,
+        &mut hasher,
+        b"schema_migrations",
+        "SELECT * FROM schema_migrations ORDER BY version ASC;",
+    )?;
+    hash_table_rows(
+        conn,
+        &mut hasher,
+        b"accounts",
+        "SELECT * FROM accounts ORDER BY account_id ASC;",
+    )?;
+    hash_table_rows(
+        conn,
+        &mut hasher,
+        b"instruments",
+        "SELECT * FROM instruments ORDER BY symbol ASC;",
+    )?;
+    hash_table_rows(
+        conn,
+        &mut hasher,
+        b"fills",
+        "SELECT * FROM fills ORDER BY id ASC;",
+    )?;
+    hash_table_rows(
+        conn,
+        &mut hasher,
+        b"trade_risks",
+        "SELECT * FROM trade_risks ORDER BY account_id ASC, contract ASC, opening_fill_id ASC;",
+    )?;
+    hash_table_rows(
+        conn,
+        &mut hasher,
+        b"trades",
+        "SELECT * FROM trades ORDER BY trade_id ASC;",
+    )?;
+    hash_table_rows(
+        conn,
+        &mut hasher,
+        b"trade_legs",
+        "SELECT * FROM trade_legs ORDER BY trade_id ASC, leg_index ASC;",
+    )?;
+    hash_table_rows(
+        conn,
+        &mut hasher,
+        b"positions",
+        "SELECT * FROM positions ORDER BY account_id ASC, contract ASC;",
+    )?;
+
+    if schema_version >= 2 {
+        hash_table_rows(
+            conn,
+            &mut hasher,
+            b"import_mappings",
+            "SELECT * FROM import_mappings ORDER BY mapping_id ASC;",
+        )?;
+    }
+
+    if schema_version >= 3 {
+        hash_table_rows(
+            conn,
+            &mut hasher,
+            b"import_batches",
+            "SELECT * FROM import_batches ORDER BY batch_id ASC;",
+        )?;
+        hash_table_rows(
+            conn,
+            &mut hasher,
+            b"import_batch_accounts",
+            "SELECT * FROM import_batch_accounts ORDER BY batch_id ASC, account_id ASC;",
+        )?;
+    }
+
+    Ok(hasher.finalize())
 }
 
 fn builtin_profile_to_stored(
@@ -1748,24 +2740,65 @@ struct StoredAnchoredRisk {
     opening_quantity: Decimal,
 }
 
-fn recalculate_all_in_tx(tx: &Transaction<'_>) -> Result<CalculationOutput, StorageError> {
-    recalculate_scope_in_tx(tx, None)
+enum RecalcScope<'a> {
+    All,
+    Accounts(&'a BTreeSet<String>),
+}
+
+fn recalculate_all_in_tx(
+    tx: &Transaction<'_>,
+    schema_version: u32,
+) -> Result<CalculationOutput, StorageError> {
+    recalculate_scope_in_tx(tx, schema_version, RecalcScope::All)
 }
 
 fn recalculate_account_in_tx(
     tx: &Transaction<'_>,
+    schema_version: u32,
     account_id: &str,
 ) -> Result<CalculationOutput, StorageError> {
-    recalculate_scope_in_tx(tx, Some(account_id))
+    let mut accounts = BTreeSet::new();
+    accounts.insert(account_id.to_string());
+    recalculate_scope_in_tx(tx, schema_version, RecalcScope::Accounts(&accounts))
 }
 
 fn recalculate_scope_in_tx(
     tx: &Transaction<'_>,
-    account_filter: Option<&str>,
+    schema_version: u32,
+    scope: RecalcScope<'_>,
 ) -> Result<CalculationOutput, StorageError> {
+    if let RecalcScope::Accounts(accounts) = scope {
+        if accounts.is_empty() {
+            return Ok(CalculationOutput {
+                positions: Vec::new(),
+                trades: Vec::new(),
+                currency_summaries: Vec::new(),
+                account_currency_summaries: Vec::new(),
+            });
+        }
+    }
+
     let contracts = load_contract_specs_tx(tx)?;
-    let fills = load_calc_fills_tx(tx, account_filter)?;
-    let anchored_risks = load_anchored_trade_risks_tx(tx, account_filter)?;
+    let fills = match scope {
+        RecalcScope::All => load_calc_fills_tx(tx, schema_version, None)?,
+        RecalcScope::Accounts(accounts) => {
+            let mut all = Vec::new();
+            for account_id in accounts {
+                all.extend(load_calc_fills_tx(tx, schema_version, Some(account_id))?);
+            }
+            all
+        }
+    };
+    let anchored_risks = match scope {
+        RecalcScope::All => load_anchored_trade_risks_tx(tx, None)?,
+        RecalcScope::Accounts(accounts) => {
+            let mut all = Vec::new();
+            for account_id in accounts {
+                all.extend(load_anchored_trade_risks_tx(tx, Some(account_id))?);
+            }
+            all
+        }
+    };
 
     // Pass 1: Reconstruct trades from stored fills to obtain each trade's current
     // positional `trade_id` and stable opening leg `(account_id, contract, opening_fill_id)`.
@@ -1840,25 +2873,27 @@ fn recalculate_scope_in_tx(
 
     // Clear trade_id bindings in scope first so positional shifts (e.g. #1 -> #2, #2 -> #3)
     // never collide on the partial unique index, and any invalidated anchors remain NULL.
-    match account_filter {
-        None => {
+    match scope {
+        RecalcScope::All => {
             tx.execute("UPDATE trade_risks SET trade_id = NULL;", [])?;
             tx.execute("DELETE FROM positions;", [])?;
             tx.execute("DELETE FROM trades;", [])?;
         }
-        Some(account_id) => {
-            tx.execute(
-                "UPDATE trade_risks SET trade_id = NULL WHERE account_id = ?1;",
-                params![account_id],
-            )?;
-            tx.execute(
-                "DELETE FROM positions WHERE account_id = ?1;",
-                params![account_id],
-            )?;
-            tx.execute(
-                "DELETE FROM trades WHERE account_id = ?1;",
-                params![account_id],
-            )?;
+        RecalcScope::Accounts(accounts) => {
+            for account_id in accounts {
+                tx.execute(
+                    "UPDATE trade_risks SET trade_id = NULL WHERE account_id = ?1;",
+                    params![account_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM positions WHERE account_id = ?1;",
+                    params![account_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM trades WHERE account_id = ?1;",
+                    params![account_id],
+                )?;
+            }
         }
     }
 
@@ -1900,12 +2935,13 @@ fn load_contract_specs_tx(tx: &Transaction<'_>) -> Result<Vec<ContractSpec>, Sto
 
 fn load_calc_fills_tx(
     tx: &Transaction<'_>,
+    schema_version: u32,
     account_id: Option<&str>,
 ) -> Result<Vec<Fill>, StorageError> {
-    let mut stmt = tx.prepare(
+    let sql = if schema_version >= 3 {
         "SELECT id, fill_id, order_id, sequence, timestamp_utc,
                 account_id, contract, side, quantity, price,
-                commission, fee, created_at_utc
+                commission, fee, import_batch_id, created_at_utc
          FROM fills
          WHERE (?1 IS NULL OR account_id = ?1)
          ORDER BY timestamp_secs ASC,
@@ -1914,8 +2950,22 @@ fn load_calc_fills_tx(
                   sequence ASC,
                   fill_id ASC,
                   account_id ASC,
-                  contract ASC;",
-    )?;
+                  contract ASC;"
+    } else {
+        "SELECT id, fill_id, order_id, sequence, timestamp_utc,
+                account_id, contract, side, quantity, price,
+                commission, fee, NULL, created_at_utc
+         FROM fills
+         WHERE (?1 IS NULL OR account_id = ?1)
+         ORDER BY timestamp_secs ASC,
+                  timestamp_subsec_nanos ASC,
+                  (sequence IS NULL) ASC,
+                  sequence ASC,
+                  fill_id ASC,
+                  account_id ASC,
+                  contract ASC;"
+    };
+    let mut stmt = tx.prepare(sql)?;
     let rows = stmt.query_map(params![account_id], read_fill_row)?;
     let mut fills = Vec::new();
     for row in rows {
@@ -2304,7 +3354,8 @@ fn read_fill_row(row: &Row<'_>) -> rusqlite::Result<Result<StoredFill, StorageEr
     let price: String = row.get(9)?;
     let commission: Option<String> = row.get(10)?;
     let fee: Option<String> = row.get(11)?;
-    let created_at_utc: String = row.get(12)?;
+    let import_batch_id: Option<String> = row.get(12)?;
+    let created_at_utc: String = row.get(13)?;
 
     Ok((|| {
         let sequence = decode_opt_sequence("fills.sequence", sequence_raw)?;
@@ -2322,6 +3373,7 @@ fn read_fill_row(row: &Row<'_>) -> rusqlite::Result<Result<StoredFill, StorageEr
             price,
             commission,
             fee,
+            import_batch_id,
             created_at_utc,
         })
     })())

@@ -101,6 +101,37 @@ pub enum StorageError {
     BuiltinImportMappingImmutable {
         mapping_id: String,
     },
+    DatabaseStateChanged {
+        expected: String,
+        actual: String,
+    },
+    ImportInputChanged {
+        expected: String,
+        actual: String,
+    },
+    PreviewDecisionMismatch {
+        expected: String,
+        actual: String,
+    },
+    ImportBlockedByPendingQuestions {
+        count: usize,
+    },
+    ImportBlockedByInvalidRows {
+        count: usize,
+        first_line_number: u64,
+    },
+    ImportBlockedByMissingAccounts {
+        accounts: Vec<String>,
+    },
+    ImportBlockedByMissingInstruments {
+        instruments: Vec<String>,
+    },
+    ImportBatchNotFound {
+        batch_id: String,
+    },
+    ImportBatchAlreadyUndone {
+        batch_id: String,
+    },
     Import(ImportError),
     ForeignKeyViolation {
         detail: String,
@@ -143,6 +174,17 @@ impl StorageError {
             Self::TradeRiskNotFound { .. } => "TRADE_RISK_NOT_FOUND",
             Self::ImportMappingNotFound { .. } => "IMPORT_MAPPING_NOT_FOUND",
             Self::BuiltinImportMappingImmutable { .. } => "BUILTIN_IMPORT_MAPPING_IMMUTABLE",
+            Self::DatabaseStateChanged { .. } => "DATABASE_STATE_CHANGED",
+            Self::ImportInputChanged { .. } => "IMPORT_INPUT_CHANGED",
+            Self::PreviewDecisionMismatch { .. } => "PREVIEW_DECISION_MISMATCH",
+            Self::ImportBlockedByPendingQuestions { .. } => "IMPORT_BLOCKED_BY_PENDING_QUESTIONS",
+            Self::ImportBlockedByInvalidRows { .. } => "IMPORT_BLOCKED_BY_INVALID_ROWS",
+            Self::ImportBlockedByMissingAccounts { .. } => "IMPORT_BLOCKED_BY_MISSING_ACCOUNTS",
+            Self::ImportBlockedByMissingInstruments { .. } => {
+                "IMPORT_BLOCKED_BY_MISSING_INSTRUMENTS"
+            }
+            Self::ImportBatchNotFound { .. } => "IMPORT_BATCH_NOT_FOUND",
+            Self::ImportBatchAlreadyUndone { .. } => "IMPORT_BATCH_ALREADY_UNDONE",
             Self::Import(err) => err.code(),
             Self::ForeignKeyViolation { .. } => "FOREIGN_KEY_VIOLATION",
             Self::Calculation(_) => "CALCULATION_ERROR",
@@ -278,6 +320,59 @@ impl fmt::Display for StorageError {
                     f,
                     "built-in import mapping '{mapping_id}' cannot be overwritten or deleted; save a copy under a new mappingId"
                 )
+            }
+            Self::DatabaseStateChanged { expected, actual } => {
+                write!(
+                    f,
+                    "database changed between preview and confirmation (expected fingerprint {expected}, found {actual}); re-run preview before confirming"
+                )
+            }
+            Self::ImportInputChanged { expected, actual } => {
+                write!(
+                    f,
+                    "CSV input changed between preview and confirmation (expected SHA-256 {expected}, found {actual}); re-run preview before confirming"
+                )
+            }
+            Self::PreviewDecisionMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "import confirmation decision differed from preview (expected decision {expected}, found {actual}); re-run preview before confirming"
+                )
+            }
+            Self::ImportBlockedByPendingQuestions { count } => {
+                write!(
+                    f,
+                    "cannot confirm import while {count} timezone or DST question(s) remain unanswered"
+                )
+            }
+            Self::ImportBlockedByInvalidRows {
+                count,
+                first_line_number,
+            } => {
+                write!(
+                    f,
+                    "cannot confirm import with {count} invalid CSV row(s) (first invalid row on line {first_line_number})"
+                )
+            }
+            Self::ImportBlockedByMissingAccounts { accounts } => {
+                write!(
+                    f,
+                    "cannot confirm import because required account(s) do not exist: {}",
+                    accounts.join(", ")
+                )
+            }
+            Self::ImportBlockedByMissingInstruments { instruments } => {
+                write!(
+                    f,
+                    "cannot confirm import because required instrument(s) do not exist: {}",
+                    instruments.join(", ")
+                )
+            }
+            Self::ImportBatchNotFound { batch_id } => {
+                write!(f, "import batch '{batch_id}' was not found")
+            }
+            Self::ImportBatchAlreadyUndone { batch_id } => {
+                write!(f, "import batch '{batch_id}' has already been undone")
             }
             Self::Import(err) => write!(f, "{err}"),
             Self::ForeignKeyViolation { detail } => {

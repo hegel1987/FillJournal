@@ -159,6 +159,7 @@ export interface StoredFill {
   price: string;
   commission: string | null;
   fee: string | null;
+  importBatchId?: string | null;
   createdAtUtc: string;
 }
 
@@ -511,6 +512,9 @@ export interface ImportPreviewResult {
   mappingName: string;
   rowMode: RowMode;
   sourceLabel: string;
+  sourceSha256: string;
+  databaseStateFingerprint: string | null;
+  decisionFingerprint: string;
   fileSizeBytes: number;
   maxFileBytes: number;
   headers: string[];
@@ -522,6 +526,66 @@ export interface ImportPreviewResult {
   rows: PreviewRow[];
   candidateFills: PreviewExecution[];
   simulation: PreviewSimulation;
+}
+
+export type ImportBatchStatus = "committed" | "undone";
+
+export interface ImportBatchAccountSummary {
+  accountId: string;
+  importedExecutions: number;
+}
+
+export interface ImportBatchRecord {
+  batchId: string;
+  importerId: string;
+  mappingId: string;
+  mappingName: string;
+  rowMode: RowMode;
+  sourceLabel: string;
+  sourceSha256: string;
+  fileSizeBytes: number;
+  totalDataRows: number;
+  importedExecutions: number;
+  duplicateInDatabaseExecutions: number;
+  duplicateInFileExecutions: number;
+  status: ImportBatchStatus;
+  importedAtUtc: string;
+  undoneAtUtc: string | null;
+  accounts: ImportBatchAccountSummary[];
+}
+
+export interface ImportConfirmationExpectation {
+  expectedDatabaseStateFingerprint: string;
+  expectedSourceSha256: string;
+  expectedDecisionFingerprint: string;
+}
+
+export interface CsvImportConfirmRequest {
+  source: CsvPreviewSource;
+  mapping: CsvPreviewMapping;
+  options?: ImportPreviewOptions;
+  expectation: ImportConfirmationExpectation;
+}
+
+export type ImportCommitStatus = "committed" | "noNewExecutions";
+
+export interface ImportCommitResult {
+  status: ImportCommitStatus;
+  batch: ImportBatchRecord | null;
+  importedExecutions: number;
+  duplicateInDatabaseExecutions: number;
+  duplicateInFileExecutions: number;
+  affectedAccounts: string[];
+  calculation: CalculationOutput | null;
+  databaseStateFingerprint: string;
+}
+
+export interface UndoImportBatchResult {
+  batch: ImportBatchRecord;
+  removedExecutions: number;
+  affectedAccounts: string[];
+  calculation: CalculationOutput;
+  databaseStateFingerprint: string;
 }
 
 export async function fetchAppStatus(): Promise<AppStatus> {
@@ -711,6 +775,30 @@ export async function previewCsvImport(
 ): Promise<IpcResponse<ImportPreviewResult>> {
   return invoke<IpcResponse<ImportPreviewResult>>("v1_preview_csv_import", {
     request,
+  });
+}
+
+export async function confirmCsvImport(
+  request: CsvImportConfirmRequest,
+): Promise<IpcResponse<ImportCommitResult>> {
+  return invoke<IpcResponse<ImportCommitResult>>("v1_confirm_csv_import", {
+    request,
+  });
+}
+
+export async function listImportBatches(
+  includeUndone = false,
+): Promise<IpcResponse<ImportBatchRecord[]>> {
+  return invoke<IpcResponse<ImportBatchRecord[]>>("v1_list_import_batches", {
+    includeUndone,
+  });
+}
+
+export async function undoImportBatch(
+  batchId: string,
+): Promise<IpcResponse<UndoImportBatchResult>> {
+  return invoke<IpcResponse<UndoImportBatchResult>>("v1_undo_import_batch", {
+    batchId,
   });
 }
 

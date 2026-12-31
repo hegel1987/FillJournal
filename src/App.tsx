@@ -4,11 +4,14 @@ import {
   AccountRecord,
   AppStatus,
   CalculationOutput,
+  CsvImportPreviewRequest,
   DEFAULT_MAX_CSV_BYTES,
   DstResolutionChoice,
+  ImportBatchRecord,
   ImportPreviewResult,
   JournalInfo,
   StoredImportMapping,
+  confirmCsvImport,
   createAccount,
   deleteAccount,
   deleteImportMapping,
@@ -21,11 +24,13 @@ import {
   formatRMultiple,
   getJournalInfo,
   listAccounts,
+  listImportBatches,
   listImportMappings,
   previewCsvImport,
   recalculateTrades,
   saveImportMapping,
   setAccountArchived,
+  undoImportBatch,
 } from "./ipc";
 
 const ACCOUNT_KINDS: AccountKind[] = ["demo", "paper", "sim", "live", "other"];
@@ -106,8 +111,15 @@ export default function App() {
   const [csvPreview, setCsvPreview] = useState<ImportPreviewResult | null>(
     null,
   );
+  const [csvPreviewRequest, setCsvPreviewRequest] =
+    useState<CsvImportPreviewRequest | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [confirmLoading, setConfirmLoading] = useState(false);
   const [csvFileLoading, setCsvFileLoading] = useState(false);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [importBatches, setImportBatches] = useState<ImportBatchRecord[]>([]);
+  const [includeUndoneBatches, setIncludeUndoneBatches] = useState(false);
+  const [undoingBatchId, setUndoingBatchId] = useState<string | null>(null);
   const previewRequestGenRef = useRef(0);
   const csvLoadGenRef = useRef(0);
 
@@ -135,13 +147,16 @@ export default function App() {
     }
   }
 
-  async function refreshJournal(showArchived = includeArchived) {
+  async function refreshJournal(
+    showArchived = includeArchived,
+  ): Promise<AccountRecord[]> {
     const [infoRes, accountsRes] = await Promise.all([
       getJournalInfo(),
       listAccounts(showArchived),
     ]);
     setJournalInfo(infoRes.data);
     applyAccountsList(accountsRes.data);
+    return accountsRes.data;
   }
 
   async function handleCheckBackend() {
@@ -248,6 +263,7 @@ export default function App() {
     setPreviewLoading(false);
     if (clearPreviewResult) {
       setCsvPreview(null);
+      setCsvPreviewRequest(null);
     }
   }
 
@@ -409,36 +425,39 @@ export default function App() {
       }
     }
     const label = csvLabel.trim() || "synthetic.csv";
+    const requestPayload: CsvImportPreviewRequest = {
+      source:
+        csvRawBytesBase64 !== null
+          ? {
+              kind: "inlineBytes",
+              label,
+              bytesBase64: csvRawBytesBase64,
+            }
+          : {
+              kind: "inlineText",
+              label,
+              content: csvContent,
+            },
+      mapping: useInlineMappingJson
+        ? { kind: "inlineJson", mappingJson: mappingJsonDraft }
+        : { kind: "byId", mappingId: selectedMappingId },
+      options: {
+        defaultAccountId: previewDefaultAccountId || null,
+        timezoneOverride: activeTz.trim() ? activeTz.trim() : null,
+        abbreviationResolutions: sanitizedAbbrevs,
+        dstResolutions: sanitizedDst,
+        includeCalcSimulation: true,
+      },
+    };
 
     try {
-      const response = await previewCsvImport({
-        source:
-          csvRawBytesBase64 !== null
-            ? {
-                kind: "inlineBytes",
-                label,
-                bytesBase64: csvRawBytesBase64,
-              }
-            : {
-                kind: "inlineText",
-                label,
-                content: csvContent,
-              },
-        mapping: useInlineMappingJson
-          ? { kind: "inlineJson", mappingJson: mappingJsonDraft }
-          : { kind: "byId", mappingId: selectedMappingId },
-        options: {
-          defaultAccountId: previewDefaultAccountId || null,
-          timezoneOverride: activeTz.trim() ? activeTz.trim() : null,
-          abbreviationResolutions: sanitizedAbbrevs,
-          dstResolutions: sanitizedDst,
-          includeCalcSimulation: true,
-        },
-      });
+      setImportNotice(null);
+      const response = await previewCsvImport(requestPayload);
       if (previewRequestGenRef.current !== requestGen) {
         return;
       }
       setCsvPreview(response.data);
+      setCsvPreviewRequest(requestPayload);
     } catch (err) {
       if (previewRequestGenRef.current !== requestGen) {
         return;
@@ -448,6 +467,123 @@ export default function App() {
       if (previewRequestGenRef.current === requestGen) {
         setPreviewLoading(false);
       }
+    }
+  }
+
+  async function refreshImportBatches(showUndone = includeUndoneBatches) {
+    const res = await listImportBatches(showUndone);
+    setImportBatches(res.data);
+  }
+
+  async function handleLoadImportBatches() {
+    setLoading(true);
+    setError(null);
+    try {
+      await refreshImportBatches(includeUndoneBatches);
+    } catch (err) {
+      setError(formatIpcError(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleToggleShowUndoneBatches(checked: boolean) {
+    setIncludeUndoneBatches(checked);
+    setError(null);
+    try {
+      await refreshImportBatches(checked);
+    } catch (err) {
+      setError(formatIpcError(err));
+    }
+  }
+
+  async function handleConfirmCsvImport() {
+    if (
+      !csvPreview ||
+      !csvPreviewRequest ||
+      !csvPreview.databaseStateFingerprint ||
+      !csvPreview.sourceSha256 ||
+      !csvPreview.decisionFingerprint
+    ) {
+      return;
+    }
+    setConfirmLoading(true);
+    setError(null);
+    setImportNotice(null);
+
+    try {
+      const response = await confirmCsvImport({
+        source: csvPreviewRequest.source,
+        mapping: csvPreviewRequest.mapping,
+        options: csvPreviewRequest.options,
+        expectation: {
+          expectedDatabaseStateFingerprint: csvPreview.databaseStateFingerprint,
+          expectedSourceSha256: csvPreview.sourceSha256,
+          expectedDecisionFingerprint: csvPreview.decisionFingerprint,
+        },
+      });
+      const result = response.data;
+      if (result.status === "committed" && result.batch) {
+        setImportNotice(
+          `Import confirmed: batch ${result.batch.batchId} committed (${result.importedExecutions} execution(s) imported, ${result.duplicateInDatabaseExecutions} database duplicate(s) skipped).`,
+        );
+      } else {
+        setImportNotice(
+          `No new executions imported (${result.duplicateInDatabaseExecutions} database duplicate(s) skipped).`,
+        );
+      }
+      invalidateInFlightPreview(true);
+      const accountsRes = await listAccounts(includeArchived);
+      applyAccountsList(accountsRes.data);
+      const scopeAccountId = accountsRes.data.some(
+        (account) => account.accountId === selectedAccountId,
+      )
+        ? selectedAccountId
+        : null;
+      const scopedCalc = await recalculateTrades(scopeAccountId);
+      setCalculation(scopedCalc.data);
+      const [infoRes] = await Promise.all([
+        getJournalInfo(),
+        refreshImportBatches(includeUndoneBatches),
+      ]);
+      setJournalInfo(infoRes.data);
+    } catch (err) {
+      setError(formatIpcError(err));
+    } finally {
+      setConfirmLoading(false);
+    }
+  }
+
+  async function handleUndoImportBatch(batchId: string) {
+    setUndoingBatchId(batchId);
+    setError(null);
+    setImportNotice(null);
+
+    try {
+      const response = await undoImportBatch(batchId);
+      const result = response.data;
+      setImportNotice(
+        `Undid batch ${result.batch.batchId}: removed ${result.removedExecutions} execution(s) and restored previous calculation state.`,
+      );
+      invalidateInFlightPreview(true);
+      const accountsRes = await listAccounts(includeArchived);
+      applyAccountsList(accountsRes.data);
+      const scopeAccountId = accountsRes.data.some(
+        (account) => account.accountId === selectedAccountId,
+      )
+        ? selectedAccountId
+        : null;
+      const scopedCalc = await recalculateTrades(scopeAccountId);
+      setCalculation(scopedCalc.data);
+      const [infoRes] = await Promise.all([
+        getJournalInfo(),
+        refreshImportBatches(includeUndoneBatches),
+      ]);
+      setJournalInfo(infoRes.data);
+    } catch (err) {
+      setError(formatIpcError(err));
+    } finally {
+      setUndoingBatchId(null);
     }
   }
 
@@ -489,6 +625,12 @@ export default function App() {
         {error && (
           <div role="alert" className="panel panel-error">
             <strong>IPC Error:</strong> {error}
+          </div>
+        )}
+
+        {importNotice && (
+          <div role="status" className="panel panel-success">
+            {importNotice}
           </div>
         )}
 
@@ -807,6 +949,8 @@ export default function App() {
               disabled={
                 loading ||
                 previewLoading ||
+                confirmLoading ||
+                undoingBatchId !== null ||
                 csvFileLoading ||
                 (!csvContent && !csvRawBytesBase64)
               }
@@ -817,6 +961,26 @@ export default function App() {
                   ? "Previewing..."
                   : "Preview CSV Import"}
             </button>
+            {csvPreview && (
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={handleConfirmCsvImport}
+                disabled={
+                  loading ||
+                  previewLoading ||
+                  confirmLoading ||
+                  undoingBatchId !== null ||
+                  csvFileLoading ||
+                  !csvPreview.readyToImport ||
+                  !csvPreview.databaseStateFingerprint ||
+                  !csvPreview.sourceSha256 ||
+                  !csvPreview.decisionFingerprint
+                }
+              >
+                {confirmLoading ? "Importing..." : "Confirm Import"}
+              </button>
+            )}
           </div>
 
           {csvPreview && (
@@ -826,8 +990,12 @@ export default function App() {
                   <strong>Preview Status</strong>
                   <div>
                     {csvPreview.readyToImport
-                      ? "Ready (read-only preview)"
-                      : "Action required"}
+                      ? "Ready to confirm (read-only preview)"
+                      : csvPreview.summary.newExecutions === 0 &&
+                          csvPreview.summary.invalidRows === 0 &&
+                          csvPreview.summary.pendingQuestionCount === 0
+                        ? "No new executions (already imported)"
+                        : "Action required"}
                   </div>
                   <div>
                     Size: {csvPreview.fileSizeBytes} / {csvPreview.maxFileBytes}{" "}
@@ -1120,6 +1288,32 @@ export default function App() {
                 </div>
               )}
 
+              {(csvPreview.summary.missingAccounts.length > 0 ||
+                csvPreview.summary.missingInstruments.length > 0) && (
+                <div role="status" className="panel panel-warning">
+                  <h3>Missing Prerequisites</h3>
+                  {csvPreview.summary.missingAccounts.length > 0 && (
+                    <p>
+                      Missing accounts:{" "}
+                      {csvPreview.summary.missingAccounts.join(", ")}
+                    </p>
+                  )}
+                  {csvPreview.summary.missingInstruments.length > 0 && (
+                    <p>
+                      Missing instruments:{" "}
+                      {csvPreview.summary.missingInstruments.join(", ")}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {csvPreview.simulation.state === "failed" && (
+                <div role="status" className="panel panel-warning">
+                  <h3>Simulation Blocked</h3>
+                  <p>{csvPreview.simulation.error}</p>
+                </div>
+              )}
+
               {csvPreview.simulation.state === "calculated" && (
                 <div className="preview-table-block">
                   <h3>Simulated Post-Import Impact (filljournal-calc)</h3>
@@ -1154,6 +1348,94 @@ export default function App() {
           )}
         </section>
 
+        <section aria-label="Import batches" className="panel panel-section">
+          <div className="section-header">
+            <h2>Import Batches</h2>
+            <div className="item-actions">
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={includeUndoneBatches}
+                  onChange={(event) =>
+                    handleToggleShowUndoneBatches(event.target.checked)
+                  }
+                />
+                Show undone
+              </label>
+              <button
+                type="button"
+                className="small-button"
+                onClick={handleLoadImportBatches}
+                disabled={loading || confirmLoading || undoingBatchId !== null}
+              >
+                Load Batches
+              </button>
+            </div>
+          </div>
+
+          {importBatches.length === 0 ? (
+            <p className="empty-state">
+              No import batches loaded yet. Confirm a CSV preview or load
+              existing batches to inspect and undo imports.
+            </p>
+          ) : (
+            <ul className="account-list">
+              {importBatches.map((batch) => (
+                <li key={batch.batchId} className="account-item">
+                  <div>
+                    <strong>{batch.batchId}</strong> — {batch.sourceLabel}{" "}
+                    <span className="pill">{batch.mappingName}</span>{" "}
+                    <span
+                      className={
+                        batch.status === "undone"
+                          ? "pill pill-muted"
+                          : "pill"
+                      }
+                    >
+                      {batch.status}
+                    </span>
+                    <div className="muted-line">
+                      Imported: {batch.importedExecutions} execution(s) | DB
+                      duplicates: {batch.duplicateInDatabaseExecutions} | At:{" "}
+                      {batch.importedAtUtc}
+                      {batch.accounts.length > 0 && (
+                        <>
+                          {" "}
+                          | Accounts:{" "}
+                          {batch.accounts
+                            .map(
+                              (acc) =>
+                                `${acc.accountId} (${acc.importedExecutions})`,
+                            )
+                            .join(", ")}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="item-actions">
+                    {batch.status === "committed" && (
+                      <button
+                        type="button"
+                        className="small-button small-button-danger"
+                        onClick={() => handleUndoImportBatch(batch.batchId)}
+                        disabled={
+                          loading ||
+                          confirmLoading ||
+                          undoingBatchId !== null
+                        }
+                      >
+                        {undoingBatchId === batch.batchId
+                          ? "Undoing..."
+                          : "Undo Import"}
+                      </button>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
         <section aria-label="Recalculated trades" className="panel panel-section">
           <div className="section-header">
             <h2>Recalculated Trades</h2>
@@ -1161,6 +1443,7 @@ export default function App() {
               aria-label="Recalculate scope"
               value={effectiveSelectedAccountId}
               onChange={(event) => setSelectedAccountId(event.target.value)}
+              disabled={loading || confirmLoading || undoingBatchId !== null}
             >
               <option value="">All accounts</option>
               {accounts.map((account) => (

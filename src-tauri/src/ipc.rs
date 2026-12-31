@@ -4,12 +4,13 @@ use std::sync::Mutex;
 use filljournal_calc::{CalculationOutput, Position, Trade};
 use filljournal_import::{
     CsvMappingProfile, ImportError, ImportInput, ImportPreviewOptions, ImportPreviewResult,
-    DEFAULT_MAX_CSV_BYTES,
+    DEFAULT_MAX_CSV_BYTES, MAX_CONFIGURABLE_CSV_BYTES,
 };
 use filljournal_storage::{
-    AccountRecord, CreateAccountInput, CreateInstrumentInput, InstrumentRecord, JournalInfo,
-    JournalStore, NewFillInput, SaveImportMappingInput, StorageError, StoredFill,
-    StoredImportMapping, StoredTradeRisk, TradeRiskAnchor, TradeRiskInput, UpdateAccountInput,
+    AccountRecord, CreateAccountInput, CreateInstrumentInput, ImportBatchRecord,
+    ImportCommitResult, ImportConfirmationExpectation, InstrumentRecord, JournalInfo, JournalStore,
+    NewFillInput, SaveImportMappingInput, StorageError, StoredFill, StoredImportMapping,
+    StoredTradeRisk, TradeRiskAnchor, TradeRiskInput, UndoImportBatchResult, UpdateAccountInput,
     UpdateInstrumentInput,
 };
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,21 @@ pub struct CsvImportPreviewRequest {
     pub mapping: CsvPreviewMapping,
     #[serde(default)]
     pub options: ImportPreviewOptions,
+}
+
+/// Request payload for `v1_confirm_csv_import`.
+///
+/// Uses the same renderer-supplied [`CsvPreviewSource`] (rejecting arbitrary
+/// local filesystem paths), mapping, and preview options as Phase 8 preview,
+/// together with the preview's [`ImportConfirmationExpectation`] fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CsvImportConfirmRequest {
+    pub source: CsvPreviewSource,
+    pub mapping: CsvPreviewMapping,
+    #[serde(default)]
+    pub options: ImportPreviewOptions,
+    pub expectation: ImportConfirmationExpectation,
 }
 
 /// Thread-safe Tauri-managed state holding the local SQLite [`JournalStore`].
@@ -319,20 +335,33 @@ pub fn handle_v1_delete_import_mapping(
     })
 }
 
+fn decode_source_bytes(
+    source: &CsvPreviewSource,
+    max_file_bytes: Option<u64>,
+) -> Result<Option<Vec<u8>>, IpcError> {
+    let max_bytes = max_file_bytes.unwrap_or(DEFAULT_MAX_CSV_BYTES);
+    if max_bytes == 0 || max_bytes > MAX_CONFIGURABLE_CSV_BYTES {
+        return Err(IpcError::from(StorageError::Import(
+            ImportError::InvalidSizeLimit {
+                detail: format!(
+                    "maxFileBytes ({max_bytes}) must be between 1 and {MAX_CONFIGURABLE_CSV_BYTES} bytes"
+                ),
+            },
+        )));
+    }
+    match source {
+        CsvPreviewSource::InlineText { .. } => Ok(None),
+        CsvPreviewSource::InlineBytes { bytes_base64, .. } => {
+            Ok(Some(decode_base64_bounded(bytes_base64, max_bytes)?))
+        }
+    }
+}
+
 pub fn handle_v1_preview_csv_import(
     state: &JournalState,
     request: CsvImportPreviewRequest,
 ) -> Result<IpcResponse<ImportPreviewResult>, IpcError> {
-    let max_bytes = request
-        .options
-        .max_file_bytes
-        .unwrap_or(DEFAULT_MAX_CSV_BYTES);
-    let owned_bytes: Option<Vec<u8>> = match &request.source {
-        CsvPreviewSource::InlineText { .. } => None,
-        CsvPreviewSource::InlineBytes { bytes_base64, .. } => {
-            Some(decode_base64_bounded(bytes_base64, max_bytes)?)
-        }
-    };
+    let owned_bytes = decode_source_bytes(&request.source, request.options.max_file_bytes)?;
 
     state.with_store_readonly(|store| {
         let input = match &request.source {
@@ -356,6 +385,53 @@ pub fn handle_v1_preview_csv_import(
             }
         }
     })
+}
+
+pub fn handle_v1_confirm_csv_import(
+    state: &JournalState,
+    request: CsvImportConfirmRequest,
+) -> Result<IpcResponse<ImportCommitResult>, IpcError> {
+    let owned_bytes = decode_source_bytes(&request.source, request.options.max_file_bytes)?;
+
+    state.with_store(|store| {
+        let input = match &request.source {
+            CsvPreviewSource::InlineText { label, content } => ImportInput::Bytes {
+                label: label.as_str(),
+                bytes: content.as_bytes(),
+            },
+            CsvPreviewSource::InlineBytes { label, .. } => ImportInput::Bytes {
+                label: label.as_str(),
+                bytes: owned_bytes.as_deref().unwrap_or(&[]),
+            },
+        };
+
+        match &request.mapping {
+            CsvPreviewMapping::ById { mapping_id } => store.confirm_csv_import_by_mapping_id(
+                input,
+                mapping_id,
+                &request.options,
+                &request.expectation,
+            ),
+            CsvPreviewMapping::InlineJson { mapping_json } => {
+                let profile = CsvMappingProfile::from_json_str(mapping_json)?;
+                store.confirm_csv_import(input, &profile, &request.options, &request.expectation)
+            }
+        }
+    })
+}
+
+pub fn handle_v1_list_import_batches(
+    state: &JournalState,
+    include_undone: Option<bool>,
+) -> Result<IpcResponse<Vec<ImportBatchRecord>>, IpcError> {
+    state.with_store_readonly(|store| store.list_import_batches(include_undone.unwrap_or(false)))
+}
+
+pub fn handle_v1_undo_import_batch(
+    state: &JournalState,
+    batch_id: String,
+) -> Result<IpcResponse<UndoImportBatchResult>, IpcError> {
+    state.with_store(|store| store.undo_import_batch(&batch_id))
 }
 
 fn decode_base64_bounded(input: &str, max_bytes: u64) -> Result<Vec<u8>, IpcError> {

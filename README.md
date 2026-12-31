@@ -78,7 +78,7 @@ cargo tree -p filljournal-calc
 The `filljournal-storage` workspace crate provides local SQLite persistence for accounts, instruments, execution fills, trade initial risks, and recalculated trades/positions:
 
 - **Dedicated OS app-data database:** On first launch, the Tauri desktop app initializes an empty `filljournal.sqlite3` database strictly inside the operating system's application data directory (`app.path().app_data_dir()`). FillJournal never opens, reads, or writes external or unrelated databases.
-- **WAL, foreign keys, & `STRICT` schema:** Every connection enables and verifies `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, and `PRAGMA synchronous = FULL` over `STRICT` tables (`schema_migrations`, `accounts`, `instruments`, `fills`, `trade_risks`, `trades`, `trade_legs`, `positions`, `import_mappings`).
+- **WAL, foreign keys, & `STRICT` schema:** Every connection enables and verifies `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, and `PRAGMA synchronous = FULL` over `STRICT` tables (`schema_migrations`, `accounts`, `instruments`, `fills`, `trade_risks`, `trades`, `trade_legs`, `positions`, `import_mappings`, `import_batches`, `import_batch_accounts`).
 - **Exact `TEXT` decimal storage:** Every quantity, price, multiplier, tick size, commission, fee, P&L, initial risk, and R-multiple is stored as an exact base-10 string in a `TEXT` column—never `REAL`. Missing commissions and fees remain SQL `NULL` and propagate as `MonetaryAmount::Unknown`.
 - **Safe, idempotent, versioned migrations:** Forward-only migrations run atomically inside `BEGIN IMMEDIATE` transactions with SHA-256 checksums and `PRAGMA user_version` tracking. Failed migrations roll back completely without corrupting the database. Existing files are inspected strictly in `SQLITE_OPEN_READ_ONLY` mode before opening read-write so databases with a newer schema version or unrelated SQLite files are never modified or overwritten.
 - **Account separation & calculation delegation:** Accounts remain strictly separated (`accounts`, per-account recalculation, and `UNIQUE (account_id, contract, fill_id)`). All trade, position, P&L, cost allocation, R-multiple, and summary recalculations delegate exclusively to `filljournal-calc` with no parallel calculation in the UI.
@@ -89,21 +89,24 @@ The `filljournal-storage` workspace crate provides local SQLite persistence for 
 cargo test -p filljournal-storage
 ```
 
-## CSV Parsing & Import Preview
+## CSV Parsing, Import Preview, Confirmation, & Undo
 
-The `filljournal-import` workspace crate implements a common Rust `Importer` trait, declarative JSON column mapping profiles, and strictly read-only CSV import preview:
+The `filljournal-import` and `filljournal-storage` workspace crates implement a common Rust `Importer` trait, declarative JSON column mapping profiles, strictly read-only CSV import preview, and atomic import confirmation and undo:
 
 - **Declarative JSON column mappings:** Built-in presets (`generic-executions-iso`, `generic-executions-eu`, `generic-completed-trades`) ship as declarative `.json` profiles alongside user-saved JSON mappings stored in SQLite's `import_mappings` table (schema v2).
 - **Execution & completed trade rows:** Supports both direct execution-fill rows and completed round-trip trade rows converted into deterministic opening and closing execution fills with exact base-10 cost conservation.
 - **Delimiters, decimals, dates, & time zones:** Configurable delimiters (`,`, `;`, `\t`, etc.), dot or comma decimal separators with strict thousands grouping, exact `filljournal-calc` base-10 parsing (never `REAL`/`f64`), separate or combined date/time columns, and IANA time zones.
 - **Interactive timezone & DST prompts:** Missing time zones on naive timestamps, ambiguous timezone abbreviations (`CST`, `EST`, `IST`, etc.), DST fall-back folds, and DST spring-forward gaps are never guessed silently—preview surfaces structured questions with exact line numbers and UTC candidates for user resolution.
 - **Per-account duplicate detection & file size limit:** Duplicates are detected strictly per `(account_id, contract, fill_id)` against both existing database fills and earlier rows in the same CSV; the same identifier on two different accounts is never treated as a duplicate. File size limits (default `10 MiB`) are enforced with bounded reads before allocating input buffers.
-- **Strictly read-only preview:** Preview enforces `PRAGMA query_only = ON` in SQLite (and supports strictly read-only database opens gated by Phase 7 `PRAGMA application_id` identification), reports every invalid row with its exact 1-based physical CSV line number, delegates optional post-import P&L simulation exclusively to `filljournal-calc`, and never writes to the database.
+- **Strictly read-only preview:** Preview enforces `PRAGMA query_only = ON` inside a consistent read snapshot in SQLite (and supports strictly read-only database opens gated by Phase 7 `PRAGMA application_id` identification), reports every invalid row with its exact 1-based physical CSV line number, delegates optional post-import P&L simulation exclusively to `filljournal-calc`, and never writes to the database.
+- **Atomic import confirmation (schema v3):** Confirmation re-runs the exact same Phase 8 preview decision logic inside a single `BEGIN IMMEDIATE` transaction, verifies via deterministic SHA-256 fingerprints that neither the database state nor the CSV input/decision changed between preview and confirmation, and saves the `import_batches` record, executions, and `filljournal-calc` recalculation together atomically. Re-importing the same file adds zero executions, and any failure rolls back completely with zero partial rows.
+- **Batch-scoped undo:** Undoing a committed import batch runs in one `BEGIN IMMEDIATE` transaction that removes only that batch's executions, preserves manual fills and fills from all other batches, recalculates affected accounts via `filljournal-calc` to restore the previous calculation state, and marks the batch `undone`.
 
 ```bash
-# Run synthetic CSV preview contract tests
+# Run synthetic CSV preview, confirmation, and undo tests
 cargo test -p filljournal-import
 cargo test -p filljournal-storage --test csv_import_preview_contract
+cargo test -p filljournal-storage --test import_confirmation_and_undo
 ```
 
 ## Synthetic Demo Data

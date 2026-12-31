@@ -3,10 +3,10 @@ use std::str::FromStr;
 
 use filljournal_calc::{
     parse_contract_multiplier, parse_exact_input_decimal, parse_fill_cost, parse_fill_price,
-    parse_fill_quantity, parse_initial_risk, ContractSpec, Decimal, DecimalParseError, Fill, Side,
-    TradeRisk, UtcTimestamp, MAX_FILL_PRICE,
+    parse_fill_quantity, parse_initial_risk, CalculationOutput, ContractSpec, Decimal,
+    DecimalParseError, Fill, Side, TradeRisk, UtcTimestamp, MAX_FILL_PRICE,
 };
-use filljournal_import::RowMode;
+use filljournal_import::{ImportPreviewResult, RowMode};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
@@ -273,6 +273,8 @@ pub struct StoredFill {
     pub price: String,
     pub commission: Option<String>,
     pub fee: Option<String>,
+    #[serde(default)]
+    pub import_batch_id: Option<String>,
     pub created_at_utc: String,
 }
 
@@ -435,6 +437,157 @@ pub struct StoredImportMapping {
 #[serde(rename_all = "camelCase")]
 pub struct SaveImportMappingInput {
     pub mapping_json: String,
+}
+
+/// Lifecycle state of a persisted import batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportBatchStatus {
+    Committed,
+    Undone,
+}
+
+impl ImportBatchStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::Undone => "undone",
+        }
+    }
+}
+
+impl fmt::Display for ImportBatchStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ImportBatchStatus {
+    type Err = StorageError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "committed" => Ok(Self::Committed),
+            "undone" => Ok(Self::Undone),
+            other => Err(StorageError::CorruptData {
+                context: "import_batches.status",
+                detail: format!("invalid import batch status '{other}'"),
+            }),
+        }
+    }
+}
+
+/// Per-account execution count recorded for an import batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBatchAccountSummary {
+    pub account_id: String,
+    pub imported_executions: u64,
+}
+
+/// Persisted import batch audit record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBatchRecord {
+    pub batch_id: String,
+    pub importer_id: String,
+    pub mapping_id: String,
+    pub mapping_name: String,
+    pub row_mode: RowMode,
+    pub source_label: String,
+    pub source_sha256: String,
+    pub file_size_bytes: u64,
+    pub total_data_rows: u64,
+    pub imported_executions: u64,
+    pub duplicate_in_database_executions: u64,
+    pub duplicate_in_file_executions: u64,
+    pub status: ImportBatchStatus,
+    pub imported_at_utc: String,
+    pub undone_at_utc: Option<String>,
+    pub accounts: Vec<ImportBatchAccountSummary>,
+}
+
+/// Precondition binding an import confirmation to the preceding Phase 8
+/// read-only preview snapshot.
+///
+/// All three fingerprints (`expectedDatabaseStateFingerprint`,
+/// `expectedSourceSha256`, and `expectedDecisionFingerprint`) are mandatory so
+/// confirmation cannot accept a different CSV input, mapping, or decision than
+/// the preview the user approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportConfirmationExpectation {
+    /// Required `database_state_fingerprint` observed during the preceding
+    /// read-only preview. Confirmation rejects any write if the database state
+    /// has changed since preview.
+    pub expected_database_state_fingerprint: String,
+    /// Required `source_sha256` observed during preview. Confirmation rejects
+    /// any write if the CSV input bytes changed since preview.
+    pub expected_source_sha256: String,
+    /// Required `decision_fingerprint` observed during preview. Confirmation
+    /// verifies that re-running Phase 8 preview decision logic inside the
+    /// write transaction yields the exact same import decision.
+    pub expected_decision_fingerprint: String,
+}
+
+impl ImportConfirmationExpectation {
+    /// Builds a strict confirmation expectation directly from a Phase 8
+    /// [`ImportPreviewResult`] produced against a [`crate::JournalStore`].
+    pub fn from_preview(preview: &ImportPreviewResult) -> Result<Self, StorageError> {
+        let expected_database_state_fingerprint =
+            preview.database_state_fingerprint.clone().ok_or_else(|| {
+                StorageError::Validation {
+                    field: "expected_database_state_fingerprint",
+                    detail:
+                        "preview result does not contain a database state fingerprint; run preview against a JournalStore"
+                            .to_string(),
+                }
+            })?;
+        Ok(Self {
+            expected_database_state_fingerprint,
+            expected_source_sha256: preview.source_sha256.clone(),
+            expected_decision_fingerprint: preview.decision_fingerprint.clone(),
+        })
+    }
+}
+
+/// Outcome classification of a confirmed CSV import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportCommitStatus {
+    /// The import batch, new executions, and recalculated derived tables were
+    /// committed atomically in one transaction.
+    Committed,
+    /// Re-running preview decision logic found zero new executions (for
+    /// example, all rows were already present in the database). No database
+    /// rows were added or modified.
+    NoNewExecutions,
+}
+
+/// Complete deterministic result returned after confirming a CSV import.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportCommitResult {
+    pub status: ImportCommitStatus,
+    pub batch: Option<ImportBatchRecord>,
+    pub imported_executions: u64,
+    pub duplicate_in_database_executions: u64,
+    pub duplicate_in_file_executions: u64,
+    pub affected_accounts: Vec<String>,
+    pub calculation: Option<CalculationOutput>,
+    pub database_state_fingerprint: String,
+}
+
+/// Complete deterministic result returned after atomically undoing a committed
+/// import batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoImportBatchResult {
+    pub batch: ImportBatchRecord,
+    pub removed_executions: u64,
+    pub affected_accounts: Vec<String>,
+    pub calculation: CalculationOutput,
+    pub database_state_fingerprint: String,
 }
 
 pub(crate) fn validate_identifier(field: &'static str, value: &str) -> Result<(), StorageError> {

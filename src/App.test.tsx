@@ -2175,3 +2175,916 @@ describe("CSV Import Preview UI", () => {
     expect(receivedDstMaps).toEqual([{}, {}]);
   });
 });
+
+describe("CSV Import Confirmation & Undo UI", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+  });
+
+  it("confirms a ready CSV preview with exact fingerprints, displays Rust calculation verbatim, and undoes the batch", async () => {
+    const dbFp0 = "a".repeat(64);
+    const dbFp1 = "b".repeat(64);
+    const dbFp2 = "c".repeat(64);
+    const srcHash = "1".repeat(64);
+    const decHash = "2".repeat(64);
+    const batchId = "imp-000001-111111111111";
+
+    let batchStatus: "committed" | "undone" = "committed";
+
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "v1_preview_csv_import") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: {
+              importerId: "csv",
+              mappingId: "generic-executions-iso",
+              mappingName: "Generic Executions (ISO / Comma)",
+              rowMode: "execution",
+              sourceLabel: "synthetic.csv",
+              sourceSha256: srcHash,
+              databaseStateFingerprint: dbFp0,
+              decisionFingerprint: decHash,
+              fileSizeBytes: 140,
+              maxFileBytes: 10485760,
+              headers: [
+                "fill_id",
+                "timestamp",
+                "account_id",
+                "contract",
+                "side",
+                "quantity",
+                "price",
+              ],
+              warnings: [],
+              readyToImport: true,
+              summary: {
+                totalDataRows: 2,
+                newRows: 2,
+                duplicateRows: 0,
+                partialDuplicateRows: 0,
+                invalidRows: 0,
+                needsUserInputRows: 0,
+                totalGeneratedExecutions: 2,
+                newExecutions: 2,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                pendingQuestionCount: 0,
+                missingAccounts: [],
+                missingInstruments: [],
+              },
+              accountSummaries: [
+                {
+                  accountId: "DEMO-A",
+                  existsInDatabase: true,
+                  newExecutions: 2,
+                  duplicateInDatabaseExecutions: 0,
+                  duplicateInFileExecutions: 0,
+                  contracts: ["SYN-IDX"],
+                },
+              ],
+              questions: [],
+              rows: [],
+              candidateFills: [],
+              simulation: {
+                state: "skipped",
+                reason: "test stub",
+                missingInstruments: [],
+              },
+            },
+          });
+        }
+        if (cmd === "v1_confirm_csv_import") {
+          const req = args?.request as {
+            expectation?: {
+              expectedDatabaseStateFingerprint: string;
+              expectedSourceSha256: string;
+              expectedDecisionFingerprint: string;
+            };
+          };
+          expect(req.expectation).toEqual({
+            expectedDatabaseStateFingerprint: dbFp0,
+            expectedSourceSha256: srcHash,
+            expectedDecisionFingerprint: decHash,
+          });
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: {
+              status: "committed",
+              batch: {
+                batchId,
+                importerId: "csv",
+                mappingId: "generic-executions-iso",
+                mappingName: "Generic Executions (ISO / Comma)",
+                rowMode: "execution",
+                sourceLabel: "synthetic.csv",
+                sourceSha256: srcHash,
+                fileSizeBytes: 140,
+                totalDataRows: 2,
+                importedExecutions: 2,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                status: "committed",
+                importedAtUtc: "2026-01-05T14:35:00Z",
+                undoneAtUtc: null,
+                accounts: [{ accountId: "DEMO-A", importedExecutions: 2 }],
+              },
+              importedExecutions: 2,
+              duplicateInDatabaseExecutions: 0,
+              duplicateInFileExecutions: 0,
+              affectedAccounts: ["DEMO-A"],
+              calculation: {
+                positions: [],
+                trades: [
+                  {
+                    tradeId: "DEMO-A:SYN-IDX:1",
+                    accountId: "DEMO-A",
+                    contract: "SYN-IDX",
+                    instrument: "SYN-IDX",
+                    currency: "USD",
+                    contractMultiplier: "5",
+                    side: "long",
+                    status: "closed",
+                    openedAt: "2026-01-05T14:30:00Z",
+                    closedAt: "2026-01-05T14:35:00Z",
+                    entryQuantity: "2",
+                    exitQuantity: "2",
+                    openQuantity: "0",
+                    maxQuantity: "2",
+                    averageEntryPrice: "4200",
+                    openAverageEntryPrice: null,
+                    averageExitPrice: "4204",
+                    entryNotional: "42000",
+                    exitNotional: "42040",
+                    realizedGrossPnl: "40",
+                    realizedCommission: { state: "known", value: "2" },
+                    realizedFee: { state: "known", value: "1" },
+                    realizedCost: { state: "known", value: "3" },
+                    realizedNetPnl: { state: "known", value: "37" },
+                    openCommission: { state: "known", value: "0" },
+                    openFee: { state: "known", value: "0" },
+                    openCost: { state: "known", value: "0" },
+                    initialRisk: null,
+                    rMultiple: { state: "notCalculable" },
+                    hasMissingFee: false,
+                    hasMissingCost: false,
+                    legs: [],
+                  },
+                ],
+                currencySummaries: [],
+                accountCurrencySummaries: [
+                  {
+                    accountId: "DEMO-A",
+                    currency: "USD",
+                    closedTradeCount: 1,
+                    openTradeCount: 0,
+                    missingCostTradeCount: 0,
+                    realizedGrossPnl: "40",
+                    realizedCommission: { state: "known", value: "2" },
+                    realizedFee: { state: "known", value: "1" },
+                    realizedCost: { state: "known", value: "3" },
+                    realizedNetPnl: { state: "known", value: "37" },
+                    openCommission: { state: "known", value: "0" },
+                    openFee: { state: "known", value: "0" },
+                    openCost: { state: "known", value: "0" },
+                    rCalculatedTradeCount: 0,
+                    totalR: { state: "notCalculable" },
+                  },
+                ],
+              },
+              databaseStateFingerprint: dbFp1,
+            },
+          });
+        }
+        if (cmd === "v1_undo_import_batch") {
+          expect(args).toEqual({ batchId });
+          batchStatus = "undone";
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: {
+              batch: {
+                batchId,
+                importerId: "csv",
+                mappingId: "generic-executions-iso",
+                mappingName: "Generic Executions (ISO / Comma)",
+                rowMode: "execution",
+                sourceLabel: "synthetic.csv",
+                sourceSha256: srcHash,
+                fileSizeBytes: 140,
+                totalDataRows: 2,
+                importedExecutions: 2,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                status: "undone",
+                importedAtUtc: "2026-01-05T14:35:00Z",
+                undoneAtUtc: "2026-01-05T14:36:00Z",
+                accounts: [{ accountId: "DEMO-A", importedExecutions: 2 }],
+              },
+              removedExecutions: 2,
+              affectedAccounts: ["DEMO-A"],
+              calculation: {
+                positions: [],
+                trades: [],
+                currencySummaries: [],
+                accountCurrencySummaries: [],
+              },
+              databaseStateFingerprint: dbFp2,
+            },
+          });
+        }
+        if (cmd === "v1_list_import_batches") {
+          const includeUndone = Boolean(args?.includeUndone);
+          const all = [
+            {
+              batchId,
+              importerId: "csv",
+              mappingId: "generic-executions-iso",
+              mappingName: "Generic Executions (ISO / Comma)",
+              rowMode: "execution",
+              sourceLabel: "synthetic.csv",
+              sourceSha256: srcHash,
+              fileSizeBytes: 140,
+              totalDataRows: 2,
+              importedExecutions: 2,
+              duplicateInDatabaseExecutions: 0,
+              duplicateInFileExecutions: 0,
+              status: batchStatus,
+              importedAtUtc: "2026-01-05T14:35:00Z",
+              undoneAtUtc:
+                batchStatus === "undone" ? "2026-01-05T14:36:00Z" : null,
+              accounts: [{ accountId: "DEMO-A", importedExecutions: 2 }],
+            },
+          ];
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: includeUndone
+              ? all
+              : all.filter((b) => b.status === "committed"),
+          });
+        }
+        if (cmd === "v1_get_journal_info") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: {
+              schemaVersion: 3,
+              journalMode: "wal",
+              foreignKeysEnabled: true,
+              accountCount: 1,
+              instrumentCount: 1,
+              fillCount: batchStatus === "committed" ? 2 : 0,
+              tradeCount: batchStatus === "committed" ? 1 : 0,
+              openPositionCount: 0,
+            },
+          });
+        }
+        if (cmd === "v1_recalculate_trades") {
+          expect(args).toEqual({ accountId: null });
+          if (batchStatus === "committed") {
+            return Promise.resolve({
+              apiVersion: IPC_API_VERSION,
+              schemaVersion: 3,
+              data: {
+                positions: [],
+                trades: [
+                  {
+                    tradeId: "DEMO-A:SYN-IDX:1",
+                    accountId: "DEMO-A",
+                    contract: "SYN-IDX",
+                    instrument: "SYN-IDX",
+                    currency: "USD",
+                    contractMultiplier: "5",
+                    side: "long",
+                    status: "closed",
+                    openedAt: "2026-01-05T14:30:00Z",
+                    closedAt: "2026-01-05T14:35:00Z",
+                    entryQuantity: "2",
+                    exitQuantity: "2",
+                    openQuantity: "0",
+                    maxQuantity: "2",
+                    averageEntryPrice: "4200",
+                    openAverageEntryPrice: null,
+                    averageExitPrice: "4204",
+                    entryNotional: "42000",
+                    exitNotional: "42040",
+                    realizedGrossPnl: "40",
+                    realizedCommission: { state: "known", value: "2" },
+                    realizedFee: { state: "known", value: "1" },
+                    realizedCost: { state: "known", value: "3" },
+                    realizedNetPnl: { state: "known", value: "37" },
+                    openCommission: { state: "known", value: "0" },
+                    openFee: { state: "known", value: "0" },
+                    openCost: { state: "known", value: "0" },
+                    initialRisk: null,
+                    rMultiple: { state: "notCalculable" },
+                    hasMissingFee: false,
+                    hasMissingCost: false,
+                    legs: [],
+                  },
+                ],
+                currencySummaries: [],
+                accountCurrencySummaries: [
+                  {
+                    accountId: "DEMO-A",
+                    currency: "USD",
+                    closedTradeCount: 1,
+                    openTradeCount: 0,
+                    missingCostTradeCount: 0,
+                    realizedGrossPnl: "40",
+                    realizedCommission: { state: "known", value: "2" },
+                    realizedFee: { state: "known", value: "1" },
+                    realizedCost: { state: "known", value: "3" },
+                    realizedNetPnl: { state: "known", value: "37" },
+                    openCommission: { state: "known", value: "0" },
+                    openFee: { state: "known", value: "0" },
+                    openCost: { state: "known", value: "0" },
+                    rCalculatedTradeCount: 0,
+                    totalR: { state: "notCalculable" },
+                  },
+                ],
+              },
+            });
+          }
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: {
+              positions: [],
+              trades: [],
+              currencySummaries: [],
+              accountCurrencySummaries: [],
+            },
+          });
+        }
+        if (cmd === "v1_list_accounts") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: [
+              {
+                accountId: "DEMO-A",
+                displayName: "Demo Primary",
+                accountKind: "demo",
+                baseCurrency: "USD",
+                broker: null,
+                isArchived: false,
+                notes: null,
+                createdAtUtc: "2026-01-05T14:00:00Z",
+                updatedAtUtc: "2026-01-05T14:00:00Z",
+              },
+            ],
+          });
+        }
+        return Promise.reject(new Error(`unexpected command ${cmd}`));
+      },
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.type(
+      screen.getByLabelText("CSV Content"),
+      "fill_id,timestamp,account_id,contract,side,quantity,price\nF-1,2026-01-05T14:30:00Z,DEMO-A,SYN-IDX,buy,2,4200",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+
+    const confirmBtn = await screen.findByRole("button", {
+      name: "Confirm Import",
+    });
+    expect(confirmBtn).toBeEnabled();
+    await user.click(confirmBtn);
+
+    expect(
+      await screen.findByText(/Import confirmed: batch imp-000001-111111111111/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("37 USD")).toBeInTheDocument();
+    expect(screen.getByText(batchId)).toBeInTheDocument();
+
+    // Undo the committed batch and confirm calculation state is restored to empty.
+    await user.click(screen.getByRole("button", { name: "Undo Import" }));
+    expect(
+      await screen.findByText(/Undid batch imp-000001-111111111111/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("No recalculated trades yet.")).toBeInTheDocument();
+
+    // Toggle "Show undone" to view the undone batch audit record.
+    await user.click(screen.getByLabelText("Show undone"));
+    expect(await screen.findByText(batchId)).toBeInTheDocument();
+    expect(screen.getByText("undone")).toBeInTheDocument();
+  });
+
+  it("displays DATABASE_STATE_CHANGED when the database mutates between preview and confirmation", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "v1_preview_csv_import") {
+        return Promise.resolve({
+          apiVersion: IPC_API_VERSION,
+          schemaVersion: 3,
+          data: {
+            importerId: "csv",
+            mappingId: "generic-executions-iso",
+            mappingName: "Generic Executions (ISO / Comma)",
+            rowMode: "execution",
+            sourceLabel: "synthetic.csv",
+            sourceSha256: "1".repeat(64),
+            databaseStateFingerprint: "a".repeat(64),
+            decisionFingerprint: "2".repeat(64),
+            fileSizeBytes: 100,
+            maxFileBytes: 10485760,
+            headers: [],
+            warnings: [],
+            readyToImport: true,
+            summary: {
+              totalDataRows: 1,
+              newRows: 1,
+              duplicateRows: 0,
+              partialDuplicateRows: 0,
+              invalidRows: 0,
+              needsUserInputRows: 0,
+              totalGeneratedExecutions: 1,
+              newExecutions: 1,
+              duplicateInDatabaseExecutions: 0,
+              duplicateInFileExecutions: 0,
+              pendingQuestionCount: 0,
+              missingAccounts: [],
+              missingInstruments: [],
+            },
+            accountSummaries: [],
+            questions: [],
+            rows: [],
+            candidateFills: [],
+            simulation: {
+              state: "skipped",
+              reason: "test stub",
+              missingInstruments: [],
+            },
+          },
+        });
+      }
+      if (cmd === "v1_confirm_csv_import") {
+        return Promise.reject({
+          apiVersion: IPC_API_VERSION,
+          code: "DATABASE_STATE_CHANGED",
+          message: "database changed between preview and confirmation",
+        });
+      }
+      return Promise.reject(new Error(`unexpected command ${cmd}`));
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.type(
+      screen.getByLabelText("CSV Content"),
+      "fill_id,timestamp,account_id,contract,side,quantity,price\nF-1,2026-01-05T14:30:00Z,DEMO-A,SYN-IDX,buy,1,4200",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Confirm Import" }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "[DATABASE_STATE_CHANGED] database changed between preview and confirmation",
+    );
+  });
+
+  it("displays full selected-scope Rust calculation across multi-account imports and undo", async () => {
+    const makeTrade = (
+      accountId: string,
+      contract: string,
+      gross: string,
+      net: string,
+    ) => ({
+      tradeId: `${accountId}:${contract}:1`,
+      accountId,
+      contract,
+      instrument: contract,
+      currency: "USD",
+      contractMultiplier: "5",
+      side: "long" as const,
+      status: "closed" as const,
+      openedAt: "2026-01-05T14:30:00Z",
+      closedAt: "2026-01-05T14:35:00Z",
+      entryQuantity: "1",
+      exitQuantity: "1",
+      openQuantity: "0",
+      maxQuantity: "1",
+      averageEntryPrice: "4200",
+      openAverageEntryPrice: null,
+      averageExitPrice: "4204",
+      entryNotional: "21000",
+      exitNotional: "21020",
+      realizedGrossPnl: gross,
+      realizedCommission: { state: "known" as const, value: "1" },
+      realizedFee: { state: "known" as const, value: "0.5" },
+      realizedCost: { state: "known" as const, value: "1.5" },
+      realizedNetPnl: { state: "known" as const, value: net },
+      openCommission: { state: "known" as const, value: "0" },
+      openFee: { state: "known" as const, value: "0" },
+      openCost: { state: "known" as const, value: "0" },
+      initialRisk: null,
+      rMultiple: { state: "notCalculable" as const },
+      hasMissingFee: false,
+      hasMissingCost: false,
+      legs: [],
+    });
+
+    const makeSummary = (accountId: string, gross: string, net: string) => ({
+      accountId,
+      currency: "USD",
+      closedTradeCount: 1,
+      openTradeCount: 0,
+      missingCostTradeCount: 0,
+      realizedGrossPnl: gross,
+      realizedCommission: { state: "known" as const, value: "1" },
+      realizedFee: { state: "known" as const, value: "0.5" },
+      realizedCost: { state: "known" as const, value: "1.5" },
+      realizedNetPnl: { state: "known" as const, value: net },
+      openCommission: { state: "known" as const, value: "0" },
+      openFee: { state: "known" as const, value: "0" },
+      openCost: { state: "known" as const, value: "0" },
+      rCalculatedTradeCount: 0,
+      totalR: { state: "notCalculable" as const },
+    });
+
+    const tradeA = makeTrade("DEMO-A", "SYN-IDX", "20", "18.5");
+    const summaryA = makeSummary("DEMO-A", "20", "18.5");
+    const tradeB = makeTrade("DEMO-B", "SYN-MET", "50", "48.5");
+    const summaryB = makeSummary("DEMO-B", "50", "48.5");
+
+    let hasBatchA = false;
+    let hasBatchB = false;
+    let previewSeq = 0;
+    const recalcScopes: Array<string | null> = [];
+
+    invokeMock.mockImplementation(
+      (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "v1_preview_csv_import") {
+          previewSeq += 1;
+          const isSecond = previewSeq >= 2;
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: {
+              importerId: "csv",
+              mappingId: "generic-completed-trades",
+              mappingName: "Generic Completed Trades",
+              rowMode: "completedTrade",
+              sourceLabel: isSecond ? "demo_b.csv" : "demo_a.csv",
+              sourceSha256: (isSecond ? "2" : "1").repeat(64),
+              databaseStateFingerprint: (isSecond ? "b" : "a").repeat(64),
+              decisionFingerprint: (isSecond ? "d" : "c").repeat(64),
+              fileSizeBytes: 120,
+              maxFileBytes: 10485760,
+              headers: [],
+              warnings: [],
+              readyToImport: true,
+              summary: {
+                totalDataRows: 1,
+                newRows: 1,
+                duplicateRows: 0,
+                partialDuplicateRows: 0,
+                invalidRows: 0,
+                needsUserInputRows: 0,
+                totalGeneratedExecutions: 2,
+                newExecutions: 2,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                pendingQuestionCount: 0,
+                missingAccounts: [],
+                missingInstruments: [],
+              },
+              accountSummaries: [],
+              questions: [],
+              rows: [],
+              candidateFills: [],
+              simulation: {
+                state: "skipped",
+                reason: "test stub",
+                missingInstruments: [],
+              },
+            },
+          });
+        }
+        if (cmd === "v1_confirm_csv_import") {
+          if (!hasBatchA) {
+            hasBatchA = true;
+            return Promise.resolve({
+              apiVersion: IPC_API_VERSION,
+              schemaVersion: 3,
+              data: {
+                status: "committed",
+                batch: {
+                  batchId: "imp-000001-111111111111",
+                  importerId: "csv",
+                  mappingId: "generic-completed-trades",
+                  mappingName: "Generic Completed Trades",
+                  rowMode: "completedTrade",
+                  sourceLabel: "demo_a.csv",
+                  sourceSha256: "1".repeat(64),
+                  fileSizeBytes: 120,
+                  totalDataRows: 1,
+                  importedExecutions: 2,
+                  duplicateInDatabaseExecutions: 0,
+                  duplicateInFileExecutions: 0,
+                  status: "committed",
+                  importedAtUtc: "2026-01-05T14:35:00Z",
+                  undoneAtUtc: null,
+                  accounts: [{ accountId: "DEMO-A", importedExecutions: 2 }],
+                },
+                importedExecutions: 2,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                affectedAccounts: ["DEMO-A"],
+                // Affected-accounts-only result for DEMO-A
+                calculation: {
+                  positions: [],
+                  trades: [tradeA],
+                  currencySummaries: [],
+                  accountCurrencySummaries: [summaryA],
+                },
+                databaseStateFingerprint: "b".repeat(64),
+              },
+            });
+          }
+          hasBatchB = true;
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: {
+              status: "committed",
+              batch: {
+                batchId: "imp-000002-222222222222",
+                importerId: "csv",
+                mappingId: "generic-completed-trades",
+                mappingName: "Generic Completed Trades",
+                rowMode: "completedTrade",
+                sourceLabel: "demo_b.csv",
+                sourceSha256: "2".repeat(64),
+                fileSizeBytes: 120,
+                totalDataRows: 1,
+                importedExecutions: 2,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                status: "committed",
+                importedAtUtc: "2026-01-05T14:40:00Z",
+                undoneAtUtc: null,
+                accounts: [{ accountId: "DEMO-B", importedExecutions: 2 }],
+              },
+              importedExecutions: 2,
+              duplicateInDatabaseExecutions: 0,
+              duplicateInFileExecutions: 0,
+              affectedAccounts: ["DEMO-B"],
+              // Backend confirm returns ONLY DEMO-B's affected-account slice (1 trade)
+              calculation: {
+                positions: [],
+                trades: [tradeB],
+                currencySummaries: [],
+                accountCurrencySummaries: [summaryB],
+              },
+              databaseStateFingerprint: "c".repeat(64),
+            },
+          });
+        }
+        if (cmd === "v1_undo_import_batch") {
+          expect(args).toEqual({ batchId: "imp-000002-222222222222" });
+          hasBatchB = false;
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: {
+              batch: {
+                batchId: "imp-000002-222222222222",
+                importerId: "csv",
+                mappingId: "generic-completed-trades",
+                mappingName: "Generic Completed Trades",
+                rowMode: "completedTrade",
+                sourceLabel: "demo_b.csv",
+                sourceSha256: "2".repeat(64),
+                fileSizeBytes: 120,
+                totalDataRows: 1,
+                importedExecutions: 2,
+                duplicateInDatabaseExecutions: 0,
+                duplicateInFileExecutions: 0,
+                status: "undone",
+                importedAtUtc: "2026-01-05T14:40:00Z",
+                undoneAtUtc: "2026-01-05T14:45:00Z",
+                accounts: [{ accountId: "DEMO-B", importedExecutions: 2 }],
+              },
+              removedExecutions: 2,
+              affectedAccounts: ["DEMO-B"],
+              // Backend undo returns ONLY DEMO-B's affected-account slice (0 trades)
+              calculation: {
+                positions: [],
+                trades: [],
+                currencySummaries: [],
+                accountCurrencySummaries: [],
+              },
+              databaseStateFingerprint: "b".repeat(64),
+            },
+          });
+        }
+        if (cmd === "v1_recalculate_trades") {
+          const scope = (args?.accountId as string | null) ?? null;
+          recalcScopes.push(scope);
+          const allTrades = [
+            ...(hasBatchA ? [tradeA] : []),
+            ...(hasBatchB ? [tradeB] : []),
+          ];
+          const allSummaries = [
+            ...(hasBatchA ? [summaryA] : []),
+            ...(hasBatchB ? [summaryB] : []),
+          ];
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: {
+              positions: [],
+              trades:
+                scope === null
+                  ? allTrades
+                  : allTrades.filter((t) => t.accountId === scope),
+              currencySummaries: [],
+              accountCurrencySummaries:
+                scope === null
+                  ? allSummaries
+                  : allSummaries.filter((s) => s.accountId === scope),
+            },
+          });
+        }
+        if (cmd === "v1_list_accounts") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: [
+              {
+                accountId: "DEMO-A",
+                displayName: "Demo Primary",
+                accountKind: "demo",
+                baseCurrency: "USD",
+                broker: null,
+                isArchived: false,
+                notes: null,
+                createdAtUtc: "2026-01-05T14:00:00Z",
+                updatedAtUtc: "2026-01-05T14:00:00Z",
+              },
+              {
+                accountId: "DEMO-B",
+                displayName: "Demo Secondary",
+                accountKind: "paper",
+                baseCurrency: "USD",
+                broker: null,
+                isArchived: false,
+                notes: null,
+                createdAtUtc: "2026-01-05T14:00:00Z",
+                updatedAtUtc: "2026-01-05T14:00:00Z",
+              },
+            ],
+          });
+        }
+        if (cmd === "v1_get_journal_info") {
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: {
+              schemaVersion: 3,
+              journalMode: "wal",
+              foreignKeysEnabled: true,
+              accountCount: 2,
+              instrumentCount: 2,
+              fillCount: (hasBatchA ? 2 : 0) + (hasBatchB ? 2 : 0),
+              tradeCount: (hasBatchA ? 1 : 0) + (hasBatchB ? 1 : 0),
+              openPositionCount: 0,
+            },
+          });
+        }
+        if (cmd === "v1_list_import_batches") {
+          const batches = [];
+          if (hasBatchB) {
+            batches.push({
+              batchId: "imp-000002-222222222222",
+              importerId: "csv",
+              mappingId: "generic-completed-trades",
+              mappingName: "Generic Completed Trades",
+              rowMode: "completedTrade",
+              sourceLabel: "demo_b.csv",
+              sourceSha256: "2".repeat(64),
+              fileSizeBytes: 120,
+              totalDataRows: 1,
+              importedExecutions: 2,
+              duplicateInDatabaseExecutions: 0,
+              duplicateInFileExecutions: 0,
+              status: "committed",
+              importedAtUtc: "2026-01-05T14:40:00Z",
+              undoneAtUtc: null,
+              accounts: [{ accountId: "DEMO-B", importedExecutions: 2 }],
+            });
+          }
+          if (hasBatchA) {
+            batches.push({
+              batchId: "imp-000001-111111111111",
+              importerId: "csv",
+              mappingId: "generic-completed-trades",
+              mappingName: "Generic Completed Trades",
+              rowMode: "completedTrade",
+              sourceLabel: "demo_a.csv",
+              sourceSha256: "1".repeat(64),
+              fileSizeBytes: 120,
+              totalDataRows: 1,
+              importedExecutions: 2,
+              duplicateInDatabaseExecutions: 0,
+              duplicateInFileExecutions: 0,
+              status: "committed",
+              importedAtUtc: "2026-01-05T14:35:00Z",
+              undoneAtUtc: null,
+              accounts: [{ accountId: "DEMO-A", importedExecutions: 2 }],
+            });
+          }
+          return Promise.resolve({
+            apiVersion: IPC_API_VERSION,
+            schemaVersion: 3,
+            data: batches,
+          });
+        }
+        return Promise.reject(new Error(`unexpected command ${cmd}`));
+      },
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Scope defaults to All accounts ("").
+    const scopeSelect = screen.getByLabelText(
+      "Recalculate scope",
+    ) as HTMLSelectElement;
+    expect(scopeSelect.value).toBe("");
+
+    // 1. Import batch 1 for DEMO-A.
+    await user.type(
+      screen.getByLabelText("CSV Content"),
+      "trade_id,account_id,contract\nT1,DEMO-A,SYN-IDX",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Confirm Import" }),
+    );
+    expect(await screen.findByText("SYN-IDX")).toBeInTheDocument();
+    expect(screen.getByText("18.5 USD")).toBeInTheDocument();
+
+    // 2. Import batch 2 for DEMO-B while All accounts is selected -> BOTH trades must display!
+    const csvBox = screen.getByLabelText("CSV Content");
+    await user.clear(csvBox);
+    await user.type(csvBox, "trade_id,account_id,contract\nT2,DEMO-B,SYN-MET");
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Confirm Import" }),
+    );
+    expect(await screen.findByText("SYN-MET")).toBeInTheDocument();
+    expect(screen.getByText("SYN-IDX")).toBeInTheDocument();
+    expect(screen.getByText("18.5 USD")).toBeInTheDocument();
+    expect(screen.getByText("48.5 USD")).toBeInTheDocument();
+
+    // 3. Undo batch 2 (newest first in list) -> DEMO-A's original trade MUST remain displayed!
+    const undoButtons = screen.getAllByRole("button", { name: "Undo Import" });
+    await user.click(undoButtons[0]);
+    expect(
+      await screen.findByText(/Undid batch imp-000002-222222222222/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("SYN-IDX")).toBeInTheDocument();
+    expect(screen.getByText("18.5 USD")).toBeInTheDocument();
+    expect(screen.queryByText("SYN-MET")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("No recalculated trades yet."),
+    ).not.toBeInTheDocument();
+
+    // 4. Select single-account scope DEMO-A and import DEMO-B -> UI keeps DEMO-A scope only!
+    await user.selectOptions(scopeSelect, "DEMO-A");
+    expect(scopeSelect.value).toBe("DEMO-A");
+    await user.clear(csvBox);
+    await user.type(csvBox, "trade_id,account_id,contract\nT2,DEMO-B,SYN-MET");
+    await user.click(
+      screen.getByRole("button", { name: "Preview CSV Import" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Confirm Import" }),
+    );
+    expect(
+      await screen.findByText(/Import confirmed: batch imp-000002-222222222222/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("SYN-IDX")).toBeInTheDocument();
+    expect(screen.queryByText("SYN-MET")).not.toBeInTheDocument();
+
+    expect(recalcScopes).toEqual([null, null, null, "DEMO-A"]);
+  });
+});
